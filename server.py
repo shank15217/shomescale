@@ -371,7 +371,9 @@ def daemonize(log_file, pid_file):
 # Server commands
 # ---------------------------------------------------------------------------
 
-def start_server(host, port, bg, log_file, pid_file, peers_file, web_port, dns_port, acls_file):
+def start_server(host, port, bg, log_file, pid_file, peers_file, web_port, dns_port, acls_file,
+                 web_host=shared.DEFAULT_WEB_HOST,
+                 web_allow_public=False, web_token=None):
     store = PeersStore(peers_file, acls_file)
 
     if pid_file and check_stale_pid(pid_file):
@@ -420,7 +422,13 @@ def start_server(host, port, bg, log_file, pid_file, peers_file, web_port, dns_p
         threading.Thread(target=dns.run, daemon=True).start()
 
     if web_port > 0:
-        threading.Thread(target=run_web_server, args=(store, web_port), daemon=True).start()
+        threading.Thread(
+            target=run_web_server,
+            args=(store, web_port),
+            kwargs={"host": web_host, "allow_public": web_allow_public,
+                    "token": web_token},
+            daemon=True,
+        ).start()
 
     try:
         while True:
@@ -481,6 +489,13 @@ def main():
     sp.add_argument("--host", default="0.0.0.0")
     sp.add_argument("--port", type=int, default=shared.DEFAULT_PORT)
     sp.add_argument("--web-port", type=int, default=0, help="Web dashboard port (0=disabled)")
+    sp.add_argument("--web-host", default=shared.DEFAULT_WEB_HOST,
+                    help="Dashboard bind address (default: 127.0.0.1 loopback only)")
+    sp.add_argument("--web-allow-public", action="store_true",
+                    help="Allow binding the dashboard to a non-loopback address (requires a token)")
+    sp.add_argument("--web-token", default=None,
+                    help=f"Dashboard access token (or set ${shared.WEB_TOKEN_ENV_VAR}; "
+                         "mandatory for public binds)")
     sp.add_argument("--dns-port", type=int, default=0, help="DNS server port (0=disabled)")
     sp.add_argument("--acls", default=None, help="Path to acls.json")
 
@@ -527,6 +542,9 @@ def main():
             args.host, args.port, args.bg,
             log_file, pid_file, peers_file,
             getattr(args, "web_port", 0), getattr(args, "dns_port", 0), args.acls,
+            getattr(args, "web_host", shared.DEFAULT_WEB_HOST),
+            getattr(args, "web_allow_public", False),
+            getattr(args, "web_token", None),
         )
     elif args.command == "status":
         show_status(pid_file, peers_file)

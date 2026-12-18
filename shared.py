@@ -14,7 +14,9 @@ INTERNAL_NETMASK = 24
 # ---------------------------------------------------------------------------
 DEFAULT_PORT = 10000       # TCP coordination
 DEFAULT_DNS_PORT = 53      # DNS (requires setcap or root)
+DEFAULT_WEB_HOST = "127.0.0.1"  # Dashboard binds loopback by default
 DEFAULT_WEB_PORT = 8080    # Web dashboard
+WEB_TOKEN_ENV_VAR = "SHOMESCALE_WEB_TOKEN"  # Dashboard access token (public binds)
 
 # ---------------------------------------------------------------------------
 # Client
