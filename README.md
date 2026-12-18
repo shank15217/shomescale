@@ -26,11 +26,11 @@ See [shomescale-architecture.html](shomescale-architecture.html) for the full in
 - **Central directory server** — TCP coordination with length-prefixed JSON protocol
 - **UUID-based identity** — collision-proof peer identification (display names enforced unique)
 - **DNS resolution** — `*.shomescale` domain via dnsmasq forwarding to server DNS
-- **Web dashboard** — real-time peer list, topology graph, ACL rules (`:8080`)
+- **Web dashboard** — real-time peer list, topology graph, ACL rules (loopback `127.0.0.1:8080` by default; token auth required for any public bind — see [docs/dashboard-security.md](docs/dashboard-security.md))
 - **ACL group isolation** — symmetric bidirectional isolation between groups
 - **Server-managed key rotation** — central key authority with generation counter and live update
 - **Key revocation** — exclude compromised peers from key rotation
-- **Comprehensive test suite** — 81 pytest tests (protocol, ACL, rotation, DNS, dashboard, integration, local mesh)
+- **Comprehensive test suite** — 106 pytest tests (protocol, ACL, rotation, DNS, dashboard, dashboard security, integration, local mesh)
 
 ## Modules
 
@@ -76,6 +76,16 @@ All coordination uses a simple binary protocol over TCP:
 python3 server.py start --bg --dns-port 53 --web-port 8080 --acls acls.json
 python3 server.py status
 python3 server.py stop
+```
+
+The dashboard binds `127.0.0.1` only. To expose it beyond the machine, put
+TLS on a reverse proxy in front of loopback (recommended, see
+[docs/dashboard-security.md](docs/dashboard-security.md)), or explicitly opt
+in with a mandatory access token:
+
+```bash
+SHOMESCALE_WEB_TOKEN=*** rand -hex 24) \
+  python3 server.py start --web-port 8080 --web-host 0.0.0.0 --web-allow-public
 ```
 
 ### Client (register + start)
@@ -126,6 +136,7 @@ uv run pytest tests/ --tb=short
 | `test_store.py` | 5 | Peer registration, hello, peer listing |
 | `test_dns.py` | 13 | Query parsing, response building, live server |
 | `test_web_dashboard.py` | 10 | HTML rendering, API endpoints, 404s |
+| `test_web_security.py` | 25 | Bind policy, token auth, session cookies, CSP headers, stored-XSS |
 | `test_integration.py` | 5 | Full server + client + ACL round-trip |
 | `test_local_mesh.py` | 17 | Subnet detection, local IP, LAN-direct config, store |
 
@@ -143,7 +154,7 @@ uv run pytest tests/ --tb=short
 |------|----------|---------|
 | 10000 | TCP | Coordination (register, hello, get_peers, key rotation) |
 | 53 | UDP | DNS resolution (`*.shomescale`) |
-| 8080 | TCP | Web dashboard (optional) |
+| 8080 | TCP | Web dashboard (optional, loopback-only by default) |
 
 ## Roadmap
 
