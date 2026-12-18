@@ -15,6 +15,8 @@ from client_wireguard import (ensure as ensure_wg, generate_conf, get_local_ip, 
                                verify_listening_port, restart as wg_restart,
                                update as wg_update, wg_down)
 from client_dns import setup_dns, clean_dns
+from client_features import load_features, log_effective_features
+from client_routes import RouteManager
 
 logger = logging.getLogger("shomescale-daemon")
 
@@ -107,6 +109,17 @@ def run(config, config_file, server_host, server_port):
     logger.info("DNS: %s resolves via %s (port %d). FQDN: %s.shomescale",
                 shared.DNS_DOMAIN, server_host, 53, config["name"])
 
+    # Feature flags (§7.1): everything off by default => dataplane identical
+    # to pre-S1. Effective set is logged on every start (support-bundle line).
+    safe_mode = bool(config.get("safe_mode", False))
+    features = load_features(os.path.join(os.path.dirname(config_file),
+                                          "features.json"))
+    log_effective_features(logger, features, safe_mode)
+    route_mgr = None
+    if features.get("route_manager"):
+        route_mgr = RouteManager(interface=shared.WG_INTERFACE,
+                                 safe_mode=safe_mode)
+
     while not _stop_requested:
         try:
             req = {"action": "hello", "name": node_id, "port": config["listen_port"]}
@@ -156,6 +169,15 @@ def run(config, config_file, server_host, server_port):
                         if not verify_listening_port(config):
                             wg_restart(wg_conf_file)
                             verify_listening_port(config)
+
+                        # Order per tick (§4.1): wg syncconf -> reconcile ->
+                        # verify. Runs immediately after any wg-quick up too.
+                        if route_mgr:
+                            try:
+                                route_mgr.tick(peers, features,
+                                               me=config["name"])
+                            except Exception as e:
+                                logger.error("Route reconcile failed: %s", e)
 
                         logger.info("WireGuard updated. DNS auto-resolves new peers.")
                         last_peers_hash = peers_hash

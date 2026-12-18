@@ -174,6 +174,45 @@ def cmd_status(server_host, server_port, paths):
         print("Provide --server to fetch online peers.")
 
 
+def cmd_diag(paths):
+    """Read-only dataplane snapshot (§7.5): features, route diff, sysctl, wg."""
+    import subprocess
+    from client_features import load_features, effective_feature_set
+    from client_routes import route_diff
+
+    config = _load_config(paths["config"])
+    safe_mode = bool(config.get("safe_mode", False)) if config else False
+    features = load_features(os.path.join(os.path.dirname(paths["config"]),
+                                          "features.json"))
+    print("features: %s" % effective_feature_set(features, safe_mode))
+
+    wg_text = ""
+    if os.path.exists(paths["wg_conf"]):
+        with open(paths["wg_conf"]) as f:
+            wg_text = f.read()
+    d = route_diff(wg_text)
+    print("route diff (desired from wg0.conf vs kernel on wg0):")
+    print("  missing: %s" % (d["missing"] or "none"))
+    print("  extra:   %s" % (d["extra"] or "none"))
+
+    for key in ("net.ipv4.ip_forward", "net.ipv4.conf.all.rp_filter",
+                "net.ipv4.conf.wg0.rp_filter",
+                "net.ipv4.conf.all.src_valid_mark"):
+        try:
+            value = subprocess.run(["sysctl", "-n", key], capture_output=True,
+                                   text=True).stdout.strip() or "?"
+        except OSError:
+            value = "?"
+        print("sysctl %s = %s" % (key, value))
+
+    try:
+        dump = subprocess.run(["wg", "show", "wg0"], capture_output=True,
+                              text=True)
+        print("wg show wg0:\n%s" % (dump.stdout.strip() or dump.stderr.strip()))
+    except OSError as e:
+        print("wg show wg0: unavailable (%s)" % e)
+
+
 # ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
@@ -192,12 +231,16 @@ def main():
     p_start.add_argument("--server", required=True)
     p_start.add_argument("--server-port", type=int, default=shared.DEFAULT_PORT)
     p_start.add_argument("--bg", action="store_true", help="Background daemon mode")
+    p_start.add_argument("--safe-mode", action="store_true",
+                         help="refuse any change touching the default route or ip_forward")
 
     subparsers.add_parser("stop")
 
     p_stat = subparsers.add_parser("status")
     p_stat.add_argument("--server")
     p_stat.add_argument("--server-port", type=int, default=shared.DEFAULT_PORT)
+
+    subparsers.add_parser("diag", help="read-only dataplane diagnostics")
 
     args = parser.parse_args()
     paths = _resolve_paths()
@@ -206,11 +249,18 @@ def main():
         cmd_register(args.server, args.server_port, args.name,
                      args.listen_port, paths)
     elif args.command == "start":
+        if args.safe_mode:
+            cfg = _load_config(paths["config"])
+            if cfg is not None and not cfg.get("safe_mode"):
+                cfg["safe_mode"] = True
+                _save_config(paths["config"], cfg)
         cmd_start(args.server, args.server_port, args.bg, paths)
     elif args.command == "stop":
         cmd_stop(paths)
     elif args.command == "status":
         cmd_status(args.server, args.server_port, paths)
+    elif args.command == "diag":
+        cmd_diag(paths)
 
 
 if __name__ == "__main__":
