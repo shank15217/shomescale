@@ -75,7 +75,7 @@ class PeersStore:
                 )
 
         now = time.time()
-        for uid, info in self.peers.items():
+        for _uid, info in self.peers.items():
             if info.get("online", False):
                 info["last_hello"] = now
             else:
@@ -304,7 +304,7 @@ class PeersStore:
 
     def get_topology(self):
         """Return nodes + edges for the ACL topology graph.
-        
+
         Returns all peers as nodes, and ALL pairwise directed edges
         showing whether the ACL allows or blocks communication.
         This reveals the full policy even for peers that can't see
@@ -322,7 +322,7 @@ class PeersStore:
                     "_k": uid,
                 })
                 peer_names.append(info["name"])
-            
+
             edges = []
             peer_lookup = {p["name"]: p["uuid"] for p in nodes}
             for src_name, src_uuid in peer_lookup.items():
@@ -335,7 +335,7 @@ class PeersStore:
                         "to": dst_uuid,
                         "allowed": allowed,
                     })
-            
+
         rules_data = self.acls.get_rules_data(peer_names)
         return {
             "nodes": nodes,

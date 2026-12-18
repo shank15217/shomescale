@@ -6,12 +6,12 @@ store + ACL + rotation + protocol in a realistic flow.
 
 import json
 import socket
-import struct
 import threading
 import time
 import unittest.mock
 
-import sys, os
+import sys
+import os
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from shomescale_store import PeersStore
@@ -20,7 +20,6 @@ from shomescale_protocol import send_json, recv_json
 
 def start_server(store, host="127.0.0.1"):
     """Start a TCP server for the given PeersStore."""
-    import shomescale_store_acls as acls_mod
 
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -60,7 +59,7 @@ def start_server(store, host="127.0.0.1"):
                     onlines = [uid for uid, info in store.peers.items()
                                if info.get("online")]
                     count = store.keys.rotate_all_online(onlines)
-                    for uid, _, pub, gen in [(uid, *store.keys.get_keypair(uid), store.keys.get_keypair(uid)[2])
+                    for uid, _, pub, _gen in [(uid, *store.keys.get_keypair(uid), store.keys.get_keypair(uid)[2])
                                              for uid in onlines]:
                         store.peers[uid]["pubkey"] = pub
                     response = {"status": "ok", "rotated_count": count}

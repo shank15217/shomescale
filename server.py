@@ -15,6 +15,7 @@ import os
 import socket
 import sys
 import threading
+import time
 
 import shared
 from shomescale_protocol import send_json, recv_json

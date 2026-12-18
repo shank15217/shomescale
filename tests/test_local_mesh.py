@@ -8,7 +8,6 @@ This mirrors Tailscale's policy: Direct > Peer Relay > DERP.
 In shomescale: same-subnet local_endpoint > public endpoint.
 """
 
-import ipaddress
 import sys
 import os
 import unittest.mock

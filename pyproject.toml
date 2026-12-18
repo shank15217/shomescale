@@ -1,0 +1,78 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "shomescale"
+version = "0.1.0"
+description = "From-scratch WireGuard mesh VPN: central directory server, DNS (*.shomescale), web dashboard, ACLs, key rotation"
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "MIT" }
+authors = [{ name = "shank15217" }]
+keywords = ["wireguard", "mesh-vpn", "dns", "homelab"]
+# Runtime is intentionally stdlib-only (plus the `wg`/`ip` binaries and
+# systemd on deployment targets). dnspython is needed only by the test suite.
+dependencies = []
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=7.0",
+    "dnspython>=2.0",
+    "ruff>=0.6",
+    "mypy>=1.8",
+]
+
+[tool.setuptools]
+# Flat-layout single-app repo: list top-level modules explicitly so
+# setuptools does not try auto-discovery over the repo root.
+py-modules = [
+    "server",
+    "client",
+    "client_daemon",
+    "client_dns",
+    "client_wireguard",
+    "shared",
+    "shomescale_dns",
+    "shomescale_protocol",
+    "shomescale_rotation",
+    "shomescale_store",
+    "shomescale_store_acls",
+    "shomescale_web",
+]
+
+[tool.pytest.ini_options]
+minversion = "7.0"
+testpaths = ["tests"]
+addopts = "-ra"
+
+# ---------------------------------------------------------------------------
+# Lint / type-check baseline
+# ---------------------------------------------------------------------------
+[tool.ruff]
+target-version = "py39"
+line-length = 120
+extend-exclude = [".worktrees", ".venv"]
+
+[tool.ruff.lint]
+# Deliberate starting baseline: pyflakes + pycodestyle errors + common bugs.
+# Expand select list over time (see ROADMAP technical debt).
+select = ["E", "F", "W", "B"]
+ignore = [
+    "E501",  # line-too-long — baseline debt; re-enable when long lines are wrapped
+    "E731",  # lambda assignment — used in a few callbacks
+    "E741",  # ambiguous variable names (l, O) in legacy socket code
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["B011"]
+
+[tool.mypy]
+python_version = "3.10"  # mypy 2.x requires >=3.10; runtime floor stays 3.9
+ignore_missing_imports = true
+# Baseline: catch real type errors without demanding full annotations.
+# Tighten (disallow_untyped_defs) as part of technical-debt cleanup.
+disallow_untyped_defs = false
+check_untyped_defs = false
+no_implicit_optional = true
+exclude = '^(\.venv|\.worktrees|tests/|.*__pycache__.*)$'

@@ -11,3 +11,11 @@ __pycache__/
 test_vm.yaml
 deploy_to_vm.sh
 server.pid
+
+# Local dev environments / tool caches
+.venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+uv.lock
+.worktrees/

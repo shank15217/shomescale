@@ -1,16 +1,14 @@
 """shomescale test suite - web dashboard tests."""
 
 import json
-import socket
 import threading
 import time
-import unittest.mock
 
-import sys, os
+import sys
+import os
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-import shared
-from shomescale_web import DASHBOARD_HTML, DashboardHandler
+from shomescale_web import DashboardHandler
 from http.server import HTTPServer
 
 

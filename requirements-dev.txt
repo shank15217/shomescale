@@ -1,0 +1,9 @@
+# Dev/test dependencies for shomescale.
+# Runtime itself is stdlib-only; see pyproject.toml.
+#
+# Install:  python3 -m pip install -r requirements-dev.txt
+#      or:  uv sync --extra dev
+pytest>=7.0
+dnspython>=2.0
+ruff>=0.6
+mypy>=1.8

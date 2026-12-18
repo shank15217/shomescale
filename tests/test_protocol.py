@@ -6,7 +6,8 @@ import struct
 import threading
 import time
 
-import sys, os
+import sys
+import os
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from shomescale_protocol import send_json, recv_json

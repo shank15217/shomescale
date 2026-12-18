@@ -1,6 +1,7 @@
 """shomescale test suite - ACL engine tests."""
 
-import sys, os
+import sys
+import os
 import unittest.mock
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
