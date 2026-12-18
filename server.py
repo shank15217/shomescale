@@ -62,7 +62,7 @@ def handle_client(conn, addr, store, admins=None, limiter=None):
         elif action in auth.ADMIN_ACTIONS:
             _auth_admin(req, addr, store, limiter, conn, admins,
                         auth.ADMIN_ACTIONS[action])
-            response = _dispatch_admin(action, store)
+            response = _dispatch_admin(action, req, store)
         elif action == "register":
             # Bootstrap trust anchor. Optional enrollment token gate.
             auth.check_enroll_token(req.get("enroll_token"))
@@ -87,7 +87,13 @@ def handle_client(conn, addr, store, admins=None, limiter=None):
         logger.warning("Auth rejected from %s (%s): %s", addr,
                        req.get("action"), e.code)
         try:
-            send_json(conn, {"status": "error", "code": e.code, "msg": e.msg})
+            resp = {"status": "error", "code": e.code, "msg": e.msg}
+            if e.code == "revoked":
+                # Unified teardown signal (P0-2): the daemon tears down
+                # WireGuard on the boolean `revoked` field, whatever the
+                # auth layer's error code shape is.
+                resp["revoked"] = True
+            send_json(conn, resp)
         except Exception:
             pass
     except KeyError as e:
@@ -285,7 +291,7 @@ def _dispatch_peer(action, req, ident, addr, store):
     return {"status": "error", "msg": f"Unknown action: {action}"}
 
 
-def _dispatch_admin(action, store):
+def _dispatch_admin(action, req, store):
     if action == "rotate_keys":
         rotated = store.rotate_keys()
         logger.info("Key rotation triggered: %d peers rotated", len(rotated))
@@ -295,6 +301,12 @@ def _dispatch_admin(action, store):
         return {"status": "ok", "msg": "ACLs reloaded"}
     if action == "get_status":
         return {"status": "ok", "data": store.get_status()}
+    if action in ("revoke", "unrevoke"):
+        engine = store.revoke_peer if action == "revoke" else store.unrevoke_peer
+        ok, resp = engine(req.get("peer", ""))
+        if ok:
+            logger.info("%s by admin: %s", action, resp.get("name"))
+        return resp
     return {"status": "error", "msg": f"Unknown action: {action}"}
 
 
@@ -502,6 +514,19 @@ def main():
     subparsers.add_parser("status", help="Check server status")
     subparsers.add_parser("stop", help="Stop the server")
 
+    for cmd, help_text in (("revoke", "Revoke a peer (name or uuid)"),
+                           ("unrevoke", "Lift a peer's revocation")):
+        rp = subparsers.add_parser(cmd, help=help_text)
+        rp.add_argument("peer", help="Peer name or uuid")
+        rp.add_argument("--host", default="127.0.0.1")
+        rp.add_argument("--port", type=int, default=shared.DEFAULT_PORT)
+        rp.add_argument("--admin-id", default=os.environ.get(shared.ADMIN_ID_ENV),
+                        help=f"Admin credential id (or ${shared.ADMIN_ID_ENV})")
+        rp.add_argument("--admin-secret",
+                        default=os.environ.get(shared.ADMIN_SECRET_ENV),
+                        help=f"Admin secret (or ${shared.ADMIN_SECRET_ENV}); "
+                             "needs the keys:revoke scope")
+
     ap = subparsers.add_parser(
         "admin", help="Manage scoped admin credentials (server-side hashes only)")
     admin_sub = ap.add_subparsers(dest="admin_command", required=True)
@@ -550,6 +575,19 @@ def main():
         show_status(pid_file, peers_file)
     elif args.command == "stop":
         stop_server(pid_file)
+    elif args.command in ("revoke", "unrevoke"):
+        if not args.admin_id or not args.admin_secret:
+            print(f"Admin credentials required: pass --admin-id/--admin-secret "
+                  f"or set ${shared.ADMIN_ID_ENV}/${shared.ADMIN_SECRET_ENV} "
+                  f"(create one with: server admin create --name ops "
+                  f"--scopes {auth.SCOPE_KEYS_REVOKE})")
+            sys.exit(2)
+        resp = auth.authed_request(
+            args.host, args.port,
+            {"action": args.command, "peer": args.peer},
+            admin={"admin_id": args.admin_id, "secret": args.admin_secret})
+        print(json.dumps(resp, indent=2))
+        sys.exit(0 if resp.get("status") == "ok" else 1)
 
 
 if __name__ == "__main__":

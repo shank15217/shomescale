@@ -40,6 +40,16 @@ WG_INTERFACE = "wg0"
 WG_CONF_MODE = 0o600
 
 # ---------------------------------------------------------------------------
+# Admin authorization
+# ---------------------------------------------------------------------------
+# Admin auth is scoped credentials (AdminEngine, `server admin create`).
+# The legacy SHOMESCALE_ADMIN_TOKEN shared-secret path was REMOVED during the
+# security-train integration (P0-3); only the id/secret env hints below are
+# used by the revoke/unrevoke CLI.
+ADMIN_ID_ENV = "SHOMESCALE_ADMIN_ID"
+ADMIN_SECRET_ENV = "SHOMESCALE_ADMIN_SECRET"
+
+# ---------------------------------------------------------------------------
 # Files (overwritten in main() with absolute paths)
 # ---------------------------------------------------------------------------
 SCRIPT_DIR = "./"

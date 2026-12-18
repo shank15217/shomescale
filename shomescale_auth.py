@@ -68,7 +68,9 @@ ADMINS_FILE = "admins.json"
 SCOPE_STATUS_READ = "status:read"
 SCOPE_KEYS_ROTATE = "keys:rotate"
 SCOPE_ACLS_RELOAD = "acls:reload"
-ALL_SCOPES = (SCOPE_STATUS_READ, SCOPE_KEYS_ROTATE, SCOPE_ACLS_RELOAD)
+SCOPE_KEYS_REVOKE = "keys:revoke"
+ALL_SCOPES = (SCOPE_STATUS_READ, SCOPE_KEYS_ROTATE, SCOPE_ACLS_RELOAD,
+              SCOPE_KEYS_REVOKE)
 
 # Action -> required admin scope. Anything here REQUIRES an authenticated
 # scoped admin credential.
@@ -76,6 +78,8 @@ ADMIN_ACTIONS = {
     "rotate_keys": SCOPE_KEYS_ROTATE,
     "reload_acls": SCOPE_ACLS_RELOAD,
     "get_status": SCOPE_STATUS_READ,
+    "revoke": SCOPE_KEYS_REVOKE,
+    "unrevoke": SCOPE_KEYS_REVOKE,
 }
 
 # Actions that REQUIRES an authenticated peer identity.

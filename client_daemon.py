@@ -18,6 +18,11 @@ logger = logging.getLogger("shomescale-daemon")
 
 _stop_requested = False
 
+
+class PeerRevokedError(RuntimeError):
+    """The server reports this node's credentials revoked."""
+
+
 def _signal_handler(signum, frame):
     global _stop_requested
     _stop_requested = True
@@ -41,13 +46,53 @@ def send_request(server_host, server_port, req, timeout=10, peer_auth=None):
                           peer=peer_auth, timeout=timeout)
 
 def fetch_my_keys(server_host, server_port, node_id, peer_auth=None):
-    """Fetch current keypair from server. Updates config if server gen is newer."""
+    """Fetch current keypair from server. Updates config if server gen is newer.
+
+    Raises PeerRevokedError when the server reports this node revoked.
+    """
     keys_resp = send_request(server_host, server_port, {
         "action": "get_keys", "uuid": node_id
     }, peer_auth=peer_auth)
+    if keys_resp.get("revoked"):
+        raise PeerRevokedError(keys_resp.get("msg", "Peer revoked"))
     if keys_resp["status"] == "ok" and "keys" in keys_resp:
         return keys_resp["keys"]
     return None
+
+
+def handle_revocation(config_file, wg_conf_file=None):
+    """This node was revoked: remove local WireGuard state.
+
+    Brings the interface down (which removes keys/routes from the kernel),
+    deletes the WG config file, and wipes the private key from config.json.
+    """
+    logger.error("REVOKED by server: tearing down local WireGuard state.")
+    if wg_conf_file is None:
+        wg_conf_file = os.path.join(os.path.dirname(config_file), "wg0.conf")
+    try:
+        if is_up():
+            wg_down(wg_conf_file)
+    except Exception as e:
+        logger.warning("WireGuard teardown failed: %s", e)
+    try:
+        clean_dns()
+    except Exception as e:
+        logger.warning("DNS cleanup failed: %s", e)
+    for path in (wg_conf_file,):
+        try:
+            if os.path.exists(path):
+                os.remove(path)
+        except OSError:
+            pass
+    try:
+        config = load_config(config_file)
+        if config:
+            config["privkey"] = ""
+            with open(config_file, "w") as f:
+                json.dump(config, f, indent=2)
+                os.chmod(config_file, 0o600)
+    except Exception as e:
+        logger.warning("Could not wipe private key from config: %s", e)
 
 def run(config, config_file, server_host, server_port):
     """Main daemon: heartbeat + peer sync + DNS setup + key rotation.
@@ -119,7 +164,9 @@ def run(config, config_file, server_host, server_port):
             if local_ip:
                 req["local_endpoint"] = f"{local_ip}:{config['listen_port']}"
             response = send_request(server_host, server_port, req,
-                                    peer_auth=peer_auth)
+                                    peer_auth=None)
+            if response.get("revoked"):
+                raise PeerRevokedError("server rejected heartbeat: peer revoked")
             if response["status"] != "ok":
                 logger.warning("Heartbeat failed: %s", response.get("msg"))
                 consecutive_failures += 1
@@ -152,6 +199,8 @@ def run(config, config_file, server_host, server_port):
                 # Fetch peer list
                 peers_resp = send_request(server_host, server_port, {"action": "get_peers"},
                                           peer_auth=peer_auth)
+                if peers_resp.get("revoked"):
+                    raise PeerRevokedError("server denied peer list: peer revoked")
                 if peers_resp["status"] == "ok":
                     peers = peers_resp["peers"]
                     peers_json = json.dumps(peers, sort_keys=True)
@@ -159,6 +208,8 @@ def run(config, config_file, server_host, server_port):
 
                     if peers_hash != last_peers_hash:
                         logger.info("Peers changed, updating WireGuard config...")
+                        # Revoked peers are absent from the list; wg syncconf
+                        # removes them from the live interface automatically.
                         conf_full = generate_conf(config, peers, include_interface=True, subnet=local_subnet)
                         conf_sync = generate_conf(config, peers, include_interface=False, subnet=local_subnet)
                         wg_update(conf_full, conf_sync, wg_conf_file=wg_conf_file)
@@ -174,6 +225,10 @@ def run(config, config_file, server_host, server_port):
                 else:
                     logger.error("Peer fetch rejected: %s", peers_resp.get("msg"))
 
+        except PeerRevokedError as e:
+            handle_revocation(config_file, wg_conf_file=wg_conf_file)
+            logger.error("This node is revoked (%s). Daemon stopping.", e)
+            break
         except (ConnectionRefusedError, ConnectionError, OSError, RuntimeError) as e:
             consecutive_failures += 1
             logger.warning("Connection to server failed (%s). Retrying in %ds...",

@@ -17,6 +17,15 @@ class PeersStore:
     """Thread-safe peers registry backed by a JSON file.
 
     Keys are uuid4 strings. Human names are display names only.
+
+    Revocation model:
+    - The keystore (shomescale_rotation.KeyEngine) is the revocation
+      authority: the ``revoked`` flag is persisted to keystore.json and
+      survives restarts and key rotations.
+    - The peers dict mirrors the flag (``info["revoked"]``) for display
+      and for the case where a keystore entry is rebuilt from peers.json.
+    - All credential / peer-distribution paths (get_peers, get_peer_keys,
+      register, hello, DNS records) enforce revocation.
     """
 
     def __init__(self, peers_file, acls_file=None):
@@ -76,9 +85,10 @@ class PeersStore:
 
         now = time.time()
         for _uid, info in self.peers.items():
-            if info.get("online", False):
+            if info.get("online", False) and not info.get("revoked"):
                 info["last_hello"] = now
             else:
+                # Revoked peers never come back online on load
                 info["online"] = False
                 info["last_hello"] = 0
 
@@ -86,14 +96,18 @@ class PeersStore:
         for uid, info in self.peers.items():
             privkey, pubkey, gen = self.keys.get_keypair(uid)
             if gen == 0 and info.get("pubkey"):
-                # No keystore entry - create one (key_generation stays at 1)
+                # No keystore entry - create one (key_generation stays at 1).
+                # Preserve any revocation flag recorded on the peer entry.
                 self.keys.keystore[uid] = {
                     "privkey": info["pubkey"],  # we don't have the actual privkey
                     "pubkey": info["pubkey"],
                     "key_generation": 1,
                     "last_rotated_at": info.get("registered_at", now),
-                    "revoked": False,
+                    "revoked": bool(info.get("revoked", False)),
                 }
+            elif gen > 0 and info.get("revoked") and not self.keys.keystore[uid].get("revoked"):
+                # peers.json says revoked but the keystore flag was lost: fail closed
+                self.keys.keystore[uid]["revoked"] = True
         self.keys._save()
 
     def _save_unlocked(self):
@@ -116,6 +130,73 @@ class PeersStore:
     def _name_taken(self, name):
         return name in self.name_index
 
+    def _resolve_uid_unlocked(self, name_or_uuid):
+        """Resolve a name or uuid to a peer uuid. Caller must hold self.lock."""
+        if not name_or_uuid:
+            return None
+        if name_or_uuid in self.peers:
+            return name_or_uuid
+        return self.name_index.get(name_or_uuid)
+
+    def _is_revoked_unlocked(self, uid):
+        """Revocation check for a *known* uid. Unknown uids are not 'revoked'.
+
+        A peer counts as revoked if either the keystore (authority) or the
+        peer entry carries the flag. Caller must hold self.lock.
+        """
+        if uid is None or uid not in self.peers:
+            return False
+        return bool(self.peers[uid].get("revoked")) or self.keys.is_revoked(uid)
+
+    # -- revocation management --
+
+    def is_revoked(self, name_or_uuid):
+        """True only for KNOWN peers that are revoked."""
+        with self.lock:
+            uid = self._resolve_uid_unlocked(name_or_uuid)
+            return self._is_revoked_unlocked(uid)
+
+    def revoke_peer(self, name_or_uuid):
+        """Revoke a peer by name or uuid.
+
+        Effects: credentials are denied (get_peer_keys), the peer disappears
+        from every other peer's peer list (get_peers -> wg syncconf drops it),
+        heartbeats and re-registration are rejected, DNS records stop
+        resolving it, and the flag persists in keystore.json + peers.json.
+        """
+        with self.lock:
+            uid = self._resolve_uid_unlocked(name_or_uuid)
+            if uid is None:
+                return False, {"status": "error", "msg": "Unknown name or uuid"}
+            self.keys.revoke(uid)
+            self.peers[uid]["revoked"] = True
+            self.peers[uid]["online"] = False
+            self._save_unlocked()
+            logger.info("Peer revoked: %s (%s)", self.peers[uid].get("name"), uid)
+            return True, {
+                "status": "ok",
+                "uuid": uid,
+                "name": self.peers[uid].get("name"),
+                "revoked": True,
+            }
+
+    def unrevoke_peer(self, name_or_uuid):
+        """Lift a revocation. The peer re-registers via its next heartbeat."""
+        with self.lock:
+            uid = self._resolve_uid_unlocked(name_or_uuid)
+            if uid is None:
+                return False, {"status": "error", "msg": "Unknown name or uuid"}
+            self.keys.clear_revocation(uid)
+            self.peers[uid]["revoked"] = False
+            self._save_unlocked()
+            logger.info("Revocation lifted: %s (%s)", self.peers[uid].get("name"), uid)
+            return True, {
+                "status": "ok",
+                "uuid": uid,
+                "name": self.peers[uid].get("name"),
+                "revoked": False,
+            }
+
     # -- public, lock-protected methods --
 
     def register(self, name, pubkey, endpoint, local_endpoint=None):
@@ -126,6 +207,10 @@ class PeersStore:
             local_endpoint: the LAN endpoint reported by the client (optional).
         """
         with self.lock:
+            existing_uid = self.name_index.get(name)
+            if existing_uid is not None and self._is_revoked_unlocked(existing_uid):
+                # A revoked identity cannot re-register until an admin lifts it
+                return False, {"status": "error", "msg": "Peer revoked", "revoked": True}
             if self._name_taken(name):
                 return False, {"status": "error", "msg": "Name already taken"}
 
@@ -146,6 +231,7 @@ class PeersStore:
                 "registered_at": now,
                 "bytes_rx": 0,
                 "bytes_tx": 0,
+                "revoked": False,
             }
             self.name_index[name] = node_uuid
             self.ip_counter += 1
@@ -159,27 +245,38 @@ class PeersStore:
         }
 
     def rotate_keys(self):
-        """Rotate keypair for every online peer. Returns list of (uuid, new_pubkey, gen)."""
+        """Rotate keypair for every online, non-revoked peer.
+
+        Revoked peers are skipped entirely: rotation never refreshes their
+        credentials and never clears the revocation flag.
+        Returns list of rotated entries.
+        """
         with self.lock:
             rotated = []
             for uid, info in self.peers.items():
-                if info.get("online", False):
-                    privkey, pubkey, gen = self.keys.rotate(uid)
-                    if privkey:
-                        info["pubkey"] = pubkey
-                        rotated.append({
-                            "uuid": uid,
-                            "name": info["name"],
-                            "pubkey": pubkey,
-                            "key_generation": gen,
-                            "privkey": privkey,
-                        })
+                if not info.get("online", False):
+                    continue
+                if self._is_revoked_unlocked(uid):
+                    continue
+                privkey, pubkey, gen = self.keys.rotate(uid)
+                if privkey:
+                    info["pubkey"] = pubkey
+                    rotated.append({
+                        "uuid": uid,
+                        "name": info["name"],
+                        "pubkey": pubkey,
+                        "key_generation": gen,
+                        "privkey": privkey,
+                    })
             self._save_unlocked()
             logger.info("Rotated keys for %d peers", len(rotated))
         return rotated
 
     def hello(self, name_or_uuid, endpoint, local_endpoint=None):
         """Update heartbeat. Accepts name or uuid.
+
+        Revoked peers are rejected with ``revoked: True`` so their daemon
+        can tear down local WireGuard state.
 
         Args:
             endpoint: the public/NAT'd endpoint.
@@ -191,6 +288,14 @@ class PeersStore:
                 uid = self.name_index.get(name_or_uuid)
             if uid is None:
                 return False, {"status": "error", "msg": "Unknown name or uuid"}
+
+            if self._is_revoked_unlocked(uid):
+                return False, {
+                    "status": "error",
+                    "msg": "Peer revoked",
+                    "revoked": True,
+                    "uuid": uid,
+                }
 
             self.peers[uid]["endpoint"] = endpoint
             if local_endpoint is not None:
@@ -231,6 +336,14 @@ class PeersStore:
                     resolved_uuid = self.name_index[source_name]
                     resolved_name = source_name
 
+            if resolved_uuid and self._is_revoked_unlocked(resolved_uuid):
+                # Fail-closed defense-in-depth: a revoked identity must never
+                # receive a peer list, even if an upstream auth layer is
+                # bypassed or mis-wired (revocation-branch invariant).
+                logger.warning("get_peers from revoked peer %s; denied",
+                               resolved_name)
+                return None
+
             if all_peers:
                 candidates = []
                 for uid, info in self.peers.items():
@@ -270,8 +383,13 @@ class PeersStore:
         }
 
     def get_peer_keys(self, peer_uuid):
-        """Get the current keypair for a peer (privkey + pubkey + generation)."""
+        """Get the current keypair for a peer (privkey + pubkey + generation).
+
+        Returns None for revoked peers (credentials denied).
+        """
         with self.lock:
+            if self._is_revoked_unlocked(peer_uuid):
+                return None
             privkey, pubkey, gen = self.keys.get_keypair(peer_uuid)
             if privkey is None:
                 return None
@@ -295,6 +413,7 @@ class PeersStore:
                     "pubkey": info["pubkey"],
                     "endpoint": info["endpoint"],
                     "online": info["online"],
+                    "revoked": self._is_revoked_unlocked(uid),
                     "last_hello": info.get("last_hello", 0),
                     "time_since_hello": round(time_since_hello, 1),
                     "registered_at": info.get("registered_at", 0),
@@ -309,6 +428,7 @@ class PeersStore:
             "total_peers": len(peers),
             "online": online_count,
             "offline": len(peers) - online_count,
+            "revoked": sum(1 for p in peers if p["revoked"]),
             "peers": peers,
         }
 
@@ -317,7 +437,7 @@ class PeersStore:
         with self.lock:
             records = {}
             for uid, info in self.peers.items():
-                if info["online"]:
+                if info["online"] and not self._is_revoked_unlocked(uid):
                     records[info["name"].lower()] = info["internal_ip"]
                     records[uid[:8]] = info["internal_ip"]
         return records
@@ -358,6 +478,7 @@ class PeersStore:
                     "uuid": uid,
                     "internal_ip": info["internal_ip"],
                     "online": info.get("online", False),
+                    "revoked": self._is_revoked_unlocked(uid),
                     "_k": uid,
                 })
                 peer_names.append(info["name"])
