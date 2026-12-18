@@ -5,12 +5,10 @@ import json
 import logging
 import os
 import signal
-import socket
 import sys
 import time
 
 import shared
-from shomescale_protocol import send_json, recv_json
 from client_wireguard import (ensure as ensure_wg, generate_conf, get_local_ip, is_up,
                                verify_listening_port, restart as wg_restart,
                                update as wg_update, wg_down)
@@ -31,27 +29,22 @@ def load_config(config_file):
             return json.load(f)
     return None
 
-def send_request(server_host, server_port, req, timeout=10):
-    """Send a JSON request to the server with length-prefixed framing."""
-    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    sock.settimeout(timeout)
-    sock.connect((server_host, server_port))
-    try:
-        send_json(sock, req)
-        resp = recv_json(sock)
-    finally:
-        sock.close()
-    return resp
+def send_request(server_host, server_port, req, timeout=10, peer_auth=None):
+    """Send a JSON request to the server, transparently authenticating.
 
-def fetch_my_keys(server_host, server_port, node_id, auth_token=None):
-    """Fetch my own keypair from server. Updates config if server gen is newer.
-
-    The server only returns keys for the authenticated identity, so the
-    request must carry both the node id and the registration auth token.
+    peer_auth: {"uuid": ..., "privkey": ...} - proves possession of our
+    WireGuard private key (shomescale-auth-v1 wg-keyproof). The key itself
+    is never sent.
     """
+    from shomescale_auth import authed_request
+    return authed_request(server_host, server_port, req,
+                          peer=peer_auth, timeout=timeout)
+
+def fetch_my_keys(server_host, server_port, node_id, peer_auth=None):
+    """Fetch current keypair from server. Updates config if server gen is newer."""
     keys_resp = send_request(server_host, server_port, {
-        "action": "get_keys", "uuid": node_id, "auth_token": auth_token,
-    })
+        "action": "get_keys", "uuid": node_id
+    }, peer_auth=peer_auth)
     if keys_resp["status"] == "ok" and "keys" in keys_resp:
         return keys_resp["keys"]
     return None
@@ -67,11 +60,12 @@ def run(config, config_file, server_host, server_port):
 
     # Use UUID for identity if available (newer servers), fall back to name
     node_id = config.get("uuid") or config["name"]
-    auth_secret = config.get("auth_token")
-    if not auth_secret:
-        logger.error(
-            "No auth_token in config — this peer predates server identity "
-            "enforcement. Re-register it to obtain a token.")
+    # Authenticated identity for every coordination request (shomescale-auth-v1).
+    if not (config.get("uuid") and config.get("privkey")):
+        logger.error("config.json lacks uuid/privkey; server now requires "
+                     "authenticated requests. Re-register this node.")
+        return
+    peer_auth = {"uuid": config["uuid"], "privkey": config["privkey"]}
 
     # Detect local LAN IP for local mesh (direct LAN connections)
     local_ip = get_local_ip()
@@ -91,7 +85,8 @@ def run(config, config_file, server_host, server_port):
     setup_dns(server_host, server_dns_port=53)
 
     # Fetch current keypair from server (handles key rotation recovery)
-    keys = fetch_my_keys(server_host, server_port, node_id, auth_secret)
+    keys = fetch_my_keys(server_host, server_port, node_id,
+                         peer_auth=peer_auth)
     if keys:
         local_gen = config.get("key_generation", 0)
         server_gen = keys["key_generation"]
@@ -100,6 +95,7 @@ def run(config, config_file, server_host, server_port):
             config["privkey"] = keys["privkey"]
             config["pubkey"] = keys["pubkey"]
             config["key_generation"] = server_gen
+            peer_auth["privkey"] = keys["privkey"]
             with open(config_file, "w") as f:
                 json.dump(config, f, indent=2)
                 os.chmod(config_file, 0o600)
@@ -118,12 +114,12 @@ def run(config, config_file, server_host, server_port):
 
     while not _stop_requested:
         try:
-            req = {"action": "hello", "uuid": node_id, "port": config["listen_port"],
-                   "auth_token": auth_secret}
+            req = {"action": "hello", "uuid": node_id, "port": config["listen_port"]}
             # Include local endpoint for LAN-direct mesh
             if local_ip:
                 req["local_endpoint"] = f"{local_ip}:{config['listen_port']}"
-            response = send_request(server_host, server_port, req)
+            response = send_request(server_host, server_port, req,
+                                    peer_auth=peer_auth)
             if response["status"] != "ok":
                 logger.warning("Heartbeat failed: %s", response.get("msg"))
                 consecutive_failures += 1
@@ -134,7 +130,8 @@ def run(config, config_file, server_host, server_port):
             now = time.time()
             if now - last_peer_check > shared.PEER_CHECK_INTERVAL:
                 # Fetch my latest keys from server
-                keys = fetch_my_keys(server_host, server_port, node_id, auth_secret)
+                keys = fetch_my_keys(server_host, server_port, node_id,
+                                     peer_auth=peer_auth)
                 if keys:
                     server_gen = keys["key_generation"]
                     if server_gen > last_key_gen:
@@ -143,6 +140,8 @@ def run(config, config_file, server_host, server_port):
                         config["privkey"] = keys["privkey"]
                         config["pubkey"] = keys["pubkey"]
                         config["key_generation"] = server_gen
+                        # Keep our auth identity in sync with the rotated key.
+                        peer_auth["privkey"] = keys["privkey"]
                         with open(config_file, "w") as f:
                             json.dump(config, f, indent=2)
                             os.chmod(config_file, 0o600)
@@ -150,13 +149,9 @@ def run(config, config_file, server_host, server_port):
                         # Force WG update regardless of peer hash
                         last_peers_hash = None
 
-                # Fetch peer list — server ACL-filters this against our
-                # authenticated identity, so we must present uuid + token.
-                peers_resp = send_request(server_host, server_port, {
-                    "action": "get_peers",
-                    "uuid": node_id,
-                    "auth_token": auth_secret,
-                })
+                # Fetch peer list
+                peers_resp = send_request(server_host, server_port, {"action": "get_peers"},
+                                          peer_auth=peer_auth)
                 if peers_resp["status"] == "ok":
                     peers = peers_resp["peers"]
                     peers_json = json.dumps(peers, sort_keys=True)

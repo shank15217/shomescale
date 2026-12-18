@@ -1,0 +1,131 @@
+# shomescale Coordination-Plane Threat Model (shomescale-auth-v1)
+
+Scope: the TCP coordination protocol (`server.py` ↔ `client_daemon.py`) and the
+admin surface for `rotate_keys` / `reload_acls` / `get_status`.
+Web dashboard auth/XSS is tracked as a separate finding; see *Out of scope*.
+
+## Assets
+
+1. **Peer WireGuard private keys** — generated and stored server-side
+   (`keystore.json`); possession grants mesh membership.
+2. **Mesh topology metadata** — peer names, UUIDs, endpoints, internal IPs
+   (`get_peers`, `get_status`, `get_topology`).
+3. **Availability/integrity of the control plane** — key rotation, ACL reload.
+4. **ACL policy integrity** — isolation groups that segment the mesh.
+
+## Actors / adversaries
+
+| Actor | Trust |
+|---|---|
+| Registered peer (honest) | Holds its private key in `config.json` (0600) |
+| Registered peer (compromised) | Key + UUID known to attacker |
+| Network-position attacker | Can connect to TCP/10000; may sniff/modify |
+| Untrusted operator | Wants admin actions (rotate, ACL reload, status) |
+| Server host compromise | **Out of scope** — server holds all private keys by design |
+
+## Protocol (shomescale-auth-v1)
+
+Two challenge→response identity methods; the secret NEVER crosses the wire.
+
+**Peer — `wg-keyproof`** (proof-of-possession of the peer's WireGuard private
+key via X25519):
+
+```
+C→S {"action":…,"auth":{"method":"wg-keyproof","uuid":U,"client_nonce":Nc}}
+S→C {"status":"challenge","server_nonce":Ns,"server_pubkey":P_s}   (fresh ephemeral)
+C→S same request + auth{server_nonce:Ns, proof:HMAC(DH(priv_C,P_s), transcript)}
+S verifies with DH(eph_priv, registered_pub_C); constant-time compare.
+transcript = "shomescale-auth-v1|peer|" || Nc || Ns || U
+```
+
+**Admin — `admin-hmac`**: per-admin scoped credential created by
+`python3 server.py admin create`; the server stores **only SHA-256(secret)**
+in `admins.json` (0600); proof is `HMAC(sha256(secret), transcript)`.
+Scopes: `status:read`, `keys:rotate`, `acls:reload`. `admin revoke <id>`
+kills a credential; secrets are shown once, unrecoverable, rotatable.
+
+**Bootstrap (`register`)**: remains the trust anchor (it is what issues the
+first keypair). If the server sets env `SHOMESCALE_ENROLL_TOKEN`, registration
+must present it (constant-time compare; the token lives only in environment,
+never in source). Without it, registration is open — logged loudly at startup.
+
+## Authorization matrix (enforced in `server.py`)
+
+| Action | Anonymous | Peer (own proof) | Peer (other's uuid) | Admin (no scope) | Admin (scope) |
+|---|---|---|---|---|---|
+| `register` | ✅ (opt. enroll token) | — | — | — | — |
+| `hello` | ❌ `auth_required` | ✅ | ❌ (identity = proof, claims inert) | ❌ | ❌ |
+| `get_peers` | ❌ | ✅ ACL-filtered by **authenticated name** | ❌ | ❌ | ❌ |
+| `get_keys(uuid)` | ❌ | ✅ only `uuid == own` | ❌ `forbidden` | ❌ | ❌ |
+| `rotate_keys` | ❌ | ❌ | ❌ | ❌ `forbidden_scope` | ✅ (result carries no privkeys) |
+| `reload_acls` | ❌ | ❌ | ❌ | ❌ | ✅ |
+| `get_status` | ❌ | ❌ | ❌ | ❌ | ✅ `status:read` |
+
+Additional enforced properties:
+
+* **Replay resistance** — server nonce fresh per connection; proof bound to
+  (client nonce, server nonce, uuid); captured exchanges fail on reuse
+  (tested). Proofs supplied *without* a challenge are hard-rejected.
+* **Replay-window note** — within one still-open connection, a captured
+  proof could be re-sent until close; connections are single-request and
+  close immediately, so the window is negligible (documented residual).
+* **Revocation** — `KeyEngine.revoke()` blocks authentication outright,
+  including the rotation grace.
+* **Rotation grace** — after rotation a peer's *previous* key authenticates
+  ONLY `get_keys` (fetch the new keypair) for `AUTH_GRACE_SECONDS` (600 s),
+  nothing else. Revoked peers get no grace. A node offline past the window
+  must re-register.
+* **Rate limiting** — `AuthRateLimiter`: >10 failed authentications per
+  source address in 60 s ⇒ `rate_limited` (in-memory, per server).
+* **ACL identity binding** — ACL filtering uses the *authenticated* identity
+  resolved uuid→**name** (AclEngine matches names; passing a uuid silently
+  bypassed name-based isolation groups — that pre-existing bug is fixed and
+  tested). Anonymous/self-claimed identity is no longer accepted anywhere.
+
+## Threat walk-through (formerly open, now closed)
+
+1. **Anonymous `get_keys` harvest of any peer's private key** → `auth_required`;
+   even an authenticated peer gets only its own (`forbidden` otherwise).
+2. **Anonymous `rotate_keys` / `reload_acls` / `get_status`** → `auth_required`;
+   admin actions additionally require scoped credentials.
+3. **Anonymous `get_peers` with a claimed `name` bypassing ACLs** → identity
+   claims are inert; ACL filter binds to the proven identity.
+4. **Stolen peer key** → mesh membership until rotation/revocation
+   (mitigations above); key never transmitted, so passive sniffing of the
+   auth handshake does not yield it.
+5. **Stolen admin secret** → full scope until `admin revoke`; hashes on disk
+   don't leak the secret; secret is never on the wire (HMAC transcript).
+6. **Auth-bombing** → per-source rate limit.
+
+## Residual / accepted risks (explicit)
+
+* **No transport encryption (TLS) yet.** Passive sniffing reveals: register
+  responses (new peer's private key!), peer metadata, admin challenge nonces.
+  Active MitM can impersonate the *server* to a peer during register.
+  Mitigation pending: TLS or SSH-tunnel the control port; enrollment token
+  limits rogue registrations. *This is the highest-value next hardening step.*
+* **Server is a key escrow by design**: it can sign as any peer. Compromise of
+  the server host = full mesh compromise. Hardening `keystore.json` (0600)
+  and host security are the compensating controls. Client-generated keypairs
+  would remove escrow but change the protocol; not in this card.
+* **Migrated peers** (keystore backfill from old `peers.json`) have no stored
+  private key — they cannot pass possession proofs until an admin rotates
+  their keypair (documented operator step).
+* **Registration without enrollment token** is open to anyone reaching the
+  port — IP-restrict the coordination port or set `SHOMESCALE_ENROLL_TOKEN`.
+* Rate limiter is in-memory and per-process (fine for a home/lab coordinator).
+* DoS on TCP/10000 (connection churn) unmitigated beyond message-size limit.
+
+## Out of scope (separate tracked findings)
+
+* Web dashboard: `/api/status` + `/api/topology` are still unauthenticated
+  reads and the UI renders peer data via `innerHTML` (XSS) — separate card.
+* WireGuard data plane itself.
+
+## Test evidence
+
+`tests/test_auth.py` (31 tests): anonymous rejection for every protected
+action, tampered/wrong/replayed proofs, cross-peer key requests, ACL identity
+binding, scope enforcement, revoke-of-admin, revoked-peer, rotation grace +
+expiry, enrollment token, rate limiting, RFC 7748 X25519 vectors on both the
+`cryptography` backend and the pure-Python fallback. Full suite: 112 passed.

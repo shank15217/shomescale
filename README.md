@@ -105,6 +105,32 @@ python3 client.py stop
 
 Isolated groups cannot see each other in peer lists or establish WireGuard tunnels.
 
+## Security (coordination plane)
+
+All coordination actions require authentication (`shomescale-auth-v1`):
+
+* **Peers** prove possession of their own WireGuard private key via an X25519
+  challenge/response — the key itself is never sent. `get_keys` returns only
+  the caller's *own* keypair; `get_peers` ACL filtering binds to the
+  authenticated identity.
+* **Admin actions** (`rotate_keys`, `reload_acls`, `get_status`) require
+  scoped credentials created on the server; only their SHA-256 hashes are
+  stored, and the secret never crosses the wire:
+
+  ```bash
+  python3 server.py admin create --name ops --scopes keys:rotate,status:read
+  python3 server.py admin list
+  python3 server.py admin revoke --id <admin_id>
+  ```
+
+* Optional enrollment gate: set `SHOMESCALE_ENROLL_TOKEN` in the server
+  environment to require a token for `register` (never put it in source).
+* Failed authentications are rate-limited per source; revoked peers are
+  rejected outright; after rotation an old key may only fetch its new keypair
+  for a 10-minute grace window.
+
+See `docs/THREAT_MODEL.md` for the full model and residual risks (no TLS yet).
+
 ## Testing
 
 **Development setup** (Python 3.9–3.13; CI tests the full matrix):

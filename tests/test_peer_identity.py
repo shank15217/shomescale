@@ -23,6 +23,8 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 import server as server_mod
 from shomescale_protocol import send_json, recv_json
+from shomescale_auth import authed_request
+from tests.test_auth import fake_generate_keypair
 from shomescale_store import PeersStore
 from shomescale_store_acls import AclEngine
 
@@ -64,9 +66,25 @@ def register(store, name, port):
     return resp  # uuid + auth_token
 
 
+def authed_rpc(store, req, peer):
+    """Two-message wg-keyproof handshake through the real handle_client."""
+    a, b = socket.socketpair()
+    t = threading.Thread(
+        target=server_mod.handle_client,
+        args=(b, ("203.0.113.9", 40000), store),
+        daemon=True,
+    )
+    t.start()
+    try:
+        return authed_request(None, None, req, peer=peer, connect=lambda: a)
+    finally:
+        a.close()
+    t.join(timeout=5)
+
+
 def get_peers(store, ident):
-    return rpc(store, {"action": "get_peers", "uuid": ident["uuid"],
-                        "auth_token": ident["auth_token"]})
+    return authed_rpc(store, {"action": "get_peers"},
+                      {"uuid": ident["uuid"], "privkey": ident["privkey"]})
 
 
 def make_store_from_dir(d):
@@ -84,11 +102,7 @@ class TestPeerIsolation:
         self.tmpdir = tempfile.mkdtemp()
         self.store = make_store_from_dir(self.tmpdir)
         with unittest.mock.patch("shomescale_rotation.generate_keypair",
-                                  side_effect=iter([
-                                      ("K1" + "A" * 41 + "=", "K1" + "B" * 41 + "="),
-                                      ("K2" + "A" * 41 + "=", "K2" + "B" * 41 + "="),
-                                      ("K3" + "A" * 41 + "=", "K3" + "B" * 41 + "="),
-                                  ])):
+                                  fake_generate_keypair):
             self.alpha = register(self.store, "alpha", 51820)
             self.beta = register(self.store, "beta", 51821)
             self.friend = register(self.store, "friend", 51822)
@@ -138,26 +152,29 @@ class TestPeerIsolation:
         assert resp["status"] == "error"
         assert not resp.get("peers")
 
-    def test_wrong_token_denied(self):
-        resp = rpc(self.store, {"action": "get_peers",
-                                 "uuid": self.alpha["uuid"],
-                                 "auth_token": "de" * 32})
+    def test_wrong_key_denied(self):
+        """A proof computed with the WRONG private key must be rejected."""
+        import base64
+        import os as _os
+        fake_priv = base64.b64encode(_os.urandom(32)).decode()
+        resp = authed_rpc(self.store, {"action": "get_peers"},
+                          {"uuid": self.alpha["uuid"], "privkey": fake_priv})
         assert resp["status"] == "error"
         assert not resp.get("peers")
 
     def test_impersonation_denied(self):
-        """beta's token cannot claim alpha's uuid."""
-        resp = rpc(self.store, {"action": "get_peers",
-                                 "uuid": self.alpha["uuid"],
-                                 "auth_token": self.beta["auth_token"]})
+        """beta's private key cannot claim alpha's uuid."""
+        resp = authed_rpc(self.store, {"action": "get_peers"},
+                          {"uuid": self.alpha["uuid"],
+                           "privkey": self.beta["privkey"]})
         assert resp["status"] == "error"
         assert not resp.get("peers")
 
-    def test_stolen_token_alone_insufficient_wrong_uuid(self):
-        """Random uuid with a valid-looking token still denied."""
-        resp = rpc(self.store, {"action": "get_peers",
-                                 "uuid": "550e8400-e29b-41d4-a716-446655440000",
-                                 "auth_token": self.alpha["auth_token"]})
+    def test_valid_key_wrong_uuid_denied(self):
+        """A real peer key presented for an unknown uuid is denied."""
+        resp = authed_rpc(self.store, {"action": "get_peers"},
+                          {"uuid": "550e8400-e29b-41d4-a716-446655440000",
+                           "privkey": self.alpha["privkey"]})
         assert resp["status"] == "error"
 
     def test_client_daemon_sends_identity(self):
@@ -167,10 +184,8 @@ class TestPeerIsolation:
         src = inspect.getsource(client_daemon.run)
         idx = src.index('"get_peers"')
         window = src[idx - 200: idx + 400]
-        assert "auth_token" in window, \
-            "get_peers request must include the auth token"
-        assert "uuid" in window, \
-            "get_peers request must include the node uuid"
+        assert "peer_auth" in window, \
+            "get_peers request must be bound to the authenticated peer identity"
 
 
 class TestAclSemantics:

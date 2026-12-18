@@ -9,6 +9,9 @@ Usage:
 """
 
 import argparse
+import base64
+import hashlib
+import hmac
 import json
 import logging
 import os
@@ -22,15 +25,26 @@ from shomescale_protocol import send_json, recv_json
 from shomescale_store import PeersStore
 from shomescale_dns import DNSServer
 from shomescale_web import run_web_server
+import shomescale_auth as auth
 
 logger = logging.getLogger("shomescale-server")
+
+# Shared rate limiter for failed authentications (per source address).
+_AUTH_LIMITER = auth.AuthRateLimiter()
+
+
+def _default_admins(store):
+    """AdminEngine colocated with peers.json / keystore.json."""
+    base_dir = os.path.dirname(os.path.abspath(store.keys.store_file))
+    return auth.AdminEngine(os.path.join(base_dir, auth.ADMINS_FILE))
 
 
 # ---------------------------------------------------------------------------
 # Client handler
 # ---------------------------------------------------------------------------
 
-def handle_client(conn, addr, store):
+def handle_client(conn, addr, store, admins=None, limiter=None):
+    limiter = limiter or _AUTH_LIMITER
     try:
         req = recv_json(conn)
     except (ConnectionError, Exception) as e:
@@ -38,11 +52,20 @@ def handle_client(conn, addr, store):
         conn.close()
         return
 
+    response = {}
     try:
         action = req.get("action")
-        response = {}
 
-        if action == "register":
+        if action in auth.PEER_ACTIONS:
+            ident = _auth_peer(req, addr, store, limiter, conn)
+            response = _dispatch_peer(action, req, ident, addr, store)
+        elif action in auth.ADMIN_ACTIONS:
+            _auth_admin(req, addr, store, limiter, conn, admins,
+                        auth.ADMIN_ACTIONS[action])
+            response = _dispatch_admin(action, store)
+        elif action == "register":
+            # Bootstrap trust anchor. Optional enrollment token gate.
+            auth.check_enroll_token(req.get("enroll_token"))
             ok, response = store.register(
                 req["name"],
                 req["pubkey"],
@@ -50,54 +73,23 @@ def handle_client(conn, addr, store):
                 local_endpoint=req.get("local_endpoint"),
             )
             if ok:
-                # Include private key from server-generated keypair
+                # Private key goes ONLY to the registering peer itself.
                 uid = response.get("uuid")
                 if uid:
                     privkey, _, gen = store.keys.get_keypair(uid)
                     if privkey:
                         response["privkey"] = privkey
-        elif action in ("hello", "get_peers", "get_keys"):
-            # Every identity-bearing request must carry a valid identity
-            # (uuid or name) AND the auth token issued at registration.
-            uid, ident_name = store.authenticate(
-                req.get("uuid") or req.get("name"),
-                req.get("auth_token"),
-            )
-            if uid is None:
-                logger.warning("Rejected unauthenticated '%s' from %s", action, addr)
-                response = {
-                    "status": "error",
-                    "msg": "unauthorized: valid uuid/name + auth_token required "
-                           "(re-register this peer if its token was lost)",
-                }
-            elif action == "hello":
-                ok, response = store.hello(
-                    uid,
-                    f"{addr[0]}:{req['port']}",
-                    local_endpoint=req.get("local_endpoint"),
-                )
-            elif action == "get_peers":
-                # ACL-filtered against the authenticated identity; self excluded.
-                response = {"status": "ok", "peers": store.get_peers(source_uuid=uid)}
-            else:  # get_keys — a peer may only fetch its OWN keypair
-                keys = store.get_peer_keys(uid)
-                if keys:
-                    response = {"status": "ok", "keys": keys}
-                else:
-                    response = {"status": "error", "msg": "Unknown peer UUID"}
-        elif action == "rotate_keys":
-            # Admin trigger: rotate all keys
-            rotated = store.rotate_keys()
-            response = {"status": "ok", "rotated_count": len(rotated)}
-            logger.info("Key rotation triggered: %d peers rotated", len(rotated))
-        elif action == "reload_acls":
-            store.reload_acls()
-            response = {"status": "ok", "msg": "ACLs reloaded"}
-        elif action == "get_status":
-            response = {"status": "ok", "data": store.get_status()}
         else:
             response = {"status": "error", "msg": f"Unknown action: {action}"}
         send_json(conn, response)
+    except auth.AuthError as e:
+        limiter.fail(addr[0])
+        logger.warning("Auth rejected from %s (%s): %s", addr,
+                       req.get("action"), e.code)
+        try:
+            send_json(conn, {"status": "error", "code": e.code, "msg": e.msg})
+        except Exception:
+            pass
     except KeyError as e:
         logger.warning("Missing key in request from %s: %s", addr, e)
         try:
@@ -112,6 +104,198 @@ def handle_client(conn, addr, store):
             pass
     finally:
         conn.close()
+
+
+def _auth_peer(req, addr, store, limiter, conn):
+    """wg-keyproof challenge/response. Returns authenticated peer uuid.
+
+    Message 1 carries auth{uuid, client_nonce}; we answer with a challenge
+    and wait for message 2 on the SAME connection carrying auth.proof.
+    The ephemeral private key lives only in this call's stack; the proof is
+    bound to fresh nonces, so it is not replayable.
+    """
+    a = req.get("auth") or {}
+    limiter.check(addr[0])
+    if a.get("method") != "wg-keyproof":
+        raise auth.AuthError("auth_required",
+                             "action requires peer identity proof")
+    uid = str(a.get("uuid", ""))
+    _priv, registered_pub, gen = store.keys.get_keypair(uid)
+    if registered_pub is None:
+        # Unknown uuid: burn the attempt and reject (do not leak existence
+        # via a distinguishable pre-challenge error beyond 'unknown_peer').
+        limiter.fail(addr[0])
+        raise auth.AuthError("unknown_peer", "uuid not registered")
+    if store.keys.is_revoked(uid):
+        # Revoked peers lose BOTH the current key and the rotation grace.
+        limiter.fail(addr[0])
+        raise auth.AuthError("revoked", "peer key material revoked")
+
+    client_nonce = str(a.get("client_nonce", ""))
+    proof = a.get("proof")
+
+    if proof is None:
+        # Issue challenge with a fresh ephemeral keypair, then block for
+        # the client's second message on this connection.
+        eph_priv = os.urandom(32)
+        eph_pub_b64 = base64.b64encode(auth.x25519_pub(eph_priv)).decode()
+        send_json(conn, {"status": "challenge",
+                         "server_nonce": auth.new_nonce(),
+                         "server_pubkey": eph_pub_b64})
+        req2 = recv_json(conn)
+        a2 = req2.get("auth") or {}
+        if (a2.get("uuid") != uid or a2.get("client_nonce") != client_nonce):
+            limiter.fail(addr[0])
+            raise auth.AuthError("bad_challenge",
+                                 "second message does not match challenge")
+        return _verify_peer_proof(uid, registered_pub, eph_priv,
+                                  client_nonce, str(a2.get("server_nonce", "")),
+                                  a2.get("proof"), addr, limiter, store)
+
+    # Single-message path (proof supplied up front is only valid if the
+    # client already knows server nonces - never happens; reject hard).
+    raise auth.AuthError("bad_request",
+                         "proof without challenge is never valid")
+
+
+def _peer_hmac(shared, client_nonce, server_nonce, uid):
+    return hmac.new(
+        shared,
+        auth._transcript(b"peer", client_nonce, server_nonce, uid),
+        hashlib.sha256).hexdigest()
+
+
+def _verify_peer_proof(uid, registered_pub_b64, eph_priv, client_nonce,
+                       server_nonce, proof, addr, limiter, store=None):
+    """Verify possession proof. Returns {"uuid", "grace"}.
+
+    Primary path: proof against the CURRENT registered pubkey.
+    Grace path: proof against the PREVIOUS pubkey, accepted ONLY within
+    AUTH_GRACE_SECONDS after a rotation and ONLY to fetch the new keypair
+    (enforced by the caller via the returned grace flag).
+    """
+    if not proof or not client_nonce or not server_nonce:
+        limiter.fail(addr[0])
+        raise auth.AuthError("bad_request", "missing proof fields")
+    try:
+        client_pub = auth._b64d(registered_pub_b64)
+        shared = auth.x25519(eph_priv, client_pub)
+    except auth.AuthError:
+        limiter.fail(addr[0])
+        # Migrated peers have a placeholder keystore entry (pubkey stored
+        # where privkey goes; pubkey itself is real, but treat any key
+        # problem as a failed possession proof).
+        raise auth.AuthError("invalid_proof", "possession proof failed") from None
+    if hmac.compare_digest(_peer_hmac(shared, client_nonce, server_nonce, uid),
+                           str(proof)):
+        limiter.clear(addr[0])
+        return {"uuid": uid, "grace": False}
+
+    # Grace path: old key right after rotation.
+    if store is not None:
+        prev_pub_b64, rotated_at = store.keys.get_prev_pubkey(uid)
+        if prev_pub_b64 and time.time() - rotated_at < auth.AUTH_GRACE_SECONDS:
+            try:
+                shared_prev = auth.x25519(eph_priv, auth._b64d(prev_pub_b64))
+            except auth.AuthError:
+                shared_prev = None
+            if shared_prev is not None and hmac.compare_digest(
+                    _peer_hmac(shared_prev, client_nonce, server_nonce, uid),
+                    str(proof)):
+                limiter.clear(addr[0])
+                return {"uuid": uid, "grace": True}
+
+    limiter.fail(addr[0])
+    raise auth.AuthError("invalid_proof", "possession proof mismatch")
+
+
+def _auth_admin(req, addr, store, limiter, conn, admins, scope):
+    a = req.get("auth") or {}
+    limiter.check(addr[0])
+    if a.get("method") != "admin-hmac":
+        raise auth.AuthError("auth_required",
+                             "action requires an authenticated admin credential")
+    admin_id = str(a.get("admin_id", ""))
+    if admins is None:
+        raise auth.AuthError("no_admins", "no admin credentials configured")
+
+    server_nonce = auth.new_nonce()
+    client_nonce = str(a.get("client_nonce", ""))
+    if a.get("proof") is None:
+        if not client_nonce:
+            raise auth.AuthError("bad_request", "auth.client_nonce missing")
+        send_json(conn, {"status": "challenge", "server_nonce": server_nonce})
+        req2 = recv_json(conn)
+        a2 = req2.get("auth") or {}
+        if (a2.get("admin_id") != admin_id
+                or a2.get("client_nonce") != client_nonce):
+            limiter.fail(addr[0])
+            raise auth.AuthError("bad_challenge",
+                                 "second message does not match challenge")
+        rec = admins.verify_proof(admin_id, client_nonce,
+                                  str(a2.get("server_nonce", "")),
+                                  a2.get("proof"))
+    else:
+        # Same hard reject as the peer path: pre-supplied proofs are invalid.
+        raise auth.AuthError("bad_request",
+                             "proof without challenge is never valid")
+    if scope not in rec.get("scopes", []):
+        limiter.fail(addr[0])
+        raise auth.AuthError("forbidden_scope",
+                             f"admin credential lacks scope '{scope}'")
+    limiter.clear(addr[0])
+    return rec
+
+
+def _dispatch_peer(action, req, ident, addr, store):
+    """Peer actions; identity `ident['uuid']` is AUTHENTICATED, never
+    client-claimed. `grace=True` means the peer authenticated with its
+    PREVIOUS key inside the rotation grace window: only get_keys is allowed,
+    so a rotated client can fetch its new keypair and nothing else."""
+    uid = ident["uuid"]
+    if ident.get("grace") and action != "get_keys":
+        raise auth.AuthError("stale_key",
+                             "peer key rotated; fetch new keys first")
+    if action == "hello":
+        ok, response = store.hello(uid, f"{addr[0]}:{req['port']}",
+                                   local_endpoint=req.get("local_endpoint"))
+        return response
+    if action == "get_peers":
+        # ACL filtering is bound to the AUTHENTICATED identity. Anonymous
+        # or self-claimed names can no longer bypass ACL filtering.
+        # NOTE: AclEngine matches on peer NAMES, so resolve the
+        # authenticated uuid -> name here; passing the uuid silently
+        # bypasses name-based isolation groups.
+        with store.lock:
+            name = store.peers.get(uid, {}).get("name")
+        if name is None:
+            return {"status": "error", "msg": "Unknown peer"}
+        return {"status": "ok", "peers": store.get_peers(
+            source_name=name)}
+    if action == "get_keys":
+        # Least privilege: a peer may retrieve ONLY its own keypair.
+        requested = req.get("uuid", "")
+        if requested != uid:
+            raise auth.AuthError("forbidden",
+                                 "peers may only retrieve their own keys")
+        keys = store.get_peer_keys(uid)
+        if keys:
+            return {"status": "ok", "keys": keys}
+        return {"status": "error", "msg": "Unknown peer UUID"}
+    return {"status": "error", "msg": f"Unknown action: {action}"}
+
+
+def _dispatch_admin(action, store):
+    if action == "rotate_keys":
+        rotated = store.rotate_keys()
+        logger.info("Key rotation triggered: %d peers rotated", len(rotated))
+        return {"status": "ok", "rotated_count": len(rotated)}
+    if action == "reload_acls":
+        store.reload_acls()
+        return {"status": "ok", "msg": "ACLs reloaded"}
+    if action == "get_status":
+        return {"status": "ok", "data": store.get_status()}
+    return {"status": "error", "msg": f"Unknown action: {action}"}
 
 
 # ---------------------------------------------------------------------------
@@ -221,6 +405,14 @@ def start_server(host, port, bg, log_file, pid_file, peers_file, web_port, dns_p
     server.listen(5)
     logger.info("Coordination server listening on %s:%d", host, port)
 
+    admins = _default_admins(store)
+    logger.info("Admin credentials: %s (%d configured)", admins.path,
+                len(admins.list()))
+    if auth.enroll_token_required() is None:
+        logger.warning("%s not set: registration is OPEN to anyone who can "
+                       "reach the port (bootstrap trust anchor).",
+                       auth.ENROLL_TOKEN_ENV)
+
     threading.Thread(target=run_timeout_checker, args=(store,), daemon=True).start()
 
     if dns_port > 0:
@@ -233,7 +425,9 @@ def start_server(host, port, bg, log_file, pid_file, peers_file, web_port, dns_p
     try:
         while True:
             conn, addr = server.accept()
-            threading.Thread(target=handle_client, args=(conn, addr, store), daemon=True).start()
+            threading.Thread(target=handle_client,
+                             args=(conn, addr, store, admins),
+                             daemon=True).start()
     except KeyboardInterrupt:
         logger.info("Shutting down")
     finally:
@@ -293,13 +487,42 @@ def main():
     subparsers.add_parser("status", help="Check server status")
     subparsers.add_parser("stop", help="Stop the server")
 
+    ap = subparsers.add_parser(
+        "admin", help="Manage scoped admin credentials (server-side hashes only)")
+    admin_sub = ap.add_subparsers(dest="admin_command", required=True)
+    a_create = admin_sub.add_parser("create", help="Create an admin credential")
+    a_create.add_argument("--name", required=True)
+    a_create.add_argument("--scopes", default=",".join(auth.ALL_SCOPES),
+                          help=f"Comma list from: {','.join(auth.ALL_SCOPES)}")
+    admin_sub.add_parser("list", help="List admin credentials (no secrets)")
+    a_revoke = admin_sub.add_parser("revoke", help="Revoke an admin credential")
+    a_revoke.add_argument("--id", required=True)
+
     args = parser.parse_args()
 
     pid_file = os.path.abspath("server.pid")
     log_file = os.path.abspath("server.log")
     peers_file = os.path.abspath("peers.json")
 
-    if args.command == "start":
+    if args.command == "admin":
+        admins = auth.AdminEngine(
+            os.path.join(os.path.dirname(peers_file), auth.ADMINS_FILE))
+        if args.admin_command == "create":
+            scopes = [s.strip() for s in args.scopes.split(",") if s.strip()]
+            admin_id, secret = admins.create(args.name, scopes)
+            print(f"admin_id: {admin_id}")
+            print(f"secret:   {secret}")
+            print("NOTE: the secret is shown ONCE and is not recoverable. "
+                  "Store it in your secrets manager.")
+        elif args.admin_command == "list":
+            for r in admins.list():
+                state = "REVOKED" if r["revoked"] else "active"
+                print(f"{r['id']}  {state:8s} {r['name']:20s} "
+                      f"{','.join(r['scopes'])}")
+        elif args.admin_command == "revoke":
+            ok = admins.revoke(args.id)
+            print("Revoked." if ok else "Unknown admin id.")
+    elif args.command == "start":
         start_server(
             args.host, args.port, args.bg,
             log_file, pid_file, peers_file,

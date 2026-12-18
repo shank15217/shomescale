@@ -71,10 +71,17 @@ def cmd_register(server_host, server_port, name, listen_port, paths):
     local_ip = get_local_ip()
     local_endpoint = f"{local_ip}:{listen_port}" if local_ip else None
 
-    # Server generates keypair and returns privkey+pubkey
+    # Server generates keypair and returns privkey+pubkey.
+    # Registration is the bootstrap trust anchor; if the server sets
+    # SHOMESCALE_ENROLL_TOKEN, present it from our environment (never in
+    # source or config on disk).
     req = {
         "action": "register", "name": name, "pubkey": "", "port": listen_port,
     }
+    from shomescale_auth import ENROLL_TOKEN_ENV
+    enroll = os.environ.get(ENROLL_TOKEN_ENV)
+    if enroll:
+        req["enroll_token"] = enroll
     if local_endpoint:
         req["local_endpoint"] = local_endpoint
     resp = _send_request(server_host, server_port, req)
@@ -168,20 +175,26 @@ def cmd_status(server_host, server_port, paths):
         print(f"Listen Port: {config['listen_port']}")
     else:
         print("Not registered.")
-    if server_host and config:
-        resp = _send_request(server_host, server_port, {
-            "action": "get_peers",
-            "uuid": config.get("uuid") or config["name"],
-            "auth_token": config.get("auth_token", ""),
-        })
-        if resp["status"] == "ok":
-            print(f"Online peers visible to me ({len(resp['peers'])}):")
-            for p in resp["peers"]:
-                print(f"  - {p['name']}: {p['internal_ip']} @ {p['endpoint']}")
+    if server_host:
+        # get_peers now requires an authenticated peer identity; anonymous
+        # callers get auth_required (ACL bypass via anonymous name is gone).
+        from shomescale_auth import authed_request
+        peer_auth = None
+        if config and config.get("uuid") and config.get("privkey"):
+            peer_auth = {"uuid": config["uuid"], "privkey": config["privkey"]}
+        if peer_auth is None:
+            print("Register first: get_peers requires an authenticated identity.")
         else:
-            print(f"Peer fetch rejected: {resp.get('msg', 'unknown error')}")
-    elif server_host:
-        print("Not registered — run 'register' before fetching peers.")
+            resp = authed_request(server_host, server_port,
+                                  {"action": "get_peers"}, peer=peer_auth)
+            if resp["status"] == "ok":
+                print(f"Visible online peers ({len(resp['peers'])}):")
+                for p in resp["peers"]:
+                    print(f"  - {p['name']}: {p['internal_ip']} @ {p['endpoint']}")
+            else:
+                print(f"Peer fetch failed: {resp.get('msg', resp.get('code'))}")
+    else:
+        print("Provide --server to fetch online peers.")
 
 
 # ---------------------------------------------------------------------------

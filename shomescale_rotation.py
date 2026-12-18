@@ -88,6 +88,7 @@ class KeyEngine:
             if peer_uuid not in self.keystore:
                 return None, None, 0
             entry = self.keystore[peer_uuid]
+            entry["prev_pubkey"] = entry["pubkey"]  # grace-rotation window
             privkey, pubkey = generate_keypair()
             entry["privkey"] = privkey
             entry["pubkey"] = pubkey
@@ -104,6 +105,7 @@ class KeyEngine:
             for uid in online_uuids:
                 if uid in self.keystore:
                     entry = self.keystore[uid]
+                    entry["prev_pubkey"] = entry["pubkey"]  # grace-rotation window
                     privkey, pubkey = generate_keypair()
                     entry["privkey"] = privkey
                     entry["pubkey"] = pubkey
@@ -130,6 +132,19 @@ class KeyEngine:
                 return None, 0
             entry = self.keystore[peer_uuid]
             return entry["pubkey"], entry["key_generation"]
+
+    def get_prev_pubkey(self, peer_uuid):
+        """Return (previous pubkey, rotated_at) for the grace-rotation window.
+
+        After a rotation, a peer's OLD key may still authenticate for the
+        narrow purpose of fetching its NEW key (bounded by
+        shomescale_auth.AUTH_GRACE_SECONDS). Revoked peers get no grace.
+        """
+        with self.lock:
+            entry = self.keystore.get(peer_uuid)
+            if not entry or entry.get("revoked"):
+                return None, 0
+            return entry.get("prev_pubkey"), entry.get("last_rotated_at", 0)
 
     def revoke(self, peer_uuid):
         with self.lock:
