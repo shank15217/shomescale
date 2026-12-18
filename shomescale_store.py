@@ -1,5 +1,6 @@
 """shomescale server: thread-safe peers store with ACL support."""
 
+import ipaddress
 import json
 import logging
 import os
@@ -38,6 +39,16 @@ class PeersStore:
         self.start_time = time.time()
         self.acls = AclEngine(acls_file)
         self.keys = KeyEngine(base_dir)
+
+        # Validated internal-IP pool derived from shared constants.
+        self._net = ipaddress.ip_network(
+            f"{shared.INTERNAL_NETWORK}/{shared.INTERNAL_NETMASK}", strict=False
+        )
+        self._ip_prefix = str(self._net.network_address).rsplit(".", 1)[0]
+        _hosts = list(self._net.hosts())  # excludes network + broadcast
+        self._min_octet = int(str(_hosts[0]).rsplit(".", 1)[1])
+        self._max_octet = int(str(_hosts[-1]).rsplit(".", 1)[1])
+
         self._load()
 
     def _load(self):
@@ -75,13 +86,14 @@ class PeersStore:
                         self.name_index[name] = uid
 
             if self.peers:
-                self.ip_counter = (
-                    max(
-                        int(info["internal_ip"].split(".")[-1])
-                        for info in self.peers.values()
-                    )
-                    + 1
-                )
+                # Resume the counter above the highest valid host octet seen.
+                # Malformed internal_ip values are skipped, not fatal.
+                max_octet = 0
+                for info in self.peers.values():
+                    tail = str(info.get("internal_ip", "")).rsplit(".", 1)[-1]
+                    if tail.isdigit():
+                        max_octet = max(max_octet, int(tail))
+                self.ip_counter = max_octet + 1
 
         now = time.time()
         for _uid, info in self.peers.items():
@@ -98,12 +110,23 @@ class PeersStore:
             if gen == 0 and info.get("pubkey"):
                 # No keystore entry - create one (key_generation stays at 1).
                 # Preserve any revocation flag recorded on the peer entry.
+                #
+                # F2 (pubkey-in-privkey fix): a legacy peer's keypair was
+                # generated CLIENT-side, so the server never held its
+                # private key. The old backfill wrote the *pubkey* into the
+                # privkey slot, and any key fetch handed that garbage to the
+                # peer to install as a WireGuard private key. The entry now
+                # carries privkey=None plus a needs_rotation marker: auth
+                # still works (possession proofs verify against the real
+                # pubkey), key distribution stays closed until the first
+                # rotation mints a server-side keypair.
                 self.keys.keystore[uid] = {
-                    "privkey": info["pubkey"],  # we don't have the actual privkey
+                    "privkey": None,
                     "pubkey": info["pubkey"],
                     "key_generation": 1,
                     "last_rotated_at": info.get("registered_at", now),
                     "revoked": bool(info.get("revoked", False)),
+                    "needs_rotation": True,
                 }
             elif gen > 0 and info.get("revoked") and not self.keys.keystore[uid].get("revoked"):
                 # peers.json says revoked but the keystore flag was lost: fail closed
@@ -129,6 +152,27 @@ class PeersStore:
 
     def _name_taken(self, name):
         return name in self.name_index
+
+    def _allocate_ip_unlocked(self):
+        """Allocate a unique internal IP inside the valid host range.
+
+        Wraps around at the end of the pool and skips addresses still in
+        use. Returns None when the pool is exhausted (caller must reject
+        registration instead of emitting invalid/out-of-range addresses).
+        """
+        used = {info.get("internal_ip") for info in self.peers.values()}
+        span = self._max_octet - self._min_octet + 1
+        octet = self.ip_counter
+        if octet < self._min_octet or octet > self._max_octet:
+            octet = self._min_octet
+        for _ in range(span):
+            candidate = f"{self._ip_prefix}.{octet}"
+            if candidate not in used:
+                # Next allocation starts after the one just handed out.
+                self.ip_counter = octet + 1
+                return candidate
+            octet = self._min_octet if octet >= self._max_octet else octet + 1
+        return None
 
     def _resolve_uid_unlocked(self, name_or_uuid):
         """Resolve a name or uuid to a peer uuid. Caller must hold self.lock."""
@@ -196,7 +240,6 @@ class PeersStore:
                 "name": self.peers[uid].get("name"),
                 "revoked": False,
             }
-
     # -- public, lock-protected methods --
 
     def register(self, name, pubkey, endpoint, local_endpoint=None):
@@ -215,9 +258,13 @@ class PeersStore:
                 return False, {"status": "error", "msg": "Name already taken"}
 
             node_uuid = str(uuid.uuid4())
+            internal_ip = self._allocate_ip_unlocked()
+            if internal_ip is None:
+                return False, {
+                    "status": "error",
+                    "msg": "Internal IP pool exhausted",
+                }
             privkey, pubkey = self.keys.create_keypair(node_uuid)
-            prefix = shared.INTERNAL_NETWORK.rsplit(".", 1)[0]
-            internal_ip = f"{prefix}.{self.ip_counter}"
             now = time.time()
             self.peers[node_uuid] = {
                 "name": name,
@@ -234,7 +281,6 @@ class PeersStore:
                 "revoked": False,
             }
             self.name_index[name] = node_uuid
-            self.ip_counter += 1
             self._save_unlocked()
 
         return True, {

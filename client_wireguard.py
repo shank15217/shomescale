@@ -15,6 +15,7 @@ import re
 import socket
 import subprocess
 import sys
+import tempfile
 
 import shared
 
@@ -172,34 +173,50 @@ def generate_conf(config, peers, include_interface=True, subnet=None):
 
 
 def update(conf_full, conf_sync, wg_conf_file="wg0.conf"):
-    """Apply WireGuard config. Uses wg syncconf if interface exists, otherwise wg-quick up."""
-    tmp_sync = "wg_temp.conf"
-    with open(tmp_sync, "w") as f:
-        f.write(conf_sync)
-    os.chmod(tmp_sync, WG_CONF_MODE)
+    """Apply WireGuard config. Uses wg syncconf if interface exists, otherwise wg-quick up.
 
+    The sync temp file is created with mkstemp inside the directory of
+    wg_conf_file (unique name, 0600 from creation, absolute path) and is
+    removed in a finally block, so concurrent invocations cannot collide
+    and no key material leaks on a failure path.
+    """
     abs_conf = os.path.abspath(wg_conf_file)
+    conf_dir = os.path.dirname(abs_conf) or "."
+    fd, tmp_sync = tempfile.mkstemp(
+        prefix="shomescale-wg-sync-", suffix=".conf", dir=conf_dir
+    )
 
     try:
-        subprocess.check_call(
-            ["wg", "show", WG_INTERFACE],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        subprocess.check_call(["wg", "syncconf", WG_INTERFACE, tmp_sync])
-        logger.info("WireGuard config synced.")
-    except subprocess.CalledProcessError:
-        with open(wg_conf_file, "w") as f:
-            f.write(conf_full)
-        os.chmod(wg_conf_file, WG_CONF_MODE)
-        subprocess.check_call(["wg-quick", "up", abs_conf])
-        logger.info("WireGuard interface %s brought up.", WG_INTERFACE)
+        with os.fdopen(fd, "w") as f:
+            f.write(conf_sync)
+        os.chmod(tmp_sync, WG_CONF_MODE)
 
-    os.remove(tmp_sync)
+        try:
+            subprocess.check_call(
+                ["wg", "show", WG_INTERFACE],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            subprocess.check_call(["wg", "syncconf", WG_INTERFACE, tmp_sync])
+            logger.info("WireGuard config synced.")
+        except subprocess.CalledProcessError:
+            _write_conf(abs_conf, conf_full)
+            subprocess.check_call(["wg-quick", "up", abs_conf])
+            logger.info("WireGuard interface %s brought up.", WG_INTERFACE)
+    finally:
+        try:
+            os.remove(tmp_sync)
+        except OSError:
+            pass
 
-    with open(wg_conf_file, "w") as f:
-        f.write(conf_full)
-    os.chmod(wg_conf_file, WG_CONF_MODE)
+    _write_conf(abs_conf, conf_full)
+
+
+def _write_conf(path, content):
+    """Write a private-key-bearing config file with owner-only perms."""
+    with open(path, "w") as f:
+        f.write(content)
+    os.chmod(path, WG_CONF_MODE)
 
 
 def verify_listening_port(config, wg_interface=WG_INTERFACE):

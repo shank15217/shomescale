@@ -27,6 +27,8 @@ RECONNECT_BASE_DELAY = 5        # seconds, base for exponential backoff
 RECONNECT_MAX_DELAY = 120       # seconds, max reconnect delay
 HEARTBEAT_TIMEOUT = 60          # server: seconds before peer considered offline
 CHECK_INTERVAL = 30             # server: seconds between timeout checks
+SOCKET_TIMEOUT = 15             # server: per-connection read/write deadline (seconds)
+MAX_CONCURRENT_CLIENTS = 64     # server: hard cap on simultaneously handled connections
 
 # ---------------------------------------------------------------------------
 # DNS

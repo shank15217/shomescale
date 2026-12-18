@@ -46,6 +46,11 @@ def _default_admins(store):
 def handle_client(conn, addr, store, admins=None, limiter=None):
     limiter = limiter or _AUTH_LIMITER
     try:
+        # Read/write deadline so stalled clients cannot hold a worker forever.
+        conn.settimeout(shared.SOCKET_TIMEOUT)
+    except OSError:
+        pass
+    try:
         req = recv_json(conn)
     except (ConnectionError, Exception) as e:
         logger.debug("Bad request from %s: %s", addr, e)
@@ -191,9 +196,10 @@ def _verify_peer_proof(uid, registered_pub_b64, eph_priv, client_nonce,
         shared = auth.x25519(eph_priv, client_pub)
     except auth.AuthError:
         limiter.fail(addr[0])
-        # Migrated peers have a placeholder keystore entry (pubkey stored
-        # where privkey goes; pubkey itself is real, but treat any key
-        # problem as a failed possession proof).
+        # Any malformed/absent registered pubkey cannot produce a
+        # possession proof: fail identically (no oracle on why). Migrated
+        # legacy peers keep a real pubkey in the keystore (privkey is
+        # None until first rotation - F2), so they authenticate fine.
         raise auth.AuthError("invalid_proof", "possession proof failed") from None
     if hmac.compare_digest(_peer_hmac(shared, client_nonce, server_nonce, uid),
                            str(proof)):
@@ -296,7 +302,19 @@ def _dispatch_peer(action, req, ident, addr, store):
         keys = store.get_peer_keys(uid)
         if keys:
             return {"status": "ok", "keys": keys}
-        return {"status": "error", "msg": "Unknown peer UUID"}
+        if store.is_revoked(uid):
+            # Defense in depth: the auth gate normally denies revoked peers
+            # before dispatch; never answer with a bare error that could be
+            # mistaken for a transient failure by a revoked daemon.
+            raise auth.AuthError("revoked", "peer key material revoked")
+        # F2: migrated legacy peers have no server-side private key
+        # (privkey=None in keystore until the first rotation). Tell the
+        # daemon explicitly so it KEEPS its locally generated keypair
+        # instead of installing garbage; a generic error would read as a
+        # transient fetch failure and retry forever.
+        return {"status": "error", "code": "rotation_required",
+                "msg": "legacy key not held by server; "
+                       "trigger key rotation to migrate"}
     return {"status": "error", "msg": f"Unknown action: {action}"}
 
 
@@ -317,6 +335,73 @@ def _dispatch_admin(action, req, store):
             logger.info("%s by admin: %s", action, resp.get("name"))
         return resp
     return {"status": "error", "msg": f"Unknown action: {action}"}
+
+
+# ---------------------------------------------------------------------------
+# Bounded connection handling
+# ---------------------------------------------------------------------------
+
+class ConnLimiter:
+    """Semaphore-based hard cap on concurrently handled connections.
+
+    try_acquire() is non-blocking: when the cap is reached the accept loop
+    rejects the connection immediately instead of queueing unbounded threads.
+    """
+
+    def __init__(self, limit):
+        if limit < 1:
+            raise ValueError("connection limit must be >= 1")
+        self.limit = limit
+        self._sem = threading.BoundedSemaphore(limit)
+
+    def try_acquire(self):
+        return self._sem.acquire(blocking=False)
+
+    def release(self):
+        self._sem.release()
+
+
+def connection_worker(conn, addr, store, limiter, admins=None):
+    """Run one bounded handler session.
+
+    NOTE: `limiter` here is the ConnLimiter concurrency semaphore; it is
+    deliberately NOT passed to handle_client, whose `limiter` parameter is
+    the auth rate-limiter (_AUTH_LIMITER default). Conflating the two would
+    make every semaphore release look like an auth-counter clear.
+    """
+    try:
+        handle_client(conn, addr, store, admins=admins)
+    finally:
+        limiter.release()
+
+
+def accept_loop(server, store, limiter, admins=None):
+    """Accept connections and dispatch bounded handler threads.
+
+    Returns when the listening socket is closed (OSError). KeyboardInterrupt
+    propagates to the caller.
+    """
+    while True:
+        try:
+            conn, addr = server.accept()
+        except OSError:
+            break
+        if not limiter.try_acquire():
+            logger.warning(
+                "Connection limit (%d) reached; rejecting %s:%s",
+                limiter.limit, addr[0], addr[1],
+            )
+            try:
+                conn.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            conn.close()
+            continue
+        threading.Thread(
+            target=connection_worker,
+            args=(conn, addr, store, limiter, admins),
+            daemon=True,
+        ).start()
 
 
 # ---------------------------------------------------------------------------
@@ -452,11 +537,13 @@ def start_server(host, port, bg, log_file, pid_file, peers_file, web_port, dns_p
         ).start()
 
     try:
-        while True:
-            conn, addr = server.accept()
-            threading.Thread(target=handle_client,
-                             args=(conn, addr, store, admins),
-                             daemon=True).start()
+        # P1-5 wiring: the ONLY accept path is the bounded loop — capped
+        # concurrent handler threads (ConnLimiter) plus the per-connection
+        # SOCKET_TIMEOUT applied inside handle_client. Inline
+        # `accept(); Thread(...)` here would silently orphan the limiter.
+        accept_loop(server, store,
+                    ConnLimiter(shared.MAX_CONCURRENT_CLIENTS),
+                    admins=admins)
     except KeyboardInterrupt:
         logger.info("Shutting down")
     finally:

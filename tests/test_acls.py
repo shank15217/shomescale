@@ -9,10 +9,20 @@ from shomescale_store_acls import AclEngine
 
 
 class TestAclBasic:
-    def test_default_allow_all(self, tmp_path):
-        engine = AclEngine(str(tmp_path / "nonexistent.json"))
+    def test_no_acl_configured_allows_all(self):
+        # F1 decision: AclEngine(None) (operator never adopted ACLs)
+        # stays allow-all so upgrades do not darken the mesh.
+        engine = AclEngine(None)
         assert engine.rules == [{"from": "*", "to": "*", "action": "allow"}]
         assert engine._matches_group("*", "any-node") is True
+
+    def test_configured_but_missing_file_fails_closed(self, tmp_path):
+        # F1: an EXPLICITLY configured ACL file that is missing is a
+        # misconfiguration, not "no policy": deny-all, never allow-all.
+        engine = AclEngine(str(tmp_path / "nonexistent.json"))
+        assert engine.rules == []
+        assert engine.is_allowed("a", "b") is False
+        assert engine.filter_peers("a", [{"name": "b"}]) == []
 
     def test_load_valid_config(self, tmp_path):
         config = tmp_path / "acls.json"
@@ -60,6 +70,9 @@ class TestAclIsolation:
         engine = AclEngine(str(tmp_path / "acls.json"))
         engine.groups = {"isolated1": ["node-a"], "isolated2": ["node-b"]}
         engine.isolation_pairs = [{"group_a": "isolated1", "group_b": "isolated2"}]
+        # F1: a configured-but-missing file fails closed (rules=[]), so the
+        # allow-all policy this test exercises must be stated explicitly.
+        engine.rules = [{"from": "*", "to": "*", "action": "allow"}]
 
         candidates = [
             {"name": "node-x", "uuid": "x"},

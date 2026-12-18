@@ -12,7 +12,7 @@ class TestPeersStore:
     def test_register_new_peer(self, tmp_path):
         with unittest.mock.patch("shomescale_rotation.generate_keypair",
                                   return_value=("A"*43+"=", "B"*43+"=")):
-            store = PeersStore(str(tmp_path / "peers.json"), str(tmp_path / "acls.json"))
+            store = PeersStore(str(tmp_path / "peers.json"), None)
             ok, resp = store.register("node-a", "pubkey", "1.2.3.4:51820")
             assert ok
             assert resp["status"] == "ok"
@@ -22,7 +22,7 @@ class TestPeersStore:
     def test_register_duplicate_name(self, tmp_path):
         with unittest.mock.patch("shomescale_rotation.generate_keypair",
                                   return_value=("A"*43+"=", "B"*43+"=")):
-            store = PeersStore(str(tmp_path / "peers.json"), str(tmp_path / "acls.json"))
+            store = PeersStore(str(tmp_path / "peers.json"), None)
             store.register("node-a", "pubkey", "1.2.3.4:51820")
             ok, resp = store.register("node-a", "pubkey2", "1.2.3.4:51821")
             assert not ok
@@ -32,7 +32,7 @@ class TestPeersStore:
     def test_hello(self, tmp_path):
         with unittest.mock.patch("shomescale_rotation.generate_keypair",
                                   return_value=("A"*43+"=", "B"*43+"=")):
-            store = PeersStore(str(tmp_path / "peers.json"), str(tmp_path / "acls.json"))
+            store = PeersStore(str(tmp_path / "peers.json"), None)
             ok, resp = store.register("node-a", "pubkey", "1.2.3.4:51820")
             _uid = resp["uuid"]
 
@@ -42,7 +42,7 @@ class TestPeersStore:
             assert resp["status"] == "ok"
 
     def test_hello_unknown_name(self, tmp_path):
-        store = PeersStore(str(tmp_path / "peers.json"), str(tmp_path / "acls.json"))
+        store = PeersStore(str(tmp_path / "peers.json"), None)
         ok, resp = store.hello("nonexistent", "1.2.3.4:51820")
         assert not ok
         assert resp["status"] == "error"
@@ -55,7 +55,7 @@ class TestPeersStore:
             idx[0] += 1
             return k
         with unittest.mock.patch("shomescale_rotation.generate_keypair", next_key):
-            store = PeersStore(str(tmp_path / "peers.json"), str(tmp_path / "acls.json"))
+            store = PeersStore(str(tmp_path / "peers.json"), None)
             ok_a, resp_a = store.register("node-a", "pubkey", "1.2.3.4:51820")
             ok_b, resp_b = store.register("node-b", "pubkey2", "1.2.3.4:51821")
             assert ok_a and ok_b

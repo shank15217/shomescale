@@ -64,8 +64,9 @@ class TestIntegrationRegistration:
     """Full registration flow: client-like request → server response."""
 
     def setup_method(self):
-        # Create ACL config
-        self.acls_file = "/tmp/test_int_acls.json"
+        # ACLs unconfigured. F1 semantics: a CONFIGURED file that is
+        # missing fails closed (deny-all), so "no ACLs" must be None.
+        self.acls_file = None
         self.peers_file = "/tmp/test_int_peers.json"
 
         # Create empty peers file
@@ -82,7 +83,8 @@ class TestIntegrationRegistration:
         self.thread.join(timeout=2)
         for f in [self.acls_file, self.peers_file]:
             try:
-                os.remove(f)
+                if f:
+                    os.remove(f)
             except OSError:
                 pass
 
@@ -279,7 +281,8 @@ class TestIntegrationWithACLs:
         self.thread.join(timeout=2)
         for f in [self.acls_file, self.peers_file]:
             try:
-                os.remove(f)
+                if f:
+                    os.remove(f)
             except OSError:
                 pass
 
