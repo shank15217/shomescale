@@ -1,10 +1,7 @@
 """shomescale test suite - PeersStore tests."""
 
-import json
 import sys
 import os
-import threading
-import time
 import unittest.mock
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
@@ -37,7 +34,7 @@ class TestPeersStore:
                                   return_value=("A"*43+"=", "B"*43+"=")):
             store = PeersStore(str(tmp_path / "peers.json"), str(tmp_path / "acls.json"))
             ok, resp = store.register("node-a", "pubkey", "1.2.3.4:51820")
-            uid = resp["uuid"]
+            _uid = resp["uuid"]
 
             # Update heartbeat by name
             ok, resp = store.hello("node-a", "1.2.3.4:51821")

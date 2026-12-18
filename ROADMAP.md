@@ -12,7 +12,8 @@ Status legend: ✅ Done | ⚠️ Partial | ❌ Not Started | 🔜 Next
 | DNS resolution (`*.shomescale`) | ✅ | `dnsmasq` forwarding to server port 53 |
 | Web dashboard (`:8080`) | ✅ | Peer list, topology graph, ACL rules |
 | Key rotation & revocation | ✅ | Server-managed keypairs, gen counter, live update |
-| Test framework (pytest) | ✅ | 64 tests, unit + protocol + ACL + rotation + DNS + dashboard + integration |
+| Test framework (pytest) | ✅ | 81 tests, unit + protocol + ACL + rotation + DNS + dashboard + integration + local mesh |
+| CI (GitHub Actions) | ✅ | pytest matrix py3.9–3.13 + ruff/mypy baseline on push/PR |
 
 ## 🚧 Current Roadmap
 
@@ -35,6 +36,7 @@ Status legend: ✅ Done | ⚠️ Partial | ❌ Not Started | 🔜 Next
 | No TLS on coordination channel | Medium | Keys sent over TCP in plaintext on LAN |
 | Server is single point of failure | High | No HA/redundancy |
 | No client auto-reconnect (TCP) | Medium | Backoff works, but no exponential jitter |
+| Lint baseline debts | Low | ruff `E501` (24 long lines) ignored; re-enable in `pyproject.toml` when wrapped |
 
 ## 📋 Test Coverage Status
 
@@ -47,4 +49,5 @@ Status legend: ✅ Done | ⚠️ Partial | ❌ Not Started | 🔜 Next
 | DNS server | 13 | ✅ Complete |
 | Web dashboard | 10 | ✅ Complete |
 | Integration | 5 | ✅ Complete |
-| **Total** | **64** | ✅ **All passing** |
+| Local mesh | 17 | ✅ Complete |
+| **Total** | **81** | ✅ **All passing** |

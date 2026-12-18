@@ -162,7 +162,7 @@ class AclEngine:
 
     def is_allowed(self, source_name, dest_name):
         """Check if two peers can communicate (symmetric).
-        
+
         WireGuard tunnels are bidirectional - if A can reach B, B can reach A.
         Isolation pairs are checked symmetrically.
         """
@@ -193,14 +193,14 @@ class AclEngine:
 
     def get_rules_data(self, peers_info=None):
         """Return structured rule data for the dashboard table and topology graph.
-        
+
         Returns a dict with:
           - groups: {name: [members]} with resolved peer names
           - isolations: list of {group_a, group_b, members_a, members_b}
           - legacy_rules: the old-style rules list (compatibility)
         """
         groups = {k: list(v) for k, v in self.groups.items()}
-        
+
         # Resolve group membership with actual peer names
         resolved_groups = {}
         for grp_name, patterns in groups.items():
@@ -233,7 +233,7 @@ class AclEngine:
                 "group_b": b,
                 "members_b": resolved_groups.get(b, [b]),
             })
-        
+
         return {
             "groups": resolved_groups,
             "isolations": isolations,

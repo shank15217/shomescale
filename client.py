@@ -152,7 +152,6 @@ def cmd_stop(paths):
 
 def cmd_status(server_host, server_port, paths):
     from client_wireguard import is_up
-    from client_daemon import run as daemon_run  # noqa: unused, just import
     from client_daemon import daemonize_check_stale, load_config as load_conf
 
     config = load_conf(paths["config"])

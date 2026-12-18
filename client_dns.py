@@ -10,6 +10,7 @@ Configures a local dnsmasq that:
 import logging
 import os
 import subprocess
+import sys
 import time
 
 logger = logging.getLogger("shomescale-dns")
@@ -68,8 +69,8 @@ def clean_dns():
 # Internal state
 # ---------------------------------------------------------------------------
 
-_upstream_ns = []
-_search_domains = []
+_upstream_ns: list = []
+_search_domains: list = []
 
 
 def _read_resolv_conf():
@@ -198,4 +199,4 @@ def ensure_dnsmasq():
         subprocess.check_call(["dnf", "install", "-y", "dnsmasq"])
     else:
         logger.error("Unsupported distro. Install dnsmasq manually.")
-        import sys; sys.exit(1)
+        sys.exit(1)

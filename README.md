@@ -1,5 +1,7 @@
 # shomescale
 
+[![CI](https://github.com/shank15217/shomescale/actions/workflows/ci.yml/badge.svg)](https://github.com/shank15217/shomescale/actions/workflows/ci.yml)
+
 A from-scratch WireGuard mesh VPN implementation built to understand how private mesh networks work. Features central coordination, DNS resolution, ACL-based group isolation, server-managed key rotation, and a web dashboard.
 
 ## Architecture
@@ -105,15 +107,26 @@ Isolated groups cannot see each other in peer lists or establish WireGuard tunne
 
 ## Testing
 
+**Development setup** (Python 3.9–3.13; CI tests the full matrix):
+
 ```bash
-# Run full suite
-uv run pytest tests/ -v
+# Option A: uv (recommended)
+uv sync --extra dev
+
+# Option B: plain venv
+python3 -m venv .venv
+.venv/bin/pip install -r requirements-dev.txt
+
+# Run full suite (81 tests, ~30s; no root or kernel WireGuard needed —
+# tests bind ephemeral ports only)
+uv run pytest tests/ -v            # or: .venv/bin/python -m pytest tests/ -v
 
 # Run specific test file
 uv run pytest tests/test_integration.py -v
 
-# Run with verbose output
-uv run pytest tests/ --tb=short
+# Lint + type-check baseline (both must stay clean)
+uv run ruff check .
+uv run mypy .
 ```
 
 **Test coverage (81 tests):**
@@ -159,7 +172,7 @@ See [ROADMAP.md](ROADMAP.md) for the full feature roadmap and technical debt tra
 
 ## Requirements
 
-- Python 3.9+
+- Python 3.9+ (runtime is stdlib-only; dev/test deps in `requirements-dev.txt`)
 - WireGuard (`wg`, `wg-quick`)
 - `dnsmasq` (client DNS forwarding)
 - `dnspython` (test suite only)

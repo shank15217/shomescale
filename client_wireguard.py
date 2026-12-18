@@ -9,12 +9,12 @@ endpoint. This mirrors Tailscale's Direct > DERP priority.
 """
 
 import ipaddress
-import json
 import logging
 import os
 import re
 import socket
 import subprocess
+import sys
 
 import shared
 
@@ -54,14 +54,14 @@ def ensure():
                 subprocess.check_call(["dnf", "install", "-y", "kmod-wireguard", "wireguard-tools"])
         except subprocess.CalledProcessError as e:
             logger.error("Failed to install WireGuard: %s", e)
-            import sys; sys.exit(1)
+            sys.exit(1)
     else:
         logger.error("Unsupported distribution. Install WireGuard manually.")
-        import sys; sys.exit(1)
+        sys.exit(1)
 
     if not is_installed():
         logger.error("WireGuard installation failed.")
-        import sys; sys.exit(1)
+        sys.exit(1)
 
 
 def is_installed():
