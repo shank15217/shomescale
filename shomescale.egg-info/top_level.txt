@@ -1,0 +1,12 @@
+client
+client_daemon
+client_dns
+client_wireguard
+server
+shared
+shomescale_dns
+shomescale_protocol
+shomescale_rotation
+shomescale_store
+shomescale_store_acls
+shomescale_web

@@ -56,27 +56,35 @@ def handle_client(conn, addr, store):
                     privkey, _, gen = store.keys.get_keypair(uid)
                     if privkey:
                         response["privkey"] = privkey
-        elif action == "hello":
-            ok, response = store.hello(
-                req["name"],
-                f"{addr[0]}:{req['port']}",
-                local_endpoint=req.get("local_endpoint"),
+        elif action in ("hello", "get_peers", "get_keys"):
+            # Every identity-bearing request must carry a valid identity
+            # (uuid or name) AND the auth token issued at registration.
+            uid, ident_name = store.authenticate(
+                req.get("uuid") or req.get("name"),
+                req.get("auth_token"),
             )
-        elif action == "get_peers":
-            requestor = req.get("name", "")
-            show_all = requestor != ""  # if client identifies, include their own entry
-            response = {"status": "ok", "peers": store.get_peers(
-                source_name=requestor,
-                include_self=show_all,
-            )}
-        elif action == "get_keys":
-            # Client requests its own keypair (server-generated)
-            peer_uuid = req.get("uuid", "")
-            keys = store.get_peer_keys(peer_uuid)
-            if keys:
-                response = {"status": "ok", "keys": keys}
-            else:
-                response = {"status": "error", "msg": "Unknown peer UUID"}
+            if uid is None:
+                logger.warning("Rejected unauthenticated '%s' from %s", action, addr)
+                response = {
+                    "status": "error",
+                    "msg": "unauthorized: valid uuid/name + auth_token required "
+                           "(re-register this peer if its token was lost)",
+                }
+            elif action == "hello":
+                ok, response = store.hello(
+                    uid,
+                    f"{addr[0]}:{req['port']}",
+                    local_endpoint=req.get("local_endpoint"),
+                )
+            elif action == "get_peers":
+                # ACL-filtered against the authenticated identity; self excluded.
+                response = {"status": "ok", "peers": store.get_peers(source_uuid=uid)}
+            else:  # get_keys — a peer may only fetch its OWN keypair
+                keys = store.get_peer_keys(uid)
+                if keys:
+                    response = {"status": "ok", "keys": keys}
+                else:
+                    response = {"status": "error", "msg": "Unknown peer UUID"}
         elif action == "rotate_keys":
             # Admin trigger: rotate all keys
             rotated = store.rotate_keys()

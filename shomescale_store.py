@@ -1,8 +1,10 @@
 """shomescale server: thread-safe peers store with ACL support."""
 
+import hmac
 import json
 import logging
 import os
+import secrets
 import threading
 import time
 import uuid
@@ -109,6 +111,8 @@ class PeersStore:
             json.dump(data, f, indent=2)
             f.flush()
             os.fsync(f.fileno())
+        # peers.json holds per-peer auth tokens (and privkeys): owner-only.
+        os.chmod(tmp, 0o600)
         os.replace(tmp, self.peers_file)
 
     def _name_taken(self, name):
@@ -129,12 +133,14 @@ class PeersStore:
 
             node_uuid = str(uuid.uuid4())
             privkey, pubkey = self.keys.create_keypair(node_uuid)
+            auth_token = secrets.token_hex(32)
             prefix = shared.INTERNAL_NETWORK.rsplit(".", 1)[0]
             internal_ip = f"{prefix}.{self.ip_counter}"
             now = time.time()
             self.peers[node_uuid] = {
                 "name": name,
                 "uuid": node_uuid,
+                "auth_token": auth_token,
                 "pubkey": pubkey,
                 "endpoint": endpoint,
                 "local_endpoint": local_endpoint,
@@ -154,6 +160,7 @@ class PeersStore:
             "internal_ip": internal_ip,
             "uuid": node_uuid,
             "name": name,
+            "auth_token": auth_token,
         }
 
     def rotate_keys(self):
@@ -199,36 +206,95 @@ class PeersStore:
 
         return True, {"status": "ok"}
 
-    def get_peers(self, source_name=None, source_uuid=None, include_self=False):
-        """Return list of online peers filtered by ACL rules.
+    def authenticate(self, identity, supplied_secret):
+        """Verify a peer identity (uuid or name) against its registration secret.
 
-        Only returns peers that the requesting peer is allowed to see.
-        If include_self is True, the requesting peer is included in the results.
+        Returns (uuid, name) on success, (None, None) on any failure.
+        Peers registered before auth secrets existed have none stored and
+        therefore cannot authenticate (they must re-register).
+        Comparison is constant-time.
+        """
+        if not identity or not supplied_secret:
+            return None, None
+        with self.lock:
+            info = self.peers.get(identity)
+            if info is None:
+                uid = self.name_index.get(identity)
+                info = self.peers.get(uid) if uid else None
+            if info is None:
+                return None, None
+            stored = info.get("auth_token") or ""
+            if not stored or not hmac.compare_digest(stored, supplied_secret):
+                return None, None
+            return info["uuid"], info["name"]
+
+    def get_peers(self, source_name=None, source_uuid=None, all_peers=False):
+        """Return list of online peers the requesting peer is allowed to see.
+
+        Identity resolution: source_uuid wins, then source_name (a name or a
+        uuid). ACL rules are evaluated against the resolved canonical *name*
+        so name-pattern rules work regardless of how the client identified.
+
+        Deny-by-default: a request whose identity cannot be resolved gets an
+        empty list — anonymous peer-list requests must never bypass ACL
+        filtering. The requester's own entry is always excluded.
+
+        all_peers=True skips ACL/self filtering entirely. Trusted admin
+        surfaces (web dashboard) only — never reachable via the client
+        protocol.
         """
         with self.lock:
-            candidates = []
-            for uid, info in self.peers.items():
-                if not info["online"]:
-                    continue
-                if not include_self and source_name and info.get("name") == source_name:
-                    continue
-                if not include_self and source_uuid and uid == source_uuid:
-                    continue
-                candidates.append({
-                    "name": info["name"],
-                    "uuid": uid,
-                    "pubkey": info["pubkey"],
-                    "endpoint": info["endpoint"],
-                    "local_endpoint": info.get("local_endpoint"),
-                    "internal_ip": info["internal_ip"],
-                    "allowed_ips": info["internal_ip"] + "/32",
-                    "key_generation": self.keys.get_pubkey(uid)[1],
-                })
+            # Resolve identity -> (uuid, canonical name)
+            resolved_uuid = None
+            resolved_name = None
+            if source_uuid and source_uuid in self.peers:
+                resolved_uuid = source_uuid
+                resolved_name = self.peers[source_uuid]["name"]
+            elif source_name:
+                if source_name in self.peers:  # uuid passed as name
+                    resolved_uuid = source_name
+                    resolved_name = self.peers[source_name]["name"]
+                elif source_name in self.name_index:
+                    resolved_uuid = self.name_index[source_name]
+                    resolved_name = source_name
 
-            # Apply ACL filtering
-            allowed = self.acls.filter_peers(source_name or source_uuid, candidates)
+            if all_peers:
+                candidates = []
+                for uid, info in self.peers.items():
+                    if not info["online"]:
+                        continue
+                    candidates.append(self._peer_entry(uid, info))
+                return candidates
+
+            if resolved_name is None:
+                logger.warning(
+                    "get_peers from unresolvable identity %r; returning no peers",
+                    source_uuid or source_name)
+                return []
+
+            candidates = [
+                self._peer_entry(uid, info)
+                for uid, info in self.peers.items()
+                if info["online"] and uid != resolved_uuid
+            ]
+
+            # Apply ACL filtering against the canonical name
+            allowed = self.acls.filter_peers(resolved_name, candidates)
 
         return allowed
+
+    def _peer_entry(self, uid, info):
+        """Build a peer-list entry (caller must hold self.lock)."""
+        return {
+            "name": info["name"],
+            "uuid": uid,
+            "pubkey": info["pubkey"],
+            "endpoint": info["endpoint"],
+            "local_endpoint": info.get("local_endpoint"),
+            "internal_ip": info["internal_ip"],
+            "allowed_ips": info["internal_ip"] + "/32",
+            "key_generation": self.keys.get_pubkey(uid)[1],
+        }
 
     def get_peer_keys(self, peer_uuid):
         """Get the current keypair for a peer (privkey + pubkey + generation)."""

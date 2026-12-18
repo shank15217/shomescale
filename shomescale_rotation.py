@@ -62,6 +62,8 @@ class KeyEngine:
             json.dump(self.keystore, f, indent=2)
             f.flush()
             os.fsync(f.fileno())
+        # keystore holds private keys: owner-only.
+        os.chmod(tmp, 0o600)
         os.replace(tmp, self.store_file)
 
     # -- public API --

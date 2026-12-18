@@ -43,10 +43,14 @@ def send_request(server_host, server_port, req, timeout=10):
         sock.close()
     return resp
 
-def fetch_my_keys(server_host, server_port, node_id):
-    """Fetch current keypair from server. Updates config if server gen is newer."""
+def fetch_my_keys(server_host, server_port, node_id, auth_token=None):
+    """Fetch my own keypair from server. Updates config if server gen is newer.
+
+    The server only returns keys for the authenticated identity, so the
+    request must carry both the node id and the registration auth token.
+    """
     keys_resp = send_request(server_host, server_port, {
-        "action": "get_keys", "uuid": node_id
+        "action": "get_keys", "uuid": node_id, "auth_token": auth_token,
     })
     if keys_resp["status"] == "ok" and "keys" in keys_resp:
         return keys_resp["keys"]
@@ -63,6 +67,11 @@ def run(config, config_file, server_host, server_port):
 
     # Use UUID for identity if available (newer servers), fall back to name
     node_id = config.get("uuid") or config["name"]
+    auth_secret = config.get("auth_token")
+    if not auth_secret:
+        logger.error(
+            "No auth_token in config — this peer predates server identity "
+            "enforcement. Re-register it to obtain a token.")
 
     # Detect local LAN IP for local mesh (direct LAN connections)
     local_ip = get_local_ip()
@@ -82,7 +91,7 @@ def run(config, config_file, server_host, server_port):
     setup_dns(server_host, server_dns_port=53)
 
     # Fetch current keypair from server (handles key rotation recovery)
-    keys = fetch_my_keys(server_host, server_port, node_id)
+    keys = fetch_my_keys(server_host, server_port, node_id, auth_secret)
     if keys:
         local_gen = config.get("key_generation", 0)
         server_gen = keys["key_generation"]
@@ -109,7 +118,8 @@ def run(config, config_file, server_host, server_port):
 
     while not _stop_requested:
         try:
-            req = {"action": "hello", "name": node_id, "port": config["listen_port"]}
+            req = {"action": "hello", "uuid": node_id, "port": config["listen_port"],
+                   "auth_token": auth_secret}
             # Include local endpoint for LAN-direct mesh
             if local_ip:
                 req["local_endpoint"] = f"{local_ip}:{config['listen_port']}"
@@ -124,7 +134,7 @@ def run(config, config_file, server_host, server_port):
             now = time.time()
             if now - last_peer_check > shared.PEER_CHECK_INTERVAL:
                 # Fetch my latest keys from server
-                keys = fetch_my_keys(server_host, server_port, node_id)
+                keys = fetch_my_keys(server_host, server_port, node_id, auth_secret)
                 if keys:
                     server_gen = keys["key_generation"]
                     if server_gen > last_key_gen:
@@ -140,8 +150,13 @@ def run(config, config_file, server_host, server_port):
                         # Force WG update regardless of peer hash
                         last_peers_hash = None
 
-                # Fetch peer list
-                peers_resp = send_request(server_host, server_port, {"action": "get_peers"})
+                # Fetch peer list — server ACL-filters this against our
+                # authenticated identity, so we must present uuid + token.
+                peers_resp = send_request(server_host, server_port, {
+                    "action": "get_peers",
+                    "uuid": node_id,
+                    "auth_token": auth_secret,
+                })
                 if peers_resp["status"] == "ok":
                     peers = peers_resp["peers"]
                     peers_json = json.dumps(peers, sort_keys=True)
@@ -161,6 +176,8 @@ def run(config, config_file, server_host, server_port):
                         last_peers_hash = peers_hash
 
                     last_peer_check = now
+                else:
+                    logger.error("Peer fetch rejected: %s", peers_resp.get("msg"))
 
         except (ConnectionRefusedError, ConnectionError, OSError, RuntimeError) as e:
             consecutive_failures += 1

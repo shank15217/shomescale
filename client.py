@@ -89,6 +89,10 @@ def cmd_register(server_host, server_port, name, listen_port, paths):
             "listen_port": listen_port,
             "server_host": server_host, "server_port": server_port,
         }
+        # Auth token issued at registration: proves our identity on later
+        # hello/get_keys/get_peers requests. Treat like a private key.
+        if resp.get("auth_token"):
+            config["auth_token"] = resp["auth_token"]
         if local_ip:
             config["local_ip"] = local_ip
         _save_config(paths["config"], config)
@@ -164,14 +168,20 @@ def cmd_status(server_host, server_port, paths):
         print(f"Listen Port: {config['listen_port']}")
     else:
         print("Not registered.")
-    if server_host:
-        resp = _send_request(server_host, server_port, {"action": "get_peers"})
+    if server_host and config:
+        resp = _send_request(server_host, server_port, {
+            "action": "get_peers",
+            "uuid": config.get("uuid") or config["name"],
+            "auth_token": config.get("auth_token", ""),
+        })
         if resp["status"] == "ok":
-            print(f"Online peers ({len(resp['peers'])}):")
+            print(f"Online peers visible to me ({len(resp['peers'])}):")
             for p in resp["peers"]:
                 print(f"  - {p['name']}: {p['internal_ip']} @ {p['endpoint']}")
-    else:
-        print("Provide --server to fetch online peers.")
+        else:
+            print(f"Peer fetch rejected: {resp.get('msg', 'unknown error')}")
+    elif server_host:
+        print("Not registered — run 'register' before fetching peers.")
 
 
 # ---------------------------------------------------------------------------

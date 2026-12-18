@@ -56,10 +56,46 @@ class TestPeersStore:
             return k
         with unittest.mock.patch("shomescale_rotation.generate_keypair", next_key):
             store = PeersStore(str(tmp_path / "peers.json"), str(tmp_path / "acls.json"))
-            store.register("node-a", "pubkey", "1.2.3.4:51820")
-            store.register("node-b", "pubkey2", "1.2.3.4:51821")
+            ok_a, resp_a = store.register("node-a", "pubkey", "1.2.3.4:51820")
+            ok_b, resp_b = store.register("node-b", "pubkey2", "1.2.3.4:51821")
+            assert ok_a and ok_b
+            assert resp_a.get("auth_token") and resp_b.get("auth_token")
 
-            # Get peers without source (should return all, including self since
-            # store.get_peers doesn't filter when no source_name given)
-            peers = store.get_peers()
-            assert len(peers) >= 2
+            # Anonymous call returns nothing (deny-by-default)
+            assert store.get_peers() == []
+
+            # Identified by name: sees the other node, never itself
+            names = [p["name"] for p in store.get_peers(source_name="node-a")]
+            assert names == ["node-b"]
+
+            # Identified by uuid: resolves to canonical name for ACL matching
+            uid_b = store.name_index["node-b"]
+            names = [p["name"] for p in store.get_peers(source_uuid=uid_b)]
+            assert names == ["node-a"]
+
+            # Unresolvable identity also returns nothing
+            assert store.get_peers(source_name="ghost-node") == []
+
+            # all_peers=True is the trusted admin path (dashboard only)
+            assert len(store.get_peers(all_peers=True)) == 2
+
+    def test_authenticate(self, tmp_path):
+        with unittest.mock.patch("shomescale_rotation.generate_keypair",
+                                  return_value=("A" * 43 + "=", "B" * 43 + "=")):
+            store = PeersStore(str(tmp_path / "peers.json"), str(tmp_path / "acls.json"))
+            ok, resp = store.register("auth-node", "pubkey", "1.2.3.4:51820")
+        uid = resp["uuid"]
+        tok = resp["auth_token"]
+
+        assert store.authenticate(uid, tok) == (uid, "auth-node")
+        assert store.authenticate("auth-node", tok) == (uid, "auth-node")
+        # missing / wrong secret, unknown identity
+        assert store.authenticate(uid, None) == (None, None)
+        assert store.authenticate(uid, "") == (None, None)
+        assert store.authenticate(uid, "f" * 64) == (None, None)
+        assert store.authenticate("ghost", tok) == (None, None)
+        # legacy peer without a stored secret cannot authenticate
+        legacy_uid = "11111111-2222-3333-4444-555555555555"
+        with store.lock:
+            store.peers[legacy_uid] = {"name": "legacy", "uuid": legacy_uid}
+        assert store.authenticate("legacy", "anything") == (None, None)

@@ -102,36 +102,22 @@ class AclEngine:
     def filter_peers(self, source_name, candidates):
         """Filter peer list based on ACL rules.
 
-        For each candidate, check if source_name is allowed to see it.
-        Symmetric isolation: if source is in isolation pair with dest,
-        neither can see the other.
-        Returns only allowed peers.
+        Deny-by-default: an unidentified source (None/empty) sees nothing —
+        anonymous peer-list requests must never return peers.
+
+        Visibility is symmetric: WireGuard tunnels are bidirectional, so a
+        candidate is only shown when communication is allowed in BOTH
+        directions (isolation pairs are also checked symmetrically).
         """
-        if source_name is None:
-            # No identity provided (e.g. API call without auth) - return all
-            return candidates
+        if not source_name:
+            return []
 
         allowed = []
         for peer in candidates:
             dest_name = peer.get("name", "")
-
-            # Check symmetric isolation first
-            if self._is_isolated(source_name, dest_name):
-                continue
-
-            # Check allow rules
-            for rule in self.rules:
-                from_spec = rule.get("from", "*")
-                to_spec = rule.get("to", "*")
-                action = rule.get("action", "allow")
-
-                if self._peers_in_set(from_spec, source_name) and self._peers_in_set(
-                    to_spec, dest_name
-                ):
-                    if action == "allow":
-                        allowed.append(peer)
-                    break  # first match wins
-
+            if self.is_allowed(source_name, dest_name) and \
+                    self.is_allowed(dest_name, source_name):
+                allowed.append(peer)
         return allowed
 
     def _is_isolated(self, source_name, dest_name):
@@ -165,6 +151,7 @@ class AclEngine:
 
         WireGuard tunnels are bidirectional - if A can reach B, B can reach A.
         Isolation pairs are checked symmetrically.
+        If no rule matches, the default is DENY (matches the module docstring).
         """
         # Check symmetric isolation first
         if self._is_isolated(source_name, dest_name):
@@ -179,7 +166,7 @@ class AclEngine:
                 to_spec, dest_name
             ):
                 return action == "allow"
-        return True
+        return False
 
     def get_rules_summary(self):
         """Return a human-readable summary of ACL rules."""
