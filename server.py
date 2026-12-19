@@ -27,6 +27,31 @@ logger = logging.getLogger("shomescale-server")
 
 
 # ---------------------------------------------------------------------------
+# Route admin (design §4.2.2 step 4 — authenticated admin action, S2 gate)
+# ---------------------------------------------------------------------------
+
+def _handle_route_admin(store, action, req):
+    ok, err = store.check_admin_token(req.get("admin_token"))
+    if not ok:
+        return err
+    if action == "list_routes":
+        return {"status": "ok", "routes": store.list_routes(),
+                "epoch": store.epoch}
+    if action == "approve_route":
+        _, resp = store.approve_route(
+            req.get("uuid") or req.get("name", ""),
+            req.get("cidr", ""),
+            mode=req.get("mode", "nat"),
+        )
+        return resp
+    if action == "revoke_route":
+        _, resp = store.revoke_route(
+            req.get("uuid") or req.get("name", ""), req.get("cidr", ""))
+        return resp
+    return {"status": "error", "msg": "unreachable"}
+
+
+# ---------------------------------------------------------------------------
 # Client handler
 # ---------------------------------------------------------------------------
 
@@ -56,19 +81,43 @@ def handle_client(conn, addr, store):
                     privkey, _, gen = store.keys.get_keypair(uid)
                     if privkey:
                         response["privkey"] = privkey
+                adv = req.get("advertised_routes")
+                if uid and adv is not None:
+                    _, adv_resp = store.advertise(uid, adv)
+                    response["routes"] = adv_resp
         elif action == "hello":
             ok, response = store.hello(
                 req["name"],
                 f"{addr[0]}:{req['port']}",
                 local_endpoint=req.get("local_endpoint"),
             )
+            if ok:
+                response["epoch"] = store.epoch
+                adv = req.get("advertised_routes")
+                if adv is not None:
+                    ok_a, adv_resp = store.advertise(req["name"], adv)
+                    if ok_a and (adv_resp.get("accepted")
+                                 or adv_resp.get("rejected")):
+                        response["routes"] = adv_resp
         elif action == "get_peers":
             requestor = req.get("name", "")
             show_all = requestor != ""  # if client identifies, include their own entry
             response = {"status": "ok", "peers": store.get_peers(
                 source_name=requestor,
                 include_self=show_all,
-            )}
+            ), "epoch": store.epoch}
+            if show_all:
+                # Router-role payload (S2): own route state + server-rendered
+                # per-prefix source sets so the router enforces the SAME ACL
+                # the control plane advertises (design §4.2.4, T4).
+                routes_self, router_rules = store.routes_self_and_rules(
+                    requestor)
+                if routes_self:
+                    response["routes_self"] = routes_self
+                if router_rules:
+                    response["router_rules"] = router_rules
+        elif action in ("approve_route", "revoke_route", "list_routes"):
+            response = _handle_route_admin(store, action, req)
         elif action == "get_keys":
             # Client requests its own keypair (server-generated)
             peer_uuid = req.get("uuid", "")
@@ -179,8 +228,9 @@ def daemonize(log_file, pid_file):
 # Server commands
 # ---------------------------------------------------------------------------
 
-def start_server(host, port, bg, log_file, pid_file, peers_file, web_port, dns_port, acls_file):
-    store = PeersStore(peers_file, acls_file)
+def start_server(host, port, bg, log_file, pid_file, peers_file, web_port, dns_port, acls_file,
+                 admin_token=None):
+    store = PeersStore(peers_file, acls_file, admin_token=admin_token)
 
     if pid_file and check_stale_pid(pid_file):
         print(f"Server already running (check {pid_file})")
@@ -281,6 +331,10 @@ def main():
     sp.add_argument("--web-port", type=int, default=0, help="Web dashboard port (0=disabled)")
     sp.add_argument("--dns-port", type=int, default=0, help="DNS server port (0=disabled)")
     sp.add_argument("--acls", default=None, help="Path to acls.json")
+    sp.add_argument("--admin-token-file", default=None,
+                    help="File holding the admin token (or set "
+                         "SHOMESCALE_ADMIN_TOKEN). Unset => admin actions "
+                         "refused (fail closed).")
 
     subparsers.add_parser("status", help="Check server status")
     subparsers.add_parser("stop", help="Stop the server")
@@ -292,10 +346,15 @@ def main():
     peers_file = os.path.abspath("peers.json")
 
     if args.command == "start":
+        admin_token = os.environ.get("SHOMESCALE_ADMIN_TOKEN")
+        if args.admin_token_file:
+            with open(args.admin_token_file) as f:
+                admin_token = f.read().strip()
         start_server(
             args.host, args.port, args.bg,
             log_file, pid_file, peers_file,
             getattr(args, "web_port", 0), getattr(args, "dns_port", 0), args.acls,
+            admin_token=admin_token,
         )
     elif args.command == "status":
         show_status(pid_file, peers_file)

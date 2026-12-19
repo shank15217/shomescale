@@ -10,16 +10,18 @@ import uuid
 import shared
 from shomescale_store_acls import AclEngine
 from shomescale_rotation import KeyEngine
+from shomescale_routes import RoutesStoreMixin
 
 logger = logging.getLogger("shomescale-store")
 
-class PeersStore:
+class PeersStore(RoutesStoreMixin):
     """Thread-safe peers registry backed by a JSON file.
 
     Keys are uuid4 strings. Human names are display names only.
+    Route advertisement/approval behaviour comes from RoutesStoreMixin (S2).
     """
 
-    def __init__(self, peers_file, acls_file=None):
+    def __init__(self, peers_file, acls_file=None, admin_token=None):
         self.peers_file = peers_file
         base_dir = os.path.dirname(os.path.abspath(peers_file))
         self.lock = threading.Lock()
@@ -27,8 +29,10 @@ class PeersStore:
         self.name_index = {}
         self.ip_counter = 1
         self.start_time = time.time()
+        self.admin_token = admin_token
         self.acls = AclEngine(acls_file)
         self.keys = KeyEngine(base_dir)
+        self._load_epoch()
         self._load()
 
     def _load(self):
@@ -204,8 +208,15 @@ class PeersStore:
 
         Only returns peers that the requesting peer is allowed to see.
         If include_self is True, the requesting peer is included in the results.
+
+        ``allowed_ips`` is computed per VIEWER (design §4.2.3):
+        ``[internal_ip/32] + [approved prefixes the ACL closure allows]``.
+        With no identity the closure fails closed — /32 only, never prefixes.
         """
         with self.lock:
+            viewer_name = source_name
+            if not viewer_name and source_uuid:
+                viewer_name = (self.peers.get(source_uuid) or {}).get("name")
             candidates = []
             for uid, info in self.peers.items():
                 if not info["online"]:
@@ -214,6 +225,13 @@ class PeersStore:
                     continue
                 if not include_self and source_uuid and uid == source_uuid:
                     continue
+                allowed_ips = info["internal_ip"] + "/32"
+                approved = []
+                if viewer_name:
+                    approved = self._routes_for_candidate(
+                        viewer_name, info.get("name", uid), info, self.peers)
+                    if approved:
+                        allowed_ips += ", " + ", ".join(approved)
                 candidates.append({
                     "name": info["name"],
                     "uuid": uid,
@@ -221,7 +239,8 @@ class PeersStore:
                     "endpoint": info["endpoint"],
                     "local_endpoint": info.get("local_endpoint"),
                     "internal_ip": info["internal_ip"],
-                    "allowed_ips": info["internal_ip"] + "/32",
+                    "allowed_ips": allowed_ips,
+                    "approved_routes": ", ".join(approved),
                     "key_generation": self.keys.get_pubkey(uid)[1],
                 })
 
@@ -284,7 +303,7 @@ class PeersStore:
         return records
 
     def timeout_check(self):
-        """Mark peers stale as offline."""
+        """Mark peers stale as offline; prune dead route requests."""
         now = time.time()
         with self.lock:
             changed = False
@@ -297,6 +316,7 @@ class PeersStore:
                     changed = True
             if changed:
                 self._save_unlocked()
+        self.prune_route_requests(now=now)
 
     def reload_acls(self):
         """Reload ACL configuration from disk."""
