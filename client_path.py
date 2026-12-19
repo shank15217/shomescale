@@ -330,6 +330,7 @@ class PathManager:
                 logger.info("path %s: %s -> %s after %ds increasing transfer (%s)",
                             tr.ctx.get("name"), frm, path_name,
                             int(now - tr.promote_clock), evidence)
+                tr.promote_clock = None    # fired; re-accumulate on the next demotion
             return out
 
         # re-aim attempt while demoted: after cooldown (and only while the
