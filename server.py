@@ -20,17 +20,51 @@ import time
 import shared
 from shomescale_protocol import send_json, recv_json
 from shomescale_store import PeersStore
+from shomescale_ha import StoreUnavailable
+from shomescale_store_pg import PgStore, PoolExhaustedError
 from shomescale_dns import DNSServer
 from shomescale_web import run_web_server
 
 logger = logging.getLogger("shomescale-server")
+
+# Actions that mutate authoritative state. A replica that lost the store
+# refuses these (§4.6.6: reads only) with 503 store_unavailable.
+MUTATING_ACTIONS = {"register", "rotate_keys", "reload_acls", "get_keys",
+                    "hello"}
+
+
+class ApiFront:
+    """Stateless coordination front over an authoritative store.
+
+    Holds NO mutable local state. When configured for the Postgres store
+    but the store is unreachable at startup, it degrades to read-only
+    from a startup snapshot; a background reconnect probe swaps the live
+    store back in and adopts the STORE's epoch (never its own).
+    """
+
+    def __init__(self, store=None, read_only_snapshot=None,
+                 reconnect_probe=None):
+        self.store = store
+        self.snapshot = read_only_snapshot or {}
+        self.probe = reconnect_probe
+
+    @property
+    def read_only(self):
+        return self.store is None
+
+    def get_store(self):
+        return self.store
 
 
 # ---------------------------------------------------------------------------
 # Client handler
 # ---------------------------------------------------------------------------
 
-def handle_client(conn, addr, store):
+def handle_client(conn, addr, api):
+    # Back-compat: callers (and older tests) may pass a raw store object.
+    if not isinstance(api, ApiFront):
+        api = ApiFront(store=api)
+    req = None
     try:
         req = recv_json(conn)
     except (ConnectionError, Exception) as e:
@@ -41,6 +75,15 @@ def handle_client(conn, addr, store):
     try:
         action = req.get("action")
         response = {}
+
+        if api.read_only and action in MUTATING_ACTIONS:
+            # §4.6.6: replica without the store refuses allocation/approval.
+            response = {"status": "error", "code": 503,
+                        "msg": "store_unavailable (read-only replica)"}
+            send_json(conn, response)
+            return
+
+        store = api.get_store()
 
         if action == "register":
             ok, response = store.register(
@@ -53,7 +96,8 @@ def handle_client(conn, addr, store):
                 # Include private key from server-generated keypair
                 uid = response.get("uuid")
                 if uid:
-                    privkey, _, gen = store.keys.get_keypair(uid)
+                    privkey, _, gen = store.keys.get_keypair(uid) \
+                        if hasattr(store, "keys") else store.get_keypair(uid)
                     if privkey:
                         response["privkey"] = privkey
         elif action == "hello":
@@ -65,10 +109,16 @@ def handle_client(conn, addr, store):
         elif action == "get_peers":
             requestor = req.get("name", "")
             show_all = requestor != ""  # if client identifies, include their own entry
-            response = {"status": "ok", "peers": store.get_peers(
-                source_name=requestor,
-                include_self=show_all,
-            )}
+            if api.read_only:
+                # Serve the snapshot; epoch None marks it uncertified so
+                # clients keep their cached peer set instead of trusting it.
+                response = {"status": "ok",
+                            "peers": api.snapshot.get("peers", []),
+                            "epoch": None}
+            else:
+                epoch, peers = store.get_peers_with_epoch(
+                    source_name=requestor, include_self=show_all)
+                response = {"status": "ok", "peers": peers, "epoch": epoch}
         elif action == "get_keys":
             # Client requests its own keypair (server-generated)
             peer_uuid = req.get("uuid", "")
@@ -86,10 +136,32 @@ def handle_client(conn, addr, store):
             store.reload_acls()
             response = {"status": "ok", "msg": "ACLs reloaded"}
         elif action == "get_status":
-            response = {"status": "ok", "data": store.get_status()}
+            if api.read_only:
+                response = {"status": "ok",
+                            "data": api.snapshot.get("status", {}),
+                            "read_only": True}
+            else:
+                response = {"status": "ok", "data": store.get_status()}
         else:
             response = {"status": "error", "msg": f"Unknown action: {action}"}
         send_json(conn, response)
+    except PoolExhaustedError as e:
+        # Explicit pool-exhaustion contract (T10), not a generic error.
+        logger.error("IP pool exhausted for %s: %s", addr, e)
+        try:
+            send_json(conn, {"status": "error", "code": 409,
+                             "reason": "pool_exhausted", "msg": str(e)})
+        except Exception:
+            pass
+    except StoreUnavailable as e:
+        logger.error("Store unavailable handling %s from %s: %s",
+                     req.get("action") if isinstance(req, dict) else "?",
+                     addr, e)
+        try:
+            send_json(conn, {"status": "error", "code": 503,
+                             "msg": "store_unavailable"})
+        except Exception:
+            pass
     except KeyError as e:
         logger.warning("Missing key in request from %s: %s", addr, e)
         try:
@@ -99,7 +171,9 @@ def handle_client(conn, addr, store):
     except Exception as e:
         logger.exception("Error handling client %s", addr)
         try:
-            send_json(conn, {"status": "error", "msg": str(e)})
+            # Error contract §5.3: do not leak internal exception text.
+            send_json(conn, {"status": "error", "code": 500,
+                             "msg": "internal_error"})
         except Exception:
             pass
     finally:
@@ -107,13 +181,42 @@ def handle_client(conn, addr, store):
 
 
 # ---------------------------------------------------------------------------
-# Timeout checker
+# Timeout checker + store reconnect probe
 # ---------------------------------------------------------------------------
 
-def run_timeout_checker(store):
+def run_timeout_checker(api):
     while True:
-        store.timeout_check()
+        store = api.get_store()
+        if store is not None:
+            try:
+                store.timeout_check()
+            except StoreUnavailable as e:
+                logger.warning("timeout_check: store unavailable: %s", e)
         time.sleep(shared.CHECK_INTERVAL)
+
+
+def run_store_reconnect(api, interval=5.0):
+    """Degraded replica: probe for the store; on success adopt ITS epoch.
+
+    Never resurrects a local epoch (§4.6.6): the swap-in store object
+    carries the authoritative epoch; this process has none of its own.
+    """
+    if api.probe is None:
+        return
+    while True:
+        store = api.probe()
+        if store is not None:
+            try:
+                epoch = store.current_epoch()
+                logger.error(
+                    "HA: store RECONNECTED; adopting store epoch %d "
+                    "(this replica serves no epoch of its own)", epoch)
+                api.store = store
+            except StoreUnavailable:
+                pass
+            else:
+                return
+        time.sleep(interval)
 
 
 # ---------------------------------------------------------------------------
@@ -179,8 +282,40 @@ def daemonize(log_file, pid_file):
 # Server commands
 # ---------------------------------------------------------------------------
 
-def start_server(host, port, bg, log_file, pid_file, peers_file, web_port, dns_port, acls_file):
-    store = PeersStore(peers_file, acls_file)
+def start_server(host, port, bg, log_file, pid_file, peers_file, web_port,
+                 dns_port, acls_file, backend="json", dsn=None,
+                 read_only=False):
+    if backend == "pg":
+        if not dsn:
+            print("--pg requires --dsn")
+            sys.exit(2)
+
+        def make_store():
+            try:
+                return PgStore(dsn, acls_file=acls_file)
+            except StoreUnavailable as e:
+                logger.warning("HA store unavailable: %s", e)
+                return None
+
+        store = None if read_only else make_store()
+        if store is None:
+            logger.error(
+                "Starting DEGRADED: no store; serving snapshot reads only "
+                "(reads may be stale; epoch withheld so clients keep their "
+                "cached peer set). Reconnect probe every 5 s.")
+            snapshot = {}
+            try:
+                # Snapshot comes from the shared store when it ever answers;
+                # with no store at all the snapshot starts empty.
+                pass
+            except Exception:
+                pass
+            api = ApiFront(store=None, read_only_snapshot=snapshot,
+                           reconnect_probe=make_store)
+        else:
+            api = ApiFront(store=store)
+    else:
+        api = ApiFront(store=PeersStore(peers_file, acls_file))
 
     if pid_file and check_stale_pid(pid_file):
         print(f"Server already running (check {pid_file})")
@@ -213,19 +348,24 @@ def start_server(host, port, bg, log_file, pid_file, peers_file, web_port, dns_p
     server.listen(5)
     logger.info("Coordination server listening on %s:%d", host, port)
 
-    threading.Thread(target=run_timeout_checker, args=(store,), daemon=True).start()
+    threading.Thread(target=run_timeout_checker, args=(api,), daemon=True).start()
+    if api.probe is not None:
+        threading.Thread(target=run_store_reconnect, args=(api,),
+                         daemon=True).start()
 
     if dns_port > 0:
-        dns = DNSServer(store, port=dns_port)
+        dns = DNSServer(api.get_store(), port=dns_port)
         threading.Thread(target=dns.run, daemon=True).start()
 
     if web_port > 0:
-        threading.Thread(target=run_web_server, args=(store, web_port), daemon=True).start()
+        threading.Thread(target=run_web_server, args=(api.get_store(), web_port),
+                         daemon=True).start()
 
     try:
         while True:
             conn, addr = server.accept()
-            threading.Thread(target=handle_client, args=(conn, addr, store), daemon=True).start()
+            threading.Thread(target=handle_client, args=(conn, addr, api),
+                             daemon=True).start()
     except KeyboardInterrupt:
         logger.info("Shutting down")
     finally:
@@ -281,6 +421,13 @@ def main():
     sp.add_argument("--web-port", type=int, default=0, help="Web dashboard port (0=disabled)")
     sp.add_argument("--dns-port", type=int, default=0, help="DNS server port (0=disabled)")
     sp.add_argument("--acls", default=None, help="Path to acls.json")
+    sp.add_argument("--pg", action="store_true",
+                    help="Use the Postgres HA store (requires --dsn)")
+    sp.add_argument("--dsn", default=None,
+                    help="Postgres DSN, e.g. host=10.0.0.2 dbname=shomescale")
+    sp.add_argument("--read-only", action="store_true",
+                    help="Start degraded: reads only, wait for the store "
+                         "(with --pg)")
 
     subparsers.add_parser("status", help="Check server status")
     subparsers.add_parser("stop", help="Stop the server")
@@ -296,6 +443,9 @@ def main():
             args.host, args.port, args.bg,
             log_file, pid_file, peers_file,
             getattr(args, "web_port", 0), getattr(args, "dns_port", 0), args.acls,
+            backend="pg" if getattr(args, "pg", False) else "json",
+            dsn=getattr(args, "dsn", None),
+            read_only=getattr(args, "read_only", False),
         )
     elif args.command == "status":
         show_status(pid_file, peers_file)

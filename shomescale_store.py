@@ -13,23 +13,74 @@ from shomescale_rotation import KeyEngine
 
 logger = logging.getLogger("shomescale-store")
 
+EPOCH_FILE_SUFFIX = ".epoch.json"
+
+
 class PeersStore:
     """Thread-safe peers registry backed by a JSON file.
 
     Keys are uuid4 strings. Human names are display names only.
+
+    S6: carries a monotonic ``config_epoch`` persisted alongside
+    peers.json. Every mutation bumps it; ``get_peers_with_epoch`` ships
+    the pair so clients can refuse stale payloads (design §4.6.3).
+    Single-node only — HA requires PgStore (shared linearizable store).
     """
 
     def __init__(self, peers_file, acls_file=None):
         self.peers_file = peers_file
+        self.epoch_file = peers_file + EPOCH_FILE_SUFFIX
         base_dir = os.path.dirname(os.path.abspath(peers_file))
         self.lock = threading.Lock()
         self.peers = {}
         self.name_index = {}
         self.ip_counter = 1
+        self.epoch = 0
         self.start_time = time.time()
         self.acls = AclEngine(acls_file)
         self.keys = KeyEngine(base_dir)
+        self._load_epoch()
         self._load()
+
+    # -- epoch ----------------------------------------------------------
+
+    def _load_epoch(self):
+        try:
+            if os.path.exists(self.epoch_file):
+                with open(self.epoch_file) as f:
+                    self.epoch = int(json.load(f).get("epoch", 0))
+        except (OSError, ValueError):
+            logger.warning("Epoch file unreadable; restarting epoch at 0 "
+                           "(single-node store only)")
+            self.epoch = 0
+
+    def _save_epoch_unlocked(self):
+        tmp = self.epoch_file + ".tmp"
+        try:
+            with open(tmp, "w") as f:
+                json.dump({"epoch": self.epoch}, f)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, self.epoch_file)
+        except OSError as e:  # epoch loss on a single-node store is not
+            logger.error("Failed to persist epoch: %s", e)  # worth a crash
+
+    def next_epoch(self):
+        """Bump the global config epoch (caller holds no lock)."""
+        with self.lock:
+            self.epoch += 1
+            self._save_epoch_unlocked()
+            return self.epoch
+
+    def current_epoch(self):
+        with self.lock:
+            return self.epoch
+
+    def _bump_unlocked(self):
+        """Mutations already under self.lock bump + persist in-place."""
+        self.epoch += 1
+        self._save_epoch_unlocked()
+        return self.epoch
 
     def _load(self):
         if os.path.exists(self.peers_file):
@@ -127,10 +178,16 @@ class PeersStore:
             if self._name_taken(name):
                 return False, {"status": "error", "msg": "Name already taken"}
 
+            from shomescale_store_pg import PoolExhaustedError
+            prefix = shared.INTERNAL_NETWORK.rsplit(".", 1)[0]
+            if self.ip_counter > (1 << (32 - shared.INTERNAL_NETMASK)) - 2:
+                # Explicit exhaustion, never a bogus octet past .254 (T10).
+                raise PoolExhaustedError(
+                    f"IP pool {prefix}.1..{prefix}.254 exhausted "
+                    f"(in-process counter at {self.ip_counter})")
+            internal_ip = f"{prefix}.{self.ip_counter}"
             node_uuid = str(uuid.uuid4())
             privkey, pubkey = self.keys.create_keypair(node_uuid)
-            prefix = shared.INTERNAL_NETWORK.rsplit(".", 1)[0]
-            internal_ip = f"{prefix}.{self.ip_counter}"
             now = time.time()
             self.peers[node_uuid] = {
                 "name": name,
@@ -148,12 +205,14 @@ class PeersStore:
             self.name_index[name] = node_uuid
             self.ip_counter += 1
             self._save_unlocked()
+            self._bump_unlocked()
 
         return True, {
             "status": "ok",
             "internal_ip": internal_ip,
             "uuid": node_uuid,
             "name": name,
+            "epoch": self.epoch,
         }
 
     def rotate_keys(self):
@@ -173,6 +232,8 @@ class PeersStore:
                             "privkey": privkey,
                         })
             self._save_unlocked()
+            if rotated:
+                self._bump_unlocked()
             logger.info("Rotated keys for %d peers", len(rotated))
         return rotated
 
@@ -205,7 +266,16 @@ class PeersStore:
         Only returns peers that the requesting peer is allowed to see.
         If include_self is True, the requesting peer is included in the results.
         """
+        return self.get_peers_with_epoch(
+            source_name, source_uuid, include_self)[1]
+
+    def get_peers_with_epoch(self, source_name=None, source_uuid=None,
+                             include_self=False):
+        """Return (epoch, peers). The epoch certifies the peer payload
+        (§4.6.3 wire contract: clients refuse payloads whose epoch is
+        below their last good epoch)."""
         with self.lock:
+            epoch = self.epoch
             candidates = []
             for uid, info in self.peers.items():
                 if not info["online"]:
@@ -228,7 +298,7 @@ class PeersStore:
             # Apply ACL filtering
             allowed = self.acls.filter_peers(source_name or source_uuid, candidates)
 
-        return allowed
+        return epoch, allowed
 
     def get_peer_keys(self, peer_uuid):
         """Get the current keypair for a peer (privkey + pubkey + generation)."""

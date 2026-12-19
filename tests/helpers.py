@@ -1,0 +1,107 @@
+"""Shared test helpers for S6 HA integration tests.
+
+Spawns REAL coordination-API front processes (server.handle_client over a
+TCP socket) over the shared Postgres store, and speaks the real length-
+prefixed protocol to them. No mocks on the wire path.
+"""
+
+import os
+import socket
+import subprocess
+import sys
+import threading
+
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+CHILD_BOOT = (
+    "import sys, os, unittest.mock, itertools\n"
+    f"sys.path.insert(0, {REPO!r})\n"
+    "import shomescale_store_pg as _sp\n"
+    "_c = itertools.count(1)\n"
+    "def _gen():\n"
+    "    i = next(_c)\n"
+    "    return (f'PRIV{i:040d}=', f'PUB{i:040d}=')\n"
+    "_sp.generate_keypair = _gen\n"
+    "import server, socket, threading, json\n"
+    "from server import ApiFront, handle_client\n"
+    "from shomescale_store_pg import PgStore\n"
+    "from shomescale_ha import StoreUnavailable\n"
+    "cfg = json.loads(sys.argv[1])\n"
+    "store = None\n"
+    "if not cfg.get('read_only'):\n"
+    "    store = PgStore(cfg['dsn'])\n"
+    "api = ApiFront(store=store)\n"
+    "ls = socket.socket(); ls.setsockopt(socket.SOL_SOCKET, "
+    "socket.SO_REUSEADDR, 1)\n"
+    "ls.bind(('127.0.0.1', cfg['port'])); ls.listen(16)\n"
+    "print('READY', flush=True)\n"
+    "while True:\n"
+    "    c, a = ls.accept()\n"
+    "    threading.Thread(target=handle_client, args=(c, a, api), "
+    "daemon=True).start()\n"
+)
+
+
+class ApiServer:
+    """A coordination-API front process on 127.0.0.1:<port>."""
+
+    def __init__(self, dsn, read_only=False):
+        import json
+        import select
+        s = socket.socket()
+        s.bind(("127.0.0.1", 0))
+        self.port = s.getsockname()[1]
+        s.close()
+        cfg = {"dsn": dsn, "port": self.port, "read_only": read_only}
+        self.proc = subprocess.Popen(
+            [sys.executable, "-u", "-c", CHILD_BOOT, json.dumps(cfg)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            cwd=REPO)
+        line = self.proc.stdout.readline()
+        if not line.startswith("READY"):
+            err = self.proc.stderr.read()[:800]
+            raise RuntimeError(f"api server failed to boot: {err}")
+        self.host = "127.0.0.1"
+
+    def kill(self):
+        self.proc.kill()
+        self.proc.wait(timeout=10)
+
+    def stop(self):
+        if self.proc.poll() is None:
+            self.kill()
+
+    def wait_dead(self, timeout=5):
+        self.proc.wait(timeout=timeout)
+
+
+def wire(host, port, req, timeout=5):
+    """One request/response over the real framed protocol."""
+    from shomescale_protocol import send_json, recv_json
+    sock = socket.socket()
+    sock.settimeout(timeout)
+    sock.connect((host, port))
+    try:
+        send_json(sock, req)
+        return recv_json(sock)
+    finally:
+        sock.close()
+
+
+def wire_resilient(servers, req, deadline_s=25.0, retry_s=0.1):
+    """Ordered retry across fronts (client failover model). Returns
+    (resp, attempts, elapsed)."""
+    import time
+    t0 = time.time()
+    attempts = 0
+    last_err = None
+    while time.time() - t0 < deadline_s:
+        for s in servers:
+            attempts += 1
+            try:
+                return wire(s[0], s[1], req), attempts, time.time() - t0
+            except (ConnectionError, OSError) as e:
+                last_err = e
+                time.sleep(retry_s)
+    raise TimeoutError(f"no server served {req.get('action')} in "
+                       f"{deadline_s}s: {last_err}")
