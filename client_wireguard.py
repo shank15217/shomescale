@@ -16,6 +16,7 @@ import socket
 import subprocess
 import sys
 
+import client_nat
 import shared
 
 WG_INTERFACE = "wg0"
@@ -131,12 +132,41 @@ def same_subnet(ip_a, ip_b, subnet_cidr):
         return False
 
 
-def generate_conf(config, peers, include_interface=True, subnet=None):
+def beacon_conf(beacon_endpoint):
+    """The observer-beacon [Peer] block (design §4.4.2, S4).
+
+    A deliberately unhandshakable peer: kernel WireGuard emits a handshake
+    initiation from *its own socket* every ``PersistentKeepalive`` seconds,
+    and the relay's passive listener on :3478 records the source tuple —
+    which, coming out of the tunnel socket, is the tunnel's real public
+    mapping. No reply is ever sent, so no handshake completes and no
+    tunnel state accumulates.
+    """
+    return "\n".join([
+        "[Peer]",
+        "# shomescale observer beacon — private half of this key is held by",
+        "# nobody; the listener never replies; no handshake can complete.",
+        "PublicKey = %s" % client_nat.BEACON_PUBKEY,
+        "AllowedIPs = %s" % client_nat.BEACON_ALLOWED_IPS,
+        "Endpoint = %s" % beacon_endpoint,
+        "PersistentKeepalive = %d" % client_nat.BEACON_KEEPALIVE,
+        "",
+    ])
+
+
+def generate_conf(config, peers, include_interface=True, subnet=None, nat=None):
     """Generate WireGuard config text.
 
     When subnet is provided and config has a local_ip, peers on the
     same subnet will use their local_endpoint (LAN-direct) instead of
     the directory server's observed endpoint (NAT'd/public).
+
+    ``nat`` (S4, only ever passed when the nat_traversal feature is on):
+    ``{"beacon_endpoint": "host:port", "aims": {peer_name: endpoint}}``.
+    ``aims`` carries the path state machine's current per-peer endpoint
+    (observed tuple or relay fallback); LAN-direct still wins over an aim
+    (priority LAN_DIRECT > OBSERVED_DIRECT > RELAY). With ``nat=None`` the
+    output is byte-identical to pre-S4.
     """
     lines = []
     if include_interface:
@@ -147,6 +177,7 @@ def generate_conf(config, peers, include_interface=True, subnet=None):
         lines.append("")
 
     my_local_ip = config.get("local_ip")
+    aims = (nat or {}).get("aims") or {}
 
     for peer in peers:
         if peer["name"] == config["name"]:
@@ -157,15 +188,26 @@ def generate_conf(config, peers, include_interface=True, subnet=None):
 
         # Local mesh: pick best endpoint
         endpoint = peer["endpoint"]  # default: public/NAT'd
+        lan_used = False
         if subnet and my_local_ip and peer.get("local_endpoint"):
             peer_local_ip = peer["local_endpoint"].rsplit(":", 1)[0]
             if same_subnet(my_local_ip, peer_local_ip, subnet):
                 endpoint = peer["local_endpoint"]
+                lan_used = True
                 logger.debug("Local mesh: %s -> %s (same subnet %s)",
                              config["name"], peer["name"], subnet)
 
+        # Path state machine aim (S4): only for non-LAN peers — LAN_DIRECT
+        # outranks any aim by priority.
+        if not lan_used and peer["name"] in aims:
+            endpoint = aims[peer["name"]]
+
         lines.append(f"Endpoint = {endpoint}")
         lines.append("PersistentKeepalive = 25")
+        lines.append("")
+
+    if nat and nat.get("beacon_endpoint"):
+        lines.append(beacon_conf(nat["beacon_endpoint"]).rstrip("\n"))
         lines.append("")
 
     return "\n".join(lines)

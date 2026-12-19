@@ -10,6 +10,7 @@ import uuid
 import shared
 from shomescale_store_acls import AclEngine
 from shomescale_rotation import KeyEngine
+import client_nat
 
 logger = logging.getLogger("shomescale-store")
 
@@ -130,6 +131,9 @@ class PeersStore:
             node_uuid = str(uuid.uuid4())
             privkey, pubkey = self.keys.create_keypair(node_uuid)
             prefix = shared.INTERNAL_NETWORK.rsplit(".", 1)[0]
+            # 100.64.0.254 is the observer-beacon address — never allocated.
+            if self.ip_counter >= int(client_nat.BEACON_MESH_IP.split(".")[-1]):
+                self.ip_counter = int(client_nat.BEACON_MESH_IP.split(".")[-1]) + 1
             internal_ip = f"{prefix}.{self.ip_counter}"
             now = time.time()
             self.peers[node_uuid] = {
@@ -176,12 +180,16 @@ class PeersStore:
             logger.info("Rotated keys for %d peers", len(rotated))
         return rotated
 
-    def hello(self, name_or_uuid, endpoint, local_endpoint=None):
+    def hello(self, name_or_uuid, endpoint, local_endpoint=None,
+              nat_type=None, observed_udp_endpoint=None):
         """Update heartbeat. Accepts name or uuid.
 
         Args:
             endpoint: the public/NAT'd endpoint.
             local_endpoint: the LAN endpoint reported by the client (optional).
+            nat_type: client's own STUN classification (S4, optional).
+            observed_udp_endpoint: client's best guess of its tunnel tuple
+                (S4, informational; the observer's tuple wins on distribution).
         """
         with self.lock:
             uid = self.peers.get(name_or_uuid, {}).get("uuid")
@@ -193,18 +201,67 @@ class PeersStore:
             self.peers[uid]["endpoint"] = endpoint
             if local_endpoint is not None:
                 self.peers[uid]["local_endpoint"] = local_endpoint
+            if nat_type is not None:
+                if nat_type in client_nat.NAT_TYPES:
+                    self.peers[uid]["nat_type"] = nat_type
+                else:
+                    logger.warning("Ignoring unknown nat_type %r from %s",
+                                   nat_type, name_or_uuid)
+            if observed_udp_endpoint is not None:
+                self.peers[uid]["observed_candidate"] = observed_udp_endpoint
             self.peers[uid]["last_hello"] = time.time()
             self.peers[uid]["online"] = True
             self._save_unlocked()
 
         return True, {"status": "ok"}
 
+    # -- S4: observed endpoints (passive observer) and path reporting --------
+
+    def record_observed(self, pubkey, observed, ts=None):
+        """Attribute an observer-recorded tunnel tuple to the peer holding
+        that WireGuard public key. Returns the matched uuid or None."""
+        ts = time.time() if ts is None else ts
+        with self.lock:
+            for uid, info in self.peers.items():
+                if info.get("pubkey") == pubkey:
+                    if info.get("observed_endpoint") != observed:
+                        logger.info("observed_endpoint %s: %s -> %s",
+                                    info.get("name"),
+                                    info.get("observed_endpoint"), observed)
+                    info["observed_endpoint"] = observed
+                    info["observed_last_seen"] = ts
+                    self._save_unlocked()
+                    return uid
+            return None
+
+    def record_path(self, name_or_uuid, paths):
+        """Store per-peer path states reported by a node (report_path).
+
+        ``paths`` maps peer name -> {state, evidence, ...}; kept for the
+        dashboard ("why is this pair relayed?").
+        """
+        with self.lock:
+            uid = self.peers.get(name_or_uuid, {}).get("uuid")
+            if uid is None:
+                uid = self.name_index.get(name_or_uuid)
+            if uid is None:
+                return False
+            self.peers[uid]["paths"] = paths
+            self.peers[uid]["paths_updated"] = time.time()
+            self._save_unlocked()
+        return True
+
     def get_peers(self, source_name=None, source_uuid=None, include_self=False):
         """Return list of online peers filtered by ACL rules.
 
         Only returns peers that the requesting peer is allowed to see.
         If include_self is True, the requesting peer is included in the results.
+
+        S4 additions: ``nat_type`` (classification) and ``observed_endpoint``
+        — the observer's tuple for the peer's *tunnel socket*, distributed
+        only while fresh (< OBSERVED_TTL since the last beacon).
         """
+        now = time.time()
         with self.lock:
             candidates = []
             for uid, info in self.peers.items():
@@ -214,6 +271,9 @@ class PeersStore:
                     continue
                 if not include_self and source_uuid and uid == source_uuid:
                     continue
+                observed = info.get("observed_endpoint")
+                if observed and now - info.get("observed_last_seen", 0) > client_nat.OBSERVED_TTL:
+                    observed = None   # stale beacon: do not aim at a dead mapping
                 candidates.append({
                     "name": info["name"],
                     "uuid": uid,
@@ -223,6 +283,8 @@ class PeersStore:
                     "internal_ip": info["internal_ip"],
                     "allowed_ips": info["internal_ip"] + "/32",
                     "key_generation": self.keys.get_pubkey(uid)[1],
+                    "nat_type": info.get("nat_type"),
+                    "observed_endpoint": observed,
                 })
 
             # Apply ACL filtering

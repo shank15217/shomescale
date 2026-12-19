@@ -17,6 +17,8 @@ from client_wireguard import (ensure as ensure_wg, generate_conf, get_local_ip, 
 from client_dns import setup_dns, clean_dns
 from client_features import load_features, log_effective_features
 from client_routes import RouteManager
+from client_path import PathManager
+import client_nat
 
 logger = logging.getLogger("shomescale-daemon")
 
@@ -120,12 +122,34 @@ def run(config, config_file, server_host, server_port):
         route_mgr = RouteManager(interface=shared.WG_INTERFACE,
                                  safe_mode=safe_mode)
 
+    # S4: NAT traversal. Off by default => no STUN, no beacon peer, no path
+    # manager; generated wg0.conf is byte-identical to pre-S4.
+    nat_mgr = None
+    nat_type = None
+    beacon_endpoint = None
+    if features.get("nat_traversal"):
+        responders = config.get("stun_responders") or []
+        if responders:
+            nat_type, evidence = client_nat.classify_nat(
+                responders, local_ip=local_ip)
+            logger.info("NAT classification: %s (%s)", nat_type,
+                        evidence.get("reason"))
+        else:
+            nat_type = client_nat.NAT_UNKNOWN
+            logger.info("nat_traversal on, no stun_responders configured: "
+                        "nat_type=unknown (observed-direct stays off)")
+        beacon_endpoint = (config.get("beacon_endpoint")
+                           or client_nat.beacon_endpoint_for(server_host))
+        nat_mgr = PathManager(interface=shared.WG_INTERFACE)
+
     while not _stop_requested:
         try:
             req = {"action": "hello", "name": node_id, "port": config["listen_port"]}
             # Include local endpoint for LAN-direct mesh
             if local_ip:
                 req["local_endpoint"] = f"{local_ip}:{config['listen_port']}"
+            if nat_mgr:
+                req["nat_type"] = nat_type
             response = send_request(server_host, server_port, req)
             if response["status"] != "ok":
                 logger.warning("Heartbeat failed: %s", response.get("msg"))
@@ -157,13 +181,27 @@ def run(config, config_file, server_host, server_port):
                 peers_resp = send_request(server_host, server_port, {"action": "get_peers"})
                 if peers_resp["status"] == "ok":
                     peers = peers_resp["peers"]
-                    peers_json = json.dumps(peers, sort_keys=True)
+
+                    nat = None
+                    if nat_mgr:
+                        contexts = nat_mgr.peer_contexts(
+                            peers, local_subnet=local_subnet, my_nat=nat_type,
+                            local_ip=local_ip, exclude_name=config["name"])
+                        nat_mgr.sync(contexts)
+                        nat = {"beacon_endpoint": beacon_endpoint,
+                               "aims": nat_mgr.aims()}
+
+                    # Aims participate in the hash: a path transition
+                    # re-aims a peer and must re-sync the WG config.
+                    peers_json = json.dumps([peers, nat], sort_keys=True)
                     peers_hash = hashlib.sha256(peers_json.encode()).hexdigest()
 
                     if peers_hash != last_peers_hash:
                         logger.info("Peers changed, updating WireGuard config...")
-                        conf_full = generate_conf(config, peers, include_interface=True, subnet=local_subnet)
-                        conf_sync = generate_conf(config, peers, include_interface=False, subnet=local_subnet)
+                        conf_full = generate_conf(config, peers, include_interface=True,
+                                                  subnet=local_subnet, nat=nat)
+                        conf_sync = generate_conf(config, peers, include_interface=False,
+                                                  subnet=local_subnet, nat=nat)
                         wg_update(conf_full, conf_sync, wg_conf_file=wg_conf_file)
 
                         if not verify_listening_port(config):
@@ -183,6 +221,32 @@ def run(config, config_file, server_host, server_port):
                         last_peers_hash = peers_hash
 
                     last_peer_check = now
+
+            # S4: per-peer path state machine. Health evidence is read-only
+            # wg-show output; 10 s probe spacing is enforced inside tick().
+            if nat_mgr:
+                try:
+                    transitions = nat_mgr.tick()
+                    if transitions:
+                        for t in transitions:
+                            logger.info("PATH %s: %s -> %s kind=%s evidence=%s",
+                                        t["peer"], t["from"], t["to"],
+                                        t["kind"], t["evidence"])
+                        try:
+                            send_request(server_host, server_port, {
+                                "action": "report_path",
+                                "uuid": node_id,
+                                "paths": nat_mgr.state_snapshot(),
+                                "changed": transitions,
+                            })
+                        except (ConnectionRefusedError, ConnectionError,
+                                OSError, RuntimeError) as e:
+                            logger.warning("report_path failed: %s", e)
+                        # Re-aim takes effect on the next config sync: force it.
+                        last_peers_hash = None
+                        last_peer_check = 0
+                except Exception as e:
+                    logger.error("Path manager tick failed: %s", e)
 
         except (ConnectionRefusedError, ConnectionError, OSError, RuntimeError) as e:
             consecutive_failures += 1

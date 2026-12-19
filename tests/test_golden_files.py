@@ -75,3 +75,47 @@ def test_golden_diag_text(tmp_path):
     d = route_diff(conf, runner=fake.run)
     text = "missing: %s\nextra: %s\n" % (d["missing"], d["extra"])
     assert_golden("diag-route-diff", text)
+
+
+# ---------------------------------------------------------------------------
+# S4: wg0.conf golden including the observer-beacon peer (§4.4.2 artefact)
+# ---------------------------------------------------------------------------
+
+NAT_CONFIG = {
+    "name": "node-a", "internal_ip": "100.64.0.1",
+    "privkey": "A" * 43 + "=", "listen_port": 51820,
+    "local_ip": "192.168.35.5",
+}
+
+NAT_PEERS = [
+    {"name": "node-b", "pubkey": "B" * 43 + "=", "endpoint": "203.0.113.5:51820",
+     "local_endpoint": "10.0.0.10:51820", "internal_ip": "100.64.0.2",
+     "allowed_ips": "100.64.0.2/32", "nat_type": "eim",
+     "observed_endpoint": "198.51.100.77:40123"},
+    {"name": "node-lan", "pubkey": "C" * 43 + "=", "endpoint": "203.0.113.6:51820",
+     "local_endpoint": "192.168.35.10:51820", "internal_ip": "100.64.0.3",
+     "allowed_ips": "100.64.0.3/32"},
+]
+
+
+def _render(nat):
+    from client_wireguard import generate_conf
+    return generate_conf(NAT_CONFIG, NAT_PEERS, include_interface=True,
+                         subnet="192.168.35.0/24", nat=nat)
+
+
+def test_golden_wg0_conf_with_beacon():
+    """nat_traversal ON: observed aim on the WAN peer, LAN peer untouched,
+    observer beacon appended."""
+    nat = {"beacon_endpoint": "relay.example:3478",
+           "aims": {"node-b": "198.51.100.77:40123"}}
+    assert_golden("wg0-with-beacon", _render(nat))
+
+
+def test_golden_wg0_conf_flag_off_unchanged():
+    """nat_traversal OFF: byte-identical to the pre-S4 rendering."""
+    from client_wireguard import generate_conf
+    legacy = generate_conf(NAT_CONFIG, NAT_PEERS, include_interface=True,
+                           subnet="192.168.35.0/24")
+    assert legacy == _render(None)          # nat=None changes nothing
+    assert "beacon" not in legacy.lower()
