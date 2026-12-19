@@ -226,6 +226,7 @@ class TestDemotePromote:
         assert [(t["from"], t["to"], t["kind"]) for t in promote] == \
             [(RELAY, OBSERVED_DIRECT, "promote")]
         assert pm.aims() == {"b": OBS_EP}
+        pm.take_transitions()                     # drain the promote event
         # stable afterwards: 10 min, zero transitions
         for _ in range(60):
             clock.advance(10)
