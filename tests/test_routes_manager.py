@@ -178,6 +178,21 @@ class TestReconcile:
         mgr.reconcile()
         assert not any(r["dst"] == "10.9.0.0/24" for r in fake.routes)
 
+    def test_stale_static_route_reaped_by_fresh_instance(self):
+        """Daemon-restart shape: a proto-static route left by a PREVIOUS
+        manager instance is still owned and removed once undesired (§7.4
+        revoke must survive restarts; ownership is the kernel signature,
+        not process memory)."""
+        fake = FakeNet()
+        fake.add_route("10.9.0.0/24", dev="wg0", protocol="static")
+        mgr = self._mgr(fake)
+        mgr.set_desired([make_peer("r", "100.64.0.3",
+                                   allowed="100.64.0.3/32")],
+                        features={"subnet_routing": True})
+        mgr.reconcile()
+        assert mgr.verify()
+        assert not any(r["dst"] == "10.9.0.0/24" for r in fake.routes)
+
     def test_replace_command_uses_proto_static(self):
         fake = FakeNet()
         mgr = self._mgr(fake)
