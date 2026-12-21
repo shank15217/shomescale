@@ -179,7 +179,8 @@ def daemonize(log_file, pid_file):
 # Server commands
 # ---------------------------------------------------------------------------
 
-def start_server(host, port, bg, log_file, pid_file, peers_file, web_port, dns_port, acls_file):
+def start_server(host, port, bg, log_file, pid_file, peers_file, web_port, dns_port, acls_file,
+                 dns_bind="127.0.0.1", dns_allow=""):
     store = PeersStore(peers_file, acls_file)
 
     if pid_file and check_stale_pid(pid_file):
@@ -216,7 +217,7 @@ def start_server(host, port, bg, log_file, pid_file, peers_file, web_port, dns_p
     threading.Thread(target=run_timeout_checker, args=(store,), daemon=True).start()
 
     if dns_port > 0:
-        dns = DNSServer(store, port=dns_port)
+        dns = DNSServer(store, port=dns_port, bind=dns_bind, allow_clients=dns_allow)
         threading.Thread(target=dns.run, daemon=True).start()
 
     if web_port > 0:
@@ -280,6 +281,10 @@ def main():
     sp.add_argument("--port", type=int, default=shared.DEFAULT_PORT)
     sp.add_argument("--web-port", type=int, default=0, help="Web dashboard port (0=disabled)")
     sp.add_argument("--dns-port", type=int, default=0, help="DNS server port (0=disabled)")
+    sp.add_argument("--dns-bind", default="127.0.0.1",
+                    help="DNS listen address (loopback default; wildcard refused)")
+    sp.add_argument("--dns-allow", default="",
+                    help="Comma-separated client sources allowed to query DNS (hosts/CIDRs)")
     sp.add_argument("--acls", default=None, help="Path to acls.json")
 
     subparsers.add_parser("status", help="Check server status")
@@ -296,6 +301,7 @@ def main():
             args.host, args.port, args.bg,
             log_file, pid_file, peers_file,
             getattr(args, "web_port", 0), getattr(args, "dns_port", 0), args.acls,
+            getattr(args, "dns_bind", "127.0.0.1"), getattr(args, "dns_allow", ""),
         )
     elif args.command == "status":
         show_status(pid_file, peers_file)

@@ -117,78 +117,33 @@ class TestDNSIntegration:
         })
 
     def _make_query_and_get_response(self, domain):
-        """Start a DNS server, make a query, return the parsed response."""
-        # Create a UDP socket bound to port 0 (OS assigns port)
-        srv = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        srv.bind(("127.0.0.1", 0))
-        srv.settimeout(2.0)
-        port = srv.getsockname()[1]
+        """Run the real DNSServer request path, make a query, return the response.
 
-        received_resp = [None]
-
-        def handler():
-            """Miniature version of DNSServer.run() using our test socket."""
-            while True:
-                try:
-                    data, addr = srv.recvfrom(512)
-                except socket.timeout:
-                    break
-                except OSError:
-                    break
-
-                try:
-                    server = DNSServer(self.store, port=0)  # dummy port
-                    txid = struct.unpack("!H", data[0:2])[0]
-                    parsed_domain, qtype = server._parse_dns_query(data)
-                    if parsed_domain is None:
-                        continue
-
-                    suffix = ".shomescale"
-                    base_name = None
-                    if parsed_domain == "shomescale":
-                        base_name = "shomescale"
-                    elif parsed_domain.endswith(suffix):
-                        base_name = parsed_domain[:-len(suffix)]
-
-                    ip = None
-                    if base_name and qtype == 1:
-                        records = self.store.get_dns_records()
-                        ip = records.get(base_name.lower())
-
-                    if ip:
-                        resp = server._build_dns_response(txid, parsed_domain, ip, True)
-                    else:
-                        hdr = struct.pack("!HHHHHH", txid, 0x8583, 1, 0, 0, 0)
-                        question = b""
-                        for label in parsed_domain.split("."):
-                            question += struct.pack("!B", len(label)) + label.encode("ascii")
-                        question += b"\x00"
-                        question += struct.pack("!HH", qtype or 1, 1)
-                        resp = hdr + question
-
-                    received_resp[0] = resp
-                    srv.sendto(resp, addr)
-                except Exception:
-                    break
-
-        t = threading.Thread(target=handler, daemon=True)
+        The server runs its real run() loop on an ephemeral loopback port;
+        this exercises bind + socket handling end to end without touching
+        a privileged port.
+        """
+        server = DNSServer(self.store, port=0, bind="127.0.0.1")
+        t = threading.Thread(target=server.run, daemon=True)
         t.start()
-        time.sleep(0.1)
+        for _ in range(100):
+            if server.udp_address:
+                break
+            time.sleep(0.02)
+        port = server.udp_address[1]
 
-        # Send query
         query = build_dns_query(domain)
         client = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         client.settimeout(3.0)
         client.sendto(query, ("127.0.0.1", port))
         try:
-            data, _ = client.recvfrom(512)
+            data, _ = client.recvfrom(4096)
             response = dns.message.from_wire(data)
         except socket.timeout:
             response = None
         finally:
             client.close()
-            srv.close()
+            server.stop()
             t.join(timeout=3)
 
         return response
@@ -212,9 +167,12 @@ class TestDNSIntegration:
         assert msg.rcode() == 3  # NXDOMAIN
 
     def test_nxdomain_for_outside_domain(self):
+        """Out-of-zone queries are REFUSED (rcode=5), never authoritative NXDOMAIN."""
         msg = self._make_query_and_get_response("google.com")
         assert msg is not None
-        assert msg.rcode() == 3  # NXDOMAIN
+        assert msg.rcode() == 5  # REFUSED
+        assert len(msg.answer) == 0
+        assert not (msg.flags & dns.flags.AA)  # aa never set outside the zone
 
     def test_case_insensitive(self):
         msg = self._make_query_and_get_response("Node-A.shomescale")

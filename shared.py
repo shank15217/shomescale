@@ -30,6 +30,10 @@ CHECK_INTERVAL = 30             # server: seconds between timeout checks
 # DNS
 # ---------------------------------------------------------------------------
 DNS_DOMAIN = "shomescale"       # .shomescale TLD
+DNS_TTL = 300                   # TTL (s) for positive A/AAAA answers
+DNS_NEGATIVE_TTL = 30           # SOA minimum: how long resolvers may negative-cache
+DNS_RECORD_RETENTION = 86400    # keep records for known peers this long after last_seen
+DNS_MAX_UDP_SIZE = 1232         # EDNS0 UDP buffer advertised by the server
 
 # ---------------------------------------------------------------------------
 # WireGuard

@@ -141,6 +141,7 @@ class PeersStore:
                 "internal_ip": internal_ip,
                 "online": True,
                 "last_hello": now,
+                "last_seen": now,
                 "registered_at": now,
                 "bytes_rx": 0,
                 "bytes_tx": 0,
@@ -194,6 +195,7 @@ class PeersStore:
             if local_endpoint is not None:
                 self.peers[uid]["local_endpoint"] = local_endpoint
             self.peers[uid]["last_hello"] = time.time()
+            self.peers[uid]["last_seen"] = self.peers[uid]["last_hello"]
             self.peers[uid]["online"] = True
             self._save_unlocked()
 
@@ -274,11 +276,24 @@ class PeersStore:
         }
 
     def get_dns_records(self):
-        """Return {name_lower: ip} for DNS A records."""
+        """Return {name_lower: ip} for DNS records.
+
+        Identity-stable: every *known* peer keeps its records regardless of
+        online state until DNS_RECORD_RETENTION seconds have passed since
+        last_seen (a sleeping node does not lose its name).
+        """
+        cutoff = time.time() - shared.DNS_RECORD_RETENTION
         with self.lock:
             records = {}
             for uid, info in self.peers.items():
-                if info["online"]:
+                last_seen = (
+                    info.get("last_seen")
+                    or info.get("last_hello")
+                    or info.get("registered_at")
+                    or 0
+                )
+                info.setdefault("last_seen", last_seen)
+                if last_seen >= cutoff:
                     records[info["name"].lower()] = info["internal_ip"]
                     records[uid[:8]] = info["internal_ip"]
         return records
