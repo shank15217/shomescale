@@ -244,10 +244,40 @@ class TestBadProofs(AuthTestBase):
                              self.alice["uuid"], other_priv)
         self.assertEqual(resp.get("code"), "invalid_proof")
 
-    def test_unknown_uuid_rejected(self):
+    def test_unknown_uuid_fails_identically_to_wrong_proof(self):
+        # P2-9: no enumeration oracle. An unknown uuid now receives the
+        # challenge like anyone else and fails post-verify with the exact
+        # code a registered peer with a wrong key gets.
         resp = self.srv.peer({"action": "get_keys", "uuid": "nope"},
                              "nope", self.alice["privkey"])
-        self.assertEqual(resp.get("code"), "unknown_peer")
+        self.assertEqual(resp.get("status"), "error")
+        self.assertEqual(resp.get("code"), "invalid_proof")
+        self.assertNotIn("privkey", json.dumps(resp))
+        self.assertNotIn("unknown_peer", json.dumps(resp))
+
+    def test_unknown_uuid_gets_challenge_like_registered(self):
+        # P2-9: the FIRST message must be answered with a challenge for
+        # unknown and registered uuids alike - a distinguishable
+        # pre-challenge error would be an enumeration oracle.
+        def first_message(uid):
+            r = {"action": "get_keys", "uuid": uid,
+                 "auth": {"method": "wg-keyproof", "uuid": uid,
+                          "client_nonce": auth.new_nonce()}}
+            s = _connect(self.srv.port)
+            try:
+                send_json(s, r)
+                return recv_json(s)
+            finally:
+                s.close()
+
+        known = first_message(self.alice["uuid"])
+        unknown = first_message("no-such-uuid-at-all")
+        self.assertEqual(known.get("status"), "challenge")
+        self.assertEqual(unknown.get("status"), "challenge")
+        # Same response fields (server_nonce/server_pubkey values differ
+        # by construction; shape and code must be identical).
+        self.assertEqual(set(unknown), set(known))
+        self.assertNotIn("unknown_peer", json.dumps(unknown))
 
     def test_uuid_swap_in_second_message_rejected(self):
         resp = self.srv.peer({"action": "hello", "name": self.alice["uuid"],

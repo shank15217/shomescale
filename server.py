@@ -132,11 +132,17 @@ def _auth_peer(req, addr, store, limiter, conn):
                              "action requires peer identity proof")
     uid = str(a.get("uuid", ""))
     _priv, registered_pub, gen = store.keys.get_keypair(uid)
-    if registered_pub is None:
-        # Unknown uuid: burn the attempt and reject (do not leak existence
-        # via a distinguishable pre-challenge error beyond 'unknown_peer').
-        limiter.fail(addr[0])
-        raise auth.AuthError("unknown_peer", "uuid not registered")
+    # P2-9: NO pre-challenge `unknown_peer` answer. A distinguishable
+    # error before the challenge lets unauthenticated callers enumerate
+    # registered uuids. We issue the challenge for EVERY uuid and let
+    # verification fail identically (invalid_proof) below: an unknown
+    # uuid has no registered pubkey, so _verify_peer_proof cannot derive
+    # a matching shared secret and returns exactly the response a
+    # registered peer with a wrong proof gets. Pre- and post-challenge
+    # responses are then byte-identical in shape and code.
+    # (`revoked` stays a pre-challenge answer on purpose: the unified
+    # teardown signal P0-2 requires the daemon to receive revoked:true
+    # without key material it no longer has.)
     if store.is_revoked(uid):
         # Revoked peers lose BOTH the current key and the rotation grace.
         # store.is_revoked covers BOTH revocation authorities (keystore
@@ -183,6 +189,10 @@ def _verify_peer_proof(uid, registered_pub_b64, eph_priv, client_nonce,
                        server_nonce, proof, addr, limiter, store=None):
     """Verify possession proof. Returns {"uuid", "grace"}.
 
+    registered_pub_b64 may be None (unknown uuid, P2-9): verification then
+    runs against a dummy point and always fails with invalid_proof, so
+    unknown uuids are indistinguishable from wrong proofs.
+
     Primary path: proof against the CURRENT registered pubkey.
     Grace path: proof against the PREVIOUS pubkey, accepted ONLY within
     AUTH_GRACE_SECONDS after a rotation and ONLY to fetch the new keypair
@@ -192,7 +202,16 @@ def _verify_peer_proof(uid, registered_pub_b64, eph_priv, client_nonce,
         limiter.fail(addr[0])
         raise auth.AuthError("bad_request", "missing proof fields")
     try:
-        client_pub = auth._b64d(registered_pub_b64)
+        if registered_pub_b64 is None:
+            # P2-9 parity: unknown uuid. Run the full X25519 + HMAC against
+            # a fixed dummy u-coordinate so this path has the same crypto
+            # cost (timing) as the known-peer path. The HMAC key is still
+            # the server's ephemeral secret, which the caller cannot know,
+            # so the comparison can never succeed: falls through to
+            # invalid_proof, exactly like a wrong proof.
+            client_pub = bytes([9]) + bytes(31)
+        else:
+            client_pub = auth._b64d(registered_pub_b64)
         shared = auth.x25519(eph_priv, client_pub)
     except auth.AuthError:
         limiter.fail(addr[0])
