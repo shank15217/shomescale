@@ -40,6 +40,31 @@ def _default_admins(store):
 
 
 # ---------------------------------------------------------------------------
+# Route admin (design §4.2.2 step 4 — authenticated admin action, S2 gate)
+# ---------------------------------------------------------------------------
+
+def _handle_route_admin(store, action, req):
+    # NOTE (network train): the legacy `store.check_admin_token` gate was
+    # removed here — approve/revoke/list route now ride the unified
+    # admin-hmac ADMIN_ACTIONS gate in handle_client (one admin authority).
+    if action == "list_routes":
+        return {"status": "ok", "routes": store.list_routes(),
+                "epoch": store.epoch}
+    if action == "approve_route":
+        _, resp = store.approve_route(
+            req.get("uuid") or req.get("name", ""),
+            req.get("cidr", ""),
+            mode=req.get("mode", "nat"),
+        )
+        return resp
+    if action == "revoke_route":
+        _, resp = store.revoke_route(
+            req.get("uuid") or req.get("name", ""), req.get("cidr", ""))
+        return resp
+    return {"status": "error", "msg": "unreachable"}
+
+
+# ---------------------------------------------------------------------------
 # Client handler
 # ---------------------------------------------------------------------------
 
@@ -84,6 +109,11 @@ def handle_client(conn, addr, store, admins=None, limiter=None):
                     privkey, _, gen = store.keys.get_keypair(uid)
                     if privkey:
                         response["privkey"] = privkey
+                # S2: registration may carry first route advertisement.
+                adv = req.get("advertised_routes")
+                if uid and adv is not None:
+                    _, adv_resp = store.advertise(uid, adv)
+                    response["routes"] = adv_resp
         else:
             response = {"status": "error", "msg": f"Unknown action: {action}"}
         send_json(conn, response)
@@ -274,6 +304,15 @@ def _dispatch_peer(action, req, ident, addr, store):
     if action == "hello":
         ok, response = store.hello(uid, f"{addr[0]}:{req['port']}",
                                    local_endpoint=req.get("local_endpoint"))
+        response["epoch"] = store.epoch
+        # S2: heartbeat may carry/refresh route ADVERTISEMENTS (T3: the
+        # admin approve gate makes them effective, never the client).
+        adv = req.get("advertised_routes")
+        if adv is not None:
+            ok_a, adv_resp = store.advertise(uid, adv)
+            if ok_a and (adv_resp.get("accepted")
+                         or adv_resp.get("rejected")):
+                response["routes"] = adv_resp
         return response
     if action == "get_peers":
         # ACL filtering is bound to the AUTHENTICATED identity. Anonymous
@@ -292,7 +331,17 @@ def _dispatch_peer(action, req, ident, addr, store):
             # unified revoked signal (code + boolean) so the daemon's
             # teardown trigger fires on the boolean field.
             raise auth.AuthError("revoked", "peer key material revoked")
-        return {"status": "ok", "peers": peers}
+        resp = {"status": "ok", "peers": peers, "epoch": store.epoch}
+        # Router-role payload (S2 design §4.2.4, T4): own route state +
+        # server-rendered per-prefix source sets so the router enforces the
+        # SAME ACL the control plane advertises. Identity is the
+        # AUTHENTICATED name — client-claimed names are gone.
+        routes_self, router_rules = store.routes_self_and_rules(name)
+        if routes_self:
+            resp["routes_self"] = routes_self
+        if router_rules:
+            resp["router_rules"] = router_rules
+        return resp
     if action == "get_keys":
         # Least privilege: a peer may retrieve ONLY its own keypair.
         requested = req.get("uuid", "")
@@ -328,6 +377,8 @@ def _dispatch_admin(action, req, store):
         return {"status": "ok", "msg": "ACLs reloaded"}
     if action == "get_status":
         return {"status": "ok", "data": store.get_status()}
+    if action in ("approve_route", "revoke_route", "list_routes"):
+        return _handle_route_admin(store, action, req)
     if action in ("revoke", "unrevoke"):
         engine = store.revoke_peer if action == "revoke" else store.unrevoke_peer
         ok, resp = engine(req.get("peer", ""))

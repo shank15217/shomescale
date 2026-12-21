@@ -218,13 +218,18 @@ class RouteManager:
         cidr = normalize_cidr(dst)
         if cidr is None:
             return False
-        if route["scope"] == "link":
-            return False
+        # NOTE: no scope==link refusal — the real kernel installs manager
+        # routes on a tunnel interface with scope link; the protected
+        # protocols above are the actual guard for kernel-owned routes.
         network = ipaddress.ip_network(cidr)
         if (network.version == 4 and
                 ipaddress.ip_address(network.network_address) in self.mesh_space):
             return True
-        return cidr in self._programmed
+        # ``proto static`` IS the manager's ownership signature: a new
+        # manager instance (daemon restart) must still reap stale routes it
+        # no longer wants (§7.4 revoke must work cluster-wide). Kernel/
+        # bring-up protocols were rejected above, so on wg0 static == ours.
+        return cidr in self._programmed or route["protocol"] == "static"
 
     def _current_map(self):
         return {normalize_cidr(r["dst"]): r for r in self.current_routes()

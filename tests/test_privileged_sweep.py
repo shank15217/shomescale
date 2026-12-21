@@ -28,7 +28,8 @@ import server as server_mod
 from tests.test_auth import ServerHarness, fake_generate_keypair
 
 PEER_ONLY = ("hello", "get_peers", "get_keys")
-ADMIN_ONLY = ("rotate_keys", "reload_acls", "get_status", "revoke", "unrevoke")
+ADMIN_ONLY = ("rotate_keys", "reload_acls", "get_status", "revoke", "unrevoke",
+              "approve_route", "revoke_route", "list_routes")
 ALL_PRIVILEGED = PEER_ONLY + ADMIN_ONLY
 
 

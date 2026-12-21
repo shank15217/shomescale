@@ -211,6 +211,45 @@ class AclEngine:
             patterns = [group_name]
         return any(self._match(p, peer_name) for p in patterns)
 
+    def _first_action(self, source_name, dest_name):
+        """First-match rule action for src->dst, or None when no rule matches.
+
+        Unlike :meth:`is_allowed` (legacy default-allow), the dataplane
+        compiler must be *deny-by-default* (design F3): a missing rule is a
+        refusal, never an accident waiting to happen.
+        """
+        if self._is_isolated(source_name, dest_name):
+            return None
+        for rule in self.rules:
+            from_spec = rule.get("from", "*")
+            to_spec = rule.get("to", "*")
+            if (self._peers_in_set(from_spec, source_name)
+                    and self._peers_in_set(to_spec, dest_name)):
+                return rule.get("action", "allow")
+        return None
+
+    def route_allowed(self, viewer_name, router_name, member_names=None):
+        """May ``viewer_name`` use ``router_name``'s shared prefix? (design §4.2.3)
+
+        Transitive closure (T4), fail closed on every leg:
+          1. viewer may reach the router itself;
+          2. viewer may reach EVERY mesh member that lives inside the prefix
+             (a LAN that doubles as mesh space must not become a bypass);
+          3. isolation between the viewer and the prefix's group kills it.
+        Deny-by-default: no matching allow rule => False (F3). A falsy viewer
+        (no identity) is always refused.
+        """
+        if not viewer_name:
+            return False
+        if self._first_action(viewer_name, router_name) != "allow":
+            return False
+        for member in member_names or []:
+            if member == router_name:
+                continue
+            if self._first_action(viewer_name, member) != "allow":
+                return False
+        return True
+
     def is_allowed(self, source_name, dest_name):
         """Check if two peers can communicate (symmetric).
 

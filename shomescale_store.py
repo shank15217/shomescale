@@ -11,10 +11,11 @@ import uuid
 import shared
 from shomescale_store_acls import AclEngine
 from shomescale_rotation import KeyEngine
+from shomescale_routes import RoutesStoreMixin
 
 logger = logging.getLogger("shomescale-store")
 
-class PeersStore:
+class PeersStore(RoutesStoreMixin):
     """Thread-safe peers registry backed by a JSON file.
 
     Keys are uuid4 strings. Human names are display names only.
@@ -27,6 +28,8 @@ class PeersStore:
       and for the case where a keystore entry is rebuilt from peers.json.
     - All credential / peer-distribution paths (get_peers, get_peer_keys,
       register, hello, DNS records) enforce revocation.
+
+    Route advertisement/approval behaviour comes from RoutesStoreMixin (S2).
     """
 
     def __init__(self, peers_file, acls_file=None):
@@ -49,6 +52,8 @@ class PeersStore:
         self._min_octet = int(str(_hosts[0]).rsplit(".", 1)[1])
         self._max_octet = int(str(_hosts[-1]).rsplit(".", 1)[1])
 
+        # S2 routes epoch (invalidation counter, RoutesStoreMixin).
+        self._load_epoch()
         self._load()
 
     def _load(self):
@@ -352,7 +357,8 @@ class PeersStore:
 
         return True, {"status": "ok"}
 
-    def get_peers(self, source_name=None, source_uuid=None, all_peers=False):
+    def get_peers(self, source_name=None, source_uuid=None,
+                  all_peers=False, include_self=False):
         """Return list of online peers the requesting peer is allowed to see.
 
         Identity resolution: source_uuid wins, then source_name (a name or a
@@ -361,7 +367,13 @@ class PeersStore:
 
         Deny-by-default: a request whose identity cannot be resolved gets an
         empty list — anonymous peer-list requests must never bypass ACL
-        filtering. The requester's own entry is always excluded.
+        filtering. The requester's own entry is excluded unless
+        include_self=True (store-level router convenience; the SERVER
+        protocol keeps self-exclusion unconditionally).
+
+        ``allowed_ips`` is computed per VIEWER (S2 design §4.2.3):
+        ``[internal_ip/32] + [approved prefixes the ACL closure allows]``.
+        An unresolvable identity fails closed — /32 only, never prefixes.
 
         all_peers=True skips ACL/self filtering entirely. Trusted admin
         surfaces (web dashboard) only — never reachable via the client
@@ -404,11 +416,23 @@ class PeersStore:
                     source_uuid or source_name)
                 return []
 
-            candidates = [
-                self._peer_entry(uid, info)
-                for uid, info in self.peers.items()
-                if info["online"] and uid != resolved_uuid
-            ]
+            candidates = []
+            for uid, info in self.peers.items():
+                if not info["online"]:
+                    continue
+                if not include_self and uid == resolved_uuid:
+                    continue
+                # Per-VIEWER prefix closure (S2 design §4.2.3): /32 plus
+                # the approved prefixes the ACL closure allows for THIS
+                # viewer. Computed only for a resolved identity — an
+                # unresolvable one never reaches this loop ([] return).
+                entry = self._peer_entry(uid, info)
+                approved = self._routes_for_candidate(
+                    resolved_name, info.get("name", uid), info, self.peers)
+                if approved:
+                    entry["allowed_ips"] += ", " + ", ".join(approved)
+                    entry["approved_routes"] = ", ".join(approved)
+                candidates.append(entry)
 
             # Apply ACL filtering against the canonical name
             allowed = self.acls.filter_peers(resolved_name, candidates)
@@ -425,6 +449,7 @@ class PeersStore:
             "local_endpoint": info.get("local_endpoint"),
             "internal_ip": info["internal_ip"],
             "allowed_ips": info["internal_ip"] + "/32",
+            "approved_routes": "",
             "key_generation": self.keys.get_pubkey(uid)[1],
         }
 
@@ -489,7 +514,7 @@ class PeersStore:
         return records
 
     def timeout_check(self):
-        """Mark peers stale as offline."""
+        """Mark peers stale as offline; prune dead route requests."""
         now = time.time()
         with self.lock:
             changed = False
@@ -502,6 +527,7 @@ class PeersStore:
                     changed = True
             if changed:
                 self._save_unlocked()
+        self.prune_route_requests(now=now)
 
     def reload_acls(self):
         """Reload ACL configuration from disk."""

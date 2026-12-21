@@ -248,6 +248,9 @@ class FakeNet:
                 return 0, ""
             except OSError as e:
                 return 1, str(e)
+        if rest[:3] == ["delete", "table", "inet"]:
+            self.nft = ""
+            return 0, ""
         return 127, "fake: unsupported nft %s" % " ".join(rest)
 
     # ----------------------------------------------------------------------- wg

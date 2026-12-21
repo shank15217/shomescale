@@ -15,6 +15,8 @@ from client_wireguard import (ensure as ensure_wg, generate_conf, get_local_ip, 
 from client_dns import setup_dns, clean_dns
 from client_features import load_features, log_effective_features
 from client_routes import RouteManager
+from client_router import RouterApplier, enumerate_interfaces, \
+    candidate_routes, filter_local_overlaps
 
 logger = logging.getLogger("shomescale-daemon")
 
@@ -169,6 +171,10 @@ def run(config, config_file, server_host, server_port):
     if features.get("route_manager"):
         route_mgr = RouteManager(interface=shared.WG_INTERFACE,
                                  safe_mode=safe_mode)
+    # S2: router role is inert unless subnet_routing is on (design §7.1).
+    router_applier = None
+    if features.get("subnet_routing"):
+        router_applier = RouterApplier(safe_mode=safe_mode)
 
     while not _stop_requested:
         try:
@@ -176,6 +182,10 @@ def run(config, config_file, server_host, server_port):
             # Include local endpoint for LAN-direct mesh
             if local_ip:
                 req["local_endpoint"] = f"{local_ip}:{config['listen_port']}"
+            # S2: advertise LAN prefixes as REQUESTS (T3: approval gates them).
+            if router_applier is not None:
+                req["advertised_routes"] = [
+                    c["cidr"] for c in candidate_routes(enumerate_interfaces())]
             response = send_request(server_host, server_port, req,
                                     peer_auth=peer_auth)
             if response.get("revoked"):
@@ -209,13 +219,22 @@ def run(config, config_file, server_host, server_port):
                         # Force WG update regardless of peer hash
                         last_peers_hash = None
 
-                # Fetch peer list
+                # Fetch peer list. Identity rides the AUTH ENVELOPE
+                # (security-train wg-keyproof), so the server can compute
+                # per-viewer AllowedIPs (the prefix closure) and the
+                # router-role payload without any client-claimed name.
                 peers_resp = send_request(server_host, server_port, {"action": "get_peers"},
                                           peer_auth=peer_auth)
                 if peers_resp.get("revoked"):
                     raise PeerRevokedError("server denied peer list: peer revoked")
                 if peers_resp["status"] == "ok":
                     peers = peers_resp["peers"]
+                    if features.get("subnet_routing"):
+                        # Prefix-collision guard at APPLY time (two homes
+                        # both on 192.168.1.0/24 must never install the
+                        # foreign route over the local subnet).
+                        peers, _skipped = filter_local_overlaps(
+                            peers, enumerate_interfaces())
                     peers_json = json.dumps(peers, sort_keys=True)
                     peers_hash = hashlib.sha256(peers_json.encode()).hexdigest()
 
@@ -242,6 +261,22 @@ def run(config, config_file, server_host, server_port):
 
                         logger.info("WireGuard updated. DNS auto-resolves new peers.")
                         last_peers_hash = peers_hash
+
+                    # Router-role reconcile runs EVERY peer check: a
+                    # revocation changes routes_self without necessarily
+                    # changing the peer list hash, and the rollback matrix
+                    # (§7.4) promises "<= 1 peer-check interval" to remove a
+                    # prefix cluster-wide.
+                    if router_applier is not None:
+                        try:
+                            rpt = router_applier.apply(
+                                peers_resp.get("routes_self"),
+                                peers_resp.get("router_rules"))
+                            for ref in rpt.get("refused", []):
+                                logger.warning("router refused %s: %s",
+                                               ref["cidr"], ref["reason"])
+                        except Exception as e:
+                            logger.error("router apply failed: %s", e)
 
                     last_peer_check = now
                 else:
