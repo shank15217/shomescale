@@ -221,7 +221,26 @@ class PeersStore:
             }
 
     def unrevoke_peer(self, name_or_uuid):
-        """Lift a revocation. The peer re-registers via its next heartbeat."""
+        """Lift a revocation. Server-side only: there is NO automatic
+        client recovery.
+
+        Server-side effects: credentials for the existing keypair become
+        retrievable again (get_peer_keys), the entry returns to other
+        peers' peer lists, and DNS resolves it again.
+
+        What does NOT happen: the client never comes back by itself. A
+        daemon that was revoked wiped its private key and wg0.conf
+        (client_daemon.handle_revocation) and exits; on restart it refuses
+        to start without credentials and NEVER re-registers on its own.
+        Credentials for a revoked-then-unrevoked peer are never
+        auto-recreated; fresh enrollment still goes through the
+        enrollment gate like any new peer.
+
+        Recovery is a manual operator procedure — see README
+        'Recovering a revoked node': restore the escrowed keypair from the
+        server's keystore.json into the peer's config.json, or re-enroll
+        the node via a fresh register.
+        """
         with self.lock:
             uid = self._resolve_uid_unlocked(name_or_uuid)
             if uid is None:
@@ -235,6 +254,10 @@ class PeersStore:
                 "uuid": uid,
                 "name": self.peers[uid].get("name"),
                 "revoked": False,
+                # Contract (see docstring): the client is NOT recovered by
+                # this call; the operator must restore credentials or
+                # re-enroll the node manually.
+                "recovery": "manual",
             }
     # -- public, lock-protected methods --
 
