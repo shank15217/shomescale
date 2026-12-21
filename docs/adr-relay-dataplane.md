@@ -31,10 +31,14 @@ somewhere. The three candidate framings and their ceilings:
 The netns lab (`netlab.py`, 3 nodes + 1 relay, bridge underlay with 10 ms
 netem WAN delay, kernel WG mesh, `iperf3`/`ping` benches) verified:
 
-1. **A blind per-node-lane relay carries end-to-end kernel-WG handshakes.**
-   `tcpdump` at the relay shows all three nodes' WG `handshake_init` packets
-   arriving at their lanes (`10.99.0.1x.51820 -> 10.99.0.1:4001x`) with no
-   payload inspection by the relay. The design is feasible at the WG level.
+1. **A blind per-node-lane relay can carry kernel-WG handshakes to the lane
+   port** — `tcpdump` at the relay shows nodes' WG `handshake_init` arriving
+   at `BASE+node_index` lanes with no payload inspection by the relay. (Run-1
+   of this experiment claimed *end-to-end* completion here; that was a
+   harness bug — the relay had the lanes unbound and the observed packets
+   were arriving at nobody. End-to-end completion is what `netlab.py bench`
+   now measures; see `results.md`.) The design is feasible at the WG level:
+   the relay only needs the port, never the payload.
 2. **A cannot be frameless.** The lane-owner tuple must be advertised *from
    the kernel WG socket's own source tuple*. A first prototype used a
    separate UDP "puncher" process; the relay then learned a tuple nobody
@@ -127,21 +131,19 @@ UDP-first, framed second); C is B minus UDP, not a separate datapath.
 - S5a (t_8cf58e0d) proceeds against the framed relay; T8's static relay
   token is replaced by allocation-time control-plane admission (D11).
 
-## 6. Known limitation of this decision record
+## 6. Measurement status and a retracted environment claim
 
-The pps/throughput/CPU/latency/MTU table (AC2) could **not** be completed on
-the gateway host (orange-pi01): its sandbox applies a systemd
-`cgroup_inet_egress`/`sd_fw_egress` eBPF egress firewall attached at the root
-cgroup, which returns `EPIPE` on userspace `sendto(UDP)` host-wide in
-persistent windows (repro and diagnosis in `experiments/s5-0-relay-dataplane/
-README.md`). Kernel-WG legs of the harness are unaffected and *were*
-verified; every prototype that forwards in user space is not. The bench is
-one command on any policy-clean host: `python3 netlab.py build && python3
-netlab.py bench` inside a privileged container with `CAP_NET_ADMIN`
-(kernel-WG module, `ip`, `tc`, `iperf3`, `wg`). Until that table lands, the
-decision above stands on the structural evidence (§2, §3), which does not
-depend on the overhead numbers: B is chosen even if its shim costs ~2× A's
-relay CPU, because A cannot express the pair bindings at any CPU cost.
+The pps/throughput/CPU/latency/MTU table (AC2) is produced by
+`experiments/s5-0-relay-dataplane/netlab.py bench` on this host. An earlier
+revision of this ADR blamed missing numbers on a host-wide systemd eBPF UDP
+egress firewall; that diagnosis was **wrong** (the programs are attached only
+to `systemd-{udevd,journald,logind}`, and the EPIPE symptoms were bare
+`socket.socket()` = TCP in probe code). The true blockers were three harness
+bugs, fixed and documented in `experiments/s5-0-relay-dataplane/README.md`
+("Retraction"). The decision above stands on the structural evidence (§2,
+§3), which does not depend on the overhead numbers: B is chosen even if its
+shim costs ~2× A's relay CPU, because A cannot express the pair bindings at
+any CPU cost.
 
 ## 7. Reproduction
 

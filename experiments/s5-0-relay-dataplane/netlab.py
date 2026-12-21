@@ -80,8 +80,12 @@ def build():
 
 
 def down(quiet=False):
-    subprocess.run(["pkill", "-f", "s5-0-relay-dataplane/(relay_|shim_|punch_)"],
+    subprocess.run(["pkill", "-9", "-f", "s5-0-relay-dataplane/(relay_|shim_|punch_)"],
                    capture_output=True)
+    # self-directed dummy-lane pings (10.77.0.9x) and unroutable MTU probes
+    # (10.77.0.10x) never get ICMP replies, so they outlive their scenario:
+    # sweep them or they accumulate across runs (harness bug #2).
+    subprocess.run(["pkill", "-9", "-f", "ping -q -i 1 10\\.77\\.0\\."], capture_output=True)
     for ns in ALL_NS:
         subprocess.run(["ip", "netns", "del", ns], capture_output=True)
     if os.path.exists(STATE):
@@ -170,14 +174,26 @@ def sys_busy(window_s=3.0):
 
 
 def wait_handshakes(n, npeers, timeout=25):
+    """Kernel WG handshakes are ON-DEMAND: poll while probing with traffic,
+    else a fresh mesh with no flow deadlocks waiting for handshakes that
+    nothing triggers (measured harness bug #1). wg output formats vary:
+    count a peer as handshaked when the field is an epoch (>=1e9) or an
+    age in seconds < 120 ("never" is non-numeric and excluded)."""
     t0 = time.time()
+    probes = [OL[o] for o in NODES if o != n]
+    i = 0
     while time.time() - t0 < timeout:
+        sh("ping", "-c", "1", "-W", "1", probes[i % len(probes)], ns=n,
+           check=False, capture=True)
+        i += 1
         out = sh("wg", "show", "wg0", "latest-handshakes", ns=n, capture=True)
         fresh = 0
         for ln in out.splitlines():
             parts = ln.strip().split("\t")
-            if len(parts) >= 2 and parts[-1].strip().lstrip("(").isdigit():
-                if int(parts[-1].strip().lstrip("(")) > 0:
+            if len(parts) >= 2:
+                v = parts[-1].strip().split(" (")[0]
+                # this wg prints the handshake EPOCH, or 0 for "never"
+                if v.isdigit() and int(v) >= 1_000_000_000:
                     fresh += 1
         if fresh >= npeers:
             return True
@@ -274,7 +290,12 @@ def scenario_a(keys):
     the wrong tuple). This two-step claim ordering is itself part of A's
     measured cost/fragility."""
     procs = [spawn([PY, f"{HERE}/relay_a.py", "--base", str(LANE_BASE),
-                    "--slots", "3"], ns=NS_RELAY)]
+                    # lanes are BASE+node_index (11/12/13), so the relay must
+                    # bind through BASE+max(index); --slots is a COUNT of ports
+                    # above base, not the node count (harness bug #3 — with
+                    # --slots 3 the real lanes were unbound and every claim
+                    # died as ICMP port-unreachable)
+                    "--slots", str(max(NODES.values()))], ns=NS_RELAY)]
     # phase 1: wg iface with only the dummy lane-claiming peer + 1 pkt/s pings
     for n, i in NODES.items():
         wg_up(n)

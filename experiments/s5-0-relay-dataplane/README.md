@@ -31,14 +31,23 @@ See `docs/adr-relay-dataplane.md` for the decision; this dir is the evidence.
 4. WG `Endpoint=` (static) wins for reply direction; each node's peer config
    pins the *destination's* lane/inject port.
 
-## Environment blocker for the bench numbers (AC2)
-On the orange-pi01 gateway the bench cannot complete: a systemd eBPF egress
-firewall (`sd_fw_egress`/`sd_fw_ingress`, hooks `cgroup_inet_egress/ingress`)
-is attached such that userspace `sendto(UDP)` returns `EPIPE` host-wide in
-persistent windows (both root ns and child netns; C vs Python: same;
-`systemd-run --scope` in a fresh slice: same → attached at/above the common
-ancestor). Kernel-WG sockets are unaffected (hence finding 1 was measurable).
-Symptom repro: any UDP `sendto` (even 127.0.0.1 to an open port) →
-`BrokenPipeError [Errno 32]`, while ICMP and WG datagrams flow.
-`bpftool prog list | grep sd_fw` shows the programs.
-Consequence: run `netlab.py bench` on a lab host without this policy.
+## Retraction: the "eBPF egress firewall" was a test bug
+An earlier revision of this README blamed failed `sendto(UDP) -> EPIPE` on a
+host-wide systemd eBPF egress firewall (`sd_fw_egress`). That diagnosis was
+**wrong**: `bpftool cgroup tree` shows those programs attached only to
+`systemd-{udevd,journald,logind}.service`, never to the lab's cgroups, and a
+clean scope (`systemd-run --scope --slice=s5lab.slice`) behaves identically
+to a bare shell. The EPIPE/ENOTCONN symptoms came from **the test code
+itself**: bare `socket.socket()` in Python creates a **TCP (SOCK_STREAM)**
+socket; `sendto()` on an unconnected TCP socket returns `EPIPE`, and
+`recvfrom()` on a listening-less TCP socket returns `ENOTCONN`. The real
+harness bugs were three, all fixed in `netlab.py`:
+1. `wait_handshakes()` polled `latest-handshakes` without generating traffic
+   (kernel WG handshakes are on-demand -> guaranteed deadlock) and ignored
+   the raw-epoch output format (`0` means *never*);
+2. scenario A bound lanes `BASE+1..BASE+slots` while endpoints were
+   `BASE+node_index` (40011..40013) -> every lane-claim died as ICMP
+   port-unreachable (this is why run-1's tcpdump saw handshake_init *arriving
+   at unbound ports* — "lane carries WG" was never end-to-end then);
+3. self-directed dummy-lane/MTU pings to unroutable addrs never exit and
+   accumulated across runs (`down()` now sweeps them).

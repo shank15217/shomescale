@@ -1,7 +1,40 @@
 [
  {
   "scenario": "direct",
-  "handshake": false
+  "relay_pids": [],
+  "mesh_loss": {
+   "n1->n2": 0,
+   "n1->n3": 0,
+   "n2->n1": 0,
+   "n2->n3": 0,
+   "n3->n1": 0,
+   "n3->n2": 0
+  },
+  "rtt": {
+   "avg_ms": 0.976,
+   "min_ms": 0.419,
+   "loss_pct": 0,
+   "raw": [
+    "100 packets transmitted, 100 received, 0% packet loss, time 1041ms",
+    "rtt min/avg/max/mdev = 0.419/0.976/2.648/0.317 ms"
+   ]
+  },
+  "flood": {
+   "pps": null,
+   "tx": 5923,
+   "rx": null
+  },
+  "sys_busy_pct_during_flood": 3.6,
+  "relay_cpu_pct_of_flood": 0.0,
+  "tcp": {
+   "error": "{\n\t\"start\":\t{\n\t\t\"connected\":\t[{\n\t\t\t\t\"socket\":\t5,\n\t\t\t\t\"local_host\":\t\"10.77.0.11\",\n\t\t\t\t\"local_port\":\t33390,\n\t\t\t\t\"remote_host\":\t\"10.77.0.13\",\n\t\t\t\t\"remote_port\":\t5201\n\t\t\t}],\n\t\t\"version\":\t\"iperf 3.20\",\n\t\t\"system_info\":\t\"Linux orange-pi01 7.0.0-44-generic #44-Ubuntu SMP PREEMPT_DYNAMIC Fri Nov  6 02:50:28"
+  },
+  "udp": {
+   "error": "{\n\t\"start\":\t{\n\t\t\"connected\":\t[{\n\t\t\t\t\"socket\":\t5,\n\t\t\t\t\"local_host\":\t\"10.77.0.11\",\n\t\t\t\t\"local_port\":\t43377,\n\t\t\t\t\"remote_host\":\t\"10.77.0.13\",\n\t\t\t\t\"remote_port\":\t5201\n\t\t\t}],\n\t\t\"version\":\t\"iperf 3.20\",\n\t\t\"system_info\":\t\"Linux orange-pi01 7.0.0-44-generic #44-Ubuntu SMP PREEMPT_DYNAMIC Fri Nov  6 02:50:28"
+  },
+  "mtu_payload_max": 1392,
+  "wall_s": 18.5,
+  "handshake": true
  },
  {
   "scenario": "A_lanes",
