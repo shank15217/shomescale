@@ -40,8 +40,14 @@ Security properties
       every action except register/unknown.
     - get_keys additionally enforces auth.uuid == requested uuid, so a
       compromised peer cannot harvest other peers' private keys.
-    - Server nonces are per-connection, random, and consumed on use:
-      proofs are not replayable.
+    - Server nonces are per-connection and random. The server verifies
+      that message 2 echoes the EXACT nonce it issued on THIS connection
+      (constant-time compare via PendingChallenge.consume, single-use) and
+      verifies every proof ONLY against its own stored issued nonce, never
+      the client-echoed value. A captured response therefore cannot be
+      replayed on a fresh connection — this holds for the admin path too,
+      whose HMAC key is static (sha256(secret)) with no ephemeral, so the
+      nonce-equality check is its sole cryptographic replay defence.
     - Failed authentications are rate-limited per source address.
     - No plaintext shared admin password exists in source or on disk;
       admins.json stores salted-strength random secrets as SHA-256 only.
@@ -332,6 +338,24 @@ class PendingChallenge:
         self.eph_priv = eph_priv
         self.server_eph_pub_b64 = server_eph_pub_b64
         self.used = False
+
+    def consume(self, echoed_server_nonce) -> str:
+        """Validate a response's echoed nonce against the ISSUED one.
+
+        The response MUST echo the exact server_nonce this challenge
+        issued: constant-time compare, and the challenge is single-use —
+        once consumed (successfully or not) it can never be consumed
+        again. Returns the server-issued nonce, the ONLY value proofs may
+        be verified against (callers must never verify against the raw
+        echo). Raises AuthError('bad_challenge') on mismatch or reuse.
+        """
+        ok = (not self.used) and hmac.compare_digest(
+            str(echoed_server_nonce), self.server_nonce)
+        self.used = True
+        if not ok:
+            raise AuthError("bad_challenge",
+                            "echoed server_nonce does not match challenge")
+        return self.server_nonce
 
 
 class AuthRateLimiter:
