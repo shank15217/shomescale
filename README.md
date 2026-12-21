@@ -28,11 +28,11 @@ See [shomescale-architecture.html](shomescale-architecture.html) for the full in
 - **Central directory server** — TCP coordination with length-prefixed JSON protocol
 - **UUID-based identity** — collision-proof peer identification (display names enforced unique)
 - **DNS resolution** — `*.shomescale` domain via dnsmasq forwarding to server DNS
-- **Web dashboard** — real-time peer list, topology graph, ACL rules (`:8080`)
+- **Web dashboard** — real-time peer list, topology graph, ACL rules (loopback `127.0.0.1:8080` by default; token auth required for any public bind — see [docs/dashboard-security.md](docs/dashboard-security.md))
 - **ACL group isolation** — symmetric bidirectional isolation between groups
 - **Server-managed key rotation** — central key authority with generation counter and live update
 - **Key revocation** — exclude compromised peers from key rotation
-- **Comprehensive test suite** — 81 pytest tests (protocol, ACL, rotation, DNS, dashboard, integration, local mesh)
+- **Comprehensive test suite** — 106 pytest tests (protocol, ACL, rotation, DNS, dashboard, dashboard security, integration, local mesh)
 
 ## Modules
 
@@ -80,6 +80,16 @@ python3 server.py status
 python3 server.py stop
 ```
 
+The dashboard binds `127.0.0.1` only. To expose it beyond the machine, put
+TLS on a reverse proxy in front of loopback (recommended, see
+[docs/dashboard-security.md](docs/dashboard-security.md)), or explicitly opt
+in with a mandatory access token:
+
+```bash
+SHOMESCALE_WEB_TOKEN=*** rand -hex 24) \
+  python3 server.py start --web-port 8080 --web-host 0.0.0.0 --web-allow-public
+```
+
 ### Client (register + start)
 
 ```bash
@@ -104,6 +114,60 @@ python3 client.py stop
 ```
 
 Isolated groups cannot see each other in peer lists or establish WireGuard tunnels.
+
+## Security (coordination plane)
+
+All coordination actions require authentication (`shomescale-auth-v1`):
+
+* **Peers** prove possession of their own WireGuard private key via an X25519
+  challenge/response — the key itself is never sent. `get_keys` returns only
+  the caller's *own* keypair; `get_peers` ACL filtering binds to the
+  authenticated identity.
+* **Admin actions** (`rotate_keys`, `reload_acls`, `get_status`) require
+  scoped credentials created on the server; only their SHA-256 hashes are
+  stored, and the secret never crosses the wire:
+
+  ```bash
+  python3 server.py admin create --name ops --scopes keys:rotate,status:read
+  python3 server.py admin list
+  python3 server.py admin revoke --id <admin_id>
+  ```
+
+* Optional enrollment gate: set `SHOMESCALE_ENROLL_TOKEN` in the server
+  environment to require a token for `register` (never put it in source).
+* Failed authentications are rate-limited per source; revoked peers are
+  rejected outright; after rotation an old key may only fetch its new keypair
+  for a 10-minute grace window.
+
+### Recovering a revoked node
+
+A revoked client wipes its local WireGuard state (private key from
+`config.json`, plus `wg0.conf`) and exits. `server.py unrevoke <peer>`
+restores **server-side access only** — the daemon never re-registers by
+itself, and its credentials are never re-created automatically. Recovery
+is a one-time operator procedure:
+
+* **Path A — restore the same identity (recommended).** The server is a
+  key escrow: `keystore.json` (next to `peers.json` on the server) still
+  holds the node's current keypair.
+  1. `python3 server.py unrevoke <name> --admin-id <id> --admin-secret <secret>`
+  2. On the server, read the node's entry from `keystore.json`
+     (`privkey`, `pubkey`, `key_generation`).
+  3. On the peer, write those values back into `config.json` (keep its
+     existing `uuid`/`name`) and run `python3 client.py start`.
+* **Path B — fresh enrollment (new identity).** Credentials are only ever
+  re-created through the normal enrollment gate:
+  1. On the peer, delete the wiped state: `rm config.json wg0.conf`
+     (next to `client.py`).
+  2. `SHOMESCALE_ENROLL_TOKEN=<token> python3 client.py register --server
+     <SERVER_IP> --name <name> --listen-port 51820`. The revoked node's old
+     name stays occupied by its store entry, so either pick a new name (the
+     revoked entry remains excluded from the mesh) or have an operator
+     unrevoke first and remove the stale entry from `peers.json` +
+     `keystore.json` while the server is stopped.
+  3. `python3 client.py start --server <SERVER_IP> --bg`
+
+See `docs/THREAT_MODEL.md` for the full model and residual risks (no TLS yet).
 
 ## Testing
 
@@ -139,6 +203,7 @@ uv run mypy .
 | `test_store.py` | 5 | Peer registration, hello, peer listing |
 | `test_dns.py` | 13 | Query parsing, response building, live server |
 | `test_web_dashboard.py` | 10 | HTML rendering, API endpoints, 404s |
+| `test_web_security.py` | 25 | Bind policy, token auth, session cookies, CSP headers, stored-XSS |
 | `test_integration.py` | 5 | Full server + client + ACL round-trip |
 | `test_local_mesh.py` | 17 | Subnet detection, local IP, LAN-direct config, store |
 
@@ -156,7 +221,7 @@ uv run mypy .
 |------|----------|---------|
 | 10000 | TCP | Coordination (register, hello, get_peers, key rotation) |
 | 53 | UDP | DNS resolution (`*.shomescale`) |
-| 8080 | TCP | Web dashboard (optional) |
+| 8080 | TCP | Web dashboard (optional, loopback-only by default) |
 
 ## Roadmap
 

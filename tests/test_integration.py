@@ -16,10 +16,18 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from shomescale_store import PeersStore
 from shomescale_protocol import send_json, recv_json
+from shomescale_auth import authed_request
+from tests.test_auth import fake_generate_keypair
 
 
 def start_server(store, host="127.0.0.1"):
-    """Start a TCP server for the given PeersStore."""
+    """Start a TCP server for the given PeersStore.
+
+    Delegates every connection to the REAL server.handle_client so these
+    tests exercise the production request path (identity checks included),
+    not a copy of it.
+    """
+    import server as server_mod
 
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -35,47 +43,9 @@ def start_server(store, host="127.0.0.1"):
             except (socket.timeout, OSError):
                 break
             try:
-                req = recv_json(conn)
-                action = req.get("action", "")
-                response = {}
-
-                if action == "register":
-                    ok, response = store.register(
-                        req["name"], req["pubkey"], f"{addr[0]}:{req['port']}")
-                elif action == "hello":
-                    ok, response = store.hello(
-                        req["name"], f"{addr[0]}:{req['port']}")
-                elif action == "get_peers":
-                    response = {"status": "ok", "peers": store.get_peers(
-                        source_name=req.get("name"))}
-                elif action == "get_keys":
-                    uid = req.get("uuid", "")
-                    k = store.get_peer_keys(uid)
-                    if k:
-                        response = {"status": "ok", "keys": k}
-                    else:
-                        response = {"status": "error", "msg": "Unknown UUID"}
-                elif action == "rotate_keys":
-                    onlines = [uid for uid, info in store.peers.items()
-                               if info.get("online")]
-                    count = store.keys.rotate_all_online(onlines)
-                    for uid, _, pub, _gen in [(uid, *store.keys.get_keypair(uid), store.keys.get_keypair(uid)[2])
-                                             for uid in onlines]:
-                        store.peers[uid]["pubkey"] = pub
-                    response = {"status": "ok", "rotated_count": count}
-                elif action == "reload_acls":
-                    store.acls.reload()
-                    response = {"status": "ok"}
-                elif action == "get_status":
-                    response = {"status": "ok", "data": store.get_status()}
-                else:
-                    response = {"status": "error", "msg": f"Unknown action: {action}"}
-
-                send_json(conn, response)
+                server_mod.handle_client(conn, addr, store)
             except Exception:
                 pass
-            finally:
-                conn.close()
 
     t = threading.Thread(target=handler, daemon=True)
     t.start()
@@ -83,12 +53,20 @@ def start_server(store, host="127.0.0.1"):
     return srv, port, t
 
 
+
+def authed(port, req, reg):
+    """Authenticated coordination request as registered peer `reg`."""
+    return authed_request("127.0.0.1", port, req,
+                          peer={"uuid": reg["uuid"], "privkey": reg["privkey"]})
+
+
 class TestIntegrationRegistration:
     """Full registration flow: client-like request → server response."""
 
     def setup_method(self):
-        # Create ACL config
-        self.acls_file = "/tmp/test_int_acls.json"
+        # ACLs unconfigured. F1 semantics: a CONFIGURED file that is
+        # missing fails closed (deny-all), so "no ACLs" must be None.
+        self.acls_file = None
         self.peers_file = "/tmp/test_int_peers.json"
 
         # Create empty peers file
@@ -105,7 +83,8 @@ class TestIntegrationRegistration:
         self.thread.join(timeout=2)
         for f in [self.acls_file, self.peers_file]:
             try:
-                os.remove(f)
+                if f:
+                    os.remove(f)
             except OSError:
                 pass
 
@@ -120,28 +99,70 @@ class TestIntegrationRegistration:
         return resp
 
     def test_full_register_flow(self):
-        """Register, get keys, and verify peer appears in list."""
+        """Register, verify auth token issued, and peer visibility works."""
         with unittest.mock.patch("shomescale_rotation.generate_keypair",
-                                  return_value=("A" * 43 + "=", "B" * 43 + "=")):
+                                  fake_generate_keypair):
             resp = self._send({
                 "action": "register",
                 "name": "test-node",
                 "pubkey": "dummy",
                 "port": 51820,
             })
-        assert resp["status"] == "ok"
-        assert "uuid" in resp
-        assert "internal_ip" in resp
+            assert resp["status"] == "ok"
+            assert "uuid" in resp
+            assert "internal_ip" in resp
+            assert resp.get("privkey"), "server must return the private key"
 
-        # Verify peer appears in get_peers
-        peers = self._send({"action": "get_peers"})
+            self._send({
+                "action": "register",
+                "name": "other-node",
+                "pubkey": "dummy2",
+                "port": 51821,
+            })
+
+        # Authenticated get_peers (wg-keyproof): sees the other node,
+        # never itself
+        peers = authed(self.port, {"action": "get_peers"}, resp)
         assert peers["status"] == "ok"
-        assert any(p["name"] == "test-node" for p in peers["peers"])
+        names = [p["name"] for p in peers["peers"]]
+        assert "other-node" in names
+        assert "test-node" not in names  # self must be excluded
+
+    def test_anonymous_get_peers_denied(self):
+        """get_peers without identity/token must return no peers."""
+        with unittest.mock.patch("shomescale_rotation.generate_keypair",
+                                  return_value=("A" * 43 + "=", "B" * 43 + "=")):
+            self._send({
+                "action": "register",
+                "name": "secret-node",
+                "pubkey": "dummy",
+                "port": 51820,
+            })
+
+        resp = self._send({"action": "get_peers"})
+        assert resp["status"] == "error"
+        assert not resp.get("peers"), "anonymous request must not leak peers"
+
+    def test_wrong_token_get_peers_denied(self):
+        """A valid uuid with a wrong auth_token must be rejected."""
+        with unittest.mock.patch("shomescale_rotation.generate_keypair",
+                                  return_value=("A" * 43 + "=", "B" * 43 + "=")):
+            resp = self._send({
+                "action": "register",
+                "name": "node-t",
+                "pubkey": "dummy",
+                "port": 51820,
+            })
+        bad = self._send({"action": "get_peers",
+                           "uuid": resp["uuid"],
+                           "auth_token": "0" * 64})
+        assert bad["status"] == "error"
+        assert not bad.get("peers")
 
     def test_register_then_hello(self):
         """Register a peer, then heartbeat, verify it stays online."""
         with unittest.mock.patch("shomescale_rotation.generate_keypair",
-                                  return_value=("A" * 43 + "=", "B" * 43 + "=")):
+                                  fake_generate_keypair):
             resp = self._send({
                 "action": "register",
                 "name": "heartbeat-node",
@@ -150,13 +171,13 @@ class TestIntegrationRegistration:
             })
         uid = resp["uuid"]
 
-        # Send heartbeat
-        hello = self._send({
-            "action": "hello",
-            "name": "heartbeat-node",
-            "port": 51820,
-        })
-        assert hello["status"] == "ok"
+        # Heartbeat without an auth envelope must be rejected
+        anon_hello = self._send({"action": "hello", "uuid": uid, "port": 51820})
+        assert anon_hello["status"] == "error"
+
+        # Send heartbeat with wg-keyproof identity
+        hello = authed(self.port, {"action": "hello", "port": 51820}, resp)
+        assert hello["status"] == "ok", hello
 
         # Verify the peer is online
         with self.store.lock:
@@ -188,7 +209,7 @@ class TestIntegrationRegistration:
     def test_get_keys_returns_privkey(self):
         """After registration, get_keys returns the stored keypair."""
         with unittest.mock.patch("shomescale_rotation.generate_keypair",
-                                  return_value=("A" * 43 + "=", "B" * 43 + "=")):
+                                  fake_generate_keypair):
             reg = self._send({
                 "action": "register",
                 "name": "keytest-node",
@@ -197,11 +218,34 @@ class TestIntegrationRegistration:
             })
         uid = reg["uuid"]
 
-        keys_resp = self._send({"action": "get_keys", "uuid": uid})
-        assert keys_resp["status"] == "ok"
+        keys_resp = authed(self.port, {"action": "get_keys", "uuid": uid}, reg)
+        assert keys_resp["status"] == "ok", keys_resp
         assert "keys" in keys_resp
-        assert keys_resp["keys"]["privkey"] == "A" * 43 + "="
-        assert keys_resp["keys"]["pubkey"] == "B" * 43 + "="
+        assert keys_resp["keys"]["privkey"] == reg["privkey"]
+        assert keys_resp["keys"]["pubkey"]
+
+        # Unauthenticated get_keys must not leak the private key
+        leak = self._send({"action": "get_keys", "uuid": uid})
+        assert leak["status"] == "error"
+        assert "keys" not in leak
+
+    def test_get_keys_cannot_fetch_other_peers_keys(self):
+        """A peer's valid wg-keyproof must not unlock another peer's keypair."""
+        with unittest.mock.patch("shomescale_rotation.generate_keypair",
+                                  side_effect=iter([
+                                      ("K1" + "A" * 41 + "=", "K1" + "B" * 41 + "="),
+                                      ("K2" + "A" * 41 + "=", "K2" + "B" * 41 + "="),
+                                  ])):
+            a = self._send({"action": "register", "name": "key-a",
+                             "pubkey": "dummy", "port": 51820})
+            b = self._send({"action": "register", "name": "key-b",
+                             "pubkey": "dummy2", "port": 51821})
+
+        # A completes a valid keyproof for its OWN identity but asks for B's
+        # keypair. Identity is bound to the signer, so this must be refused.
+        steal = authed(self.port, {"action": "get_keys", "uuid": b["uuid"]}, a)
+        assert steal["status"] == "error"
+        assert "keys" not in steal
 
 
 class TestIntegrationWithACLs:
@@ -237,7 +281,8 @@ class TestIntegrationWithACLs:
         self.thread.join(timeout=2)
         for f in [self.acls_file, self.peers_file]:
             try:
-                os.remove(f)
+                if f:
+                    os.remove(f)
             except OSError:
                 pass
 
@@ -252,6 +297,32 @@ class TestIntegrationWithACLs:
 
     def test_acl_filtering_during_get_peers(self):
         """Register two isolated nodes; each should not see the other."""
+        with unittest.mock.patch("shomescale_rotation.generate_keypair",
+                                  fake_generate_keypair):
+            a = self._send({"action": "register", "name": "node-a",
+                             "pubkey": "dummy", "port": 51820})
+            b = self._send({"action": "register", "name": "node-b",
+                             "pubkey": "dummy", "port": 51821})
+
+        # node-a's get_peers should NOT include node-b
+        peers = authed(self.port, {"action": "get_peers"}, a)
+        assert peers["status"] == "ok", peers
+        names = [p["name"] for p in peers.get("peers", [])]
+        assert "node-b" not in names  # isolated
+        assert "node-a" not in names  # self excluded
+
+        # node-b's get_peers should NOT include node-a
+        peers = authed(self.port, {"action": "get_peers"}, b)
+        assert peers["status"] == "ok", peers
+        names = [p["name"] for p in peers.get("peers", [])]
+        assert "node-a" not in names  # isolated
+
+    def test_unauthenticated_cannot_see_isolated_peers(self):
+        """The old exploit: anonymous get_peers used to return everyone.
+
+        Two mutually-isolated nodes must be invisible to an unauthenticated
+        peer-list request.
+        """
         mock_key = iter([("K1" + "A" * 41 + "=", "K1" + "B" * 41 + "="),
                           ("K2" + "A" * 41 + "=", "K2" + "B" * 41 + "=")])
         with unittest.mock.patch("shomescale_rotation.generate_keypair",
@@ -261,12 +332,11 @@ class TestIntegrationWithACLs:
             self._send({"action": "register", "name": "node-b",
                          "pubkey": "dummy", "port": 51821})
 
-        # node-a's get_peers should NOT include node-b
-        peers = self._send({"action": "get_peers", "name": "node-a"})
-        names = [p["name"] for p in peers.get("peers", [])]
-        assert "node-b" not in names  # isolated
+        resp = self._send({"action": "get_peers"})
+        assert resp["status"] == "error"
+        assert not resp.get("peers")
 
-        # node-b's get_peers should NOT include node-a
-        peers = self._send({"action": "get_peers", "name": "node-b"})
-        names = [p["name"] for p in peers.get("peers", [])]
-        assert "node-a" not in names  # isolated
+        # name-only (no token) is equally denied
+        resp = self._send({"action": "get_peers", "name": "node-a"})
+        assert resp["status"] == "error"
+        assert not resp.get("peers")

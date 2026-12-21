@@ -19,6 +19,8 @@ import subprocess
 import threading
 import time
 
+import shared
+
 logger = logging.getLogger("shomescale-rotation")
 
 KEYSTORE_FILE = "keystore.json"  # persisted alongside peers.json
@@ -57,12 +59,9 @@ class KeyEngine:
                 self.keystore = {}
 
     def _save(self):
-        tmp = self.store_file + ".tmp"
-        with open(tmp, "w") as f:
-            json.dump(self.keystore, f, indent=2)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp, self.store_file)
+        # keystore holds private keys: created owner-only from the first
+        # byte via O_EXCL 0600 (never momentarily world-readable - P2-13).
+        shared.write_private_json(self.store_file, self.keystore)
 
     # -- public API --
 
@@ -81,33 +80,44 @@ class KeyEngine:
             return privkey, pubkey
 
     def rotate(self, peer_uuid):
-        """Rotate keypair for a single peer. Returns (privkey, pubkey, generation)."""
+        """Rotate keypair for a single peer. Returns (privkey, pubkey, generation).
+
+        Revoked peers are never rotated: rotation must not hand fresh
+        credentials to a revoked node, and must not clear its revocation.
+        """
         with self.lock:
             if peer_uuid not in self.keystore:
                 return None, None, 0
             entry = self.keystore[peer_uuid]
+            if entry.get("revoked"):
+                return None, None, 0
+            entry["prev_pubkey"] = entry["pubkey"]  # grace-rotation window
             privkey, pubkey = generate_keypair()
             entry["privkey"] = privkey
             entry["pubkey"] = pubkey
             entry["key_generation"] = entry.get("key_generation", 1) + 1
             entry["last_rotated_at"] = time.time()
-            entry["revoked"] = False
             self._save()
             return privkey, pubkey, entry["key_generation"]
 
     def rotate_all_online(self, online_uuids):
-        """Rotate keys for a set of peers. Returns rotated count."""
+        """Rotate keys for a set of peers. Revoked peers are skipped.
+
+        Returns rotated count. Revocation is preserved across rotations.
+        """
         with self.lock:
             count = 0
             for uid in online_uuids:
                 if uid in self.keystore:
                     entry = self.keystore[uid]
+                    if entry.get("revoked"):
+                        continue
+                    entry["prev_pubkey"] = entry["pubkey"]  # grace-rotation window
                     privkey, pubkey = generate_keypair()
                     entry["privkey"] = privkey
                     entry["pubkey"] = pubkey
                     entry["key_generation"] = entry.get("key_generation", 1) + 1
                     entry["last_rotated_at"] = time.time()
-                    entry["revoked"] = False
                     count += 1
             if count:
                 self._save()
@@ -129,20 +139,43 @@ class KeyEngine:
             entry = self.keystore[peer_uuid]
             return entry["pubkey"], entry["key_generation"]
 
+    def get_prev_pubkey(self, peer_uuid):
+        """Return (previous pubkey, rotated_at) for the grace-rotation window.
+
+        After a rotation, a peer's OLD key may still authenticate for the
+        narrow purpose of fetching its NEW key (bounded by
+        shomescale_auth.AUTH_GRACE_SECONDS). Revoked peers get no grace.
+        """
+        with self.lock:
+            entry = self.keystore.get(peer_uuid)
+            if not entry or entry.get("revoked"):
+                return None, 0
+            return entry.get("prev_pubkey"), entry.get("last_rotated_at", 0)
+
     def revoke(self, peer_uuid):
+        """Mark a peer revoked. Returns True if a keystore entry was marked."""
         with self.lock:
             if peer_uuid in self.keystore:
                 self.keystore[peer_uuid]["revoked"] = True
                 self._save()
+                return True
+            return False
 
     def clear_revocation(self, peer_uuid):
+        """Lift a revocation. Returns True if a keystore entry was cleared."""
         with self.lock:
             if peer_uuid in self.keystore:
                 self.keystore[peer_uuid]["revoked"] = False
                 self._save()
+                return True
+            return False
 
     def is_revoked(self, peer_uuid):
         with self.lock:
             if peer_uuid not in self.keystore:
                 return True
             return self.keystore[peer_uuid].get("revoked", False)
+
+    def revoked_uuids(self):
+        with self.lock:
+            return [uid for uid, e in self.keystore.items() if e.get("revoked")]
