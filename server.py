@@ -97,7 +97,12 @@ def handle_client(conn, addr, store, admins=None, limiter=None):
             response = {"status": "error", "msg": f"Unknown action: {action}"}
         send_json(conn, response)
     except auth.AuthError as e:
-        limiter.fail(addr[0])
+        # SINGLE fail() site for the whole protocol (F-3): auth helpers only
+        # raise, they never count. A `rate_limited` rejection is NOT a new
+        # failure — counting it would self-extend the lockout with every
+        # probe during the window.
+        if e.code != "rate_limited":
+            limiter.fail(addr[0])
         logger.warning("Auth rejected from %s (%s): %s", addr,
                        req.get("action"), e.code)
         try:
@@ -142,16 +147,15 @@ def _auth_peer(req, addr, store, limiter, conn):
     uid = str(a.get("uuid", ""))
     _priv, registered_pub, gen = store.keys.get_keypair(uid)
     if registered_pub is None:
-        # Unknown uuid: burn the attempt and reject (do not leak existence
-        # via a distinguishable pre-challenge error beyond 'unknown_peer').
-        limiter.fail(addr[0])
+        # Unknown uuid: reject. handle_client is the SINGLE fail() site;
+        # helpers only raise (do not leak existence via a distinguishable
+        # pre-challenge error beyond 'unknown_peer').
         raise auth.AuthError("unknown_peer", "uuid not registered")
     if store.is_revoked(uid):
         # Revoked peers lose BOTH the current key and the rotation grace.
         # store.is_revoked covers BOTH revocation authorities (keystore
         # flag and the peers.json entry), so no half-revoked state can
         # slip past the auth gate into dispatch.
-        limiter.fail(addr[0])
         raise auth.AuthError("revoked", "peer key material revoked")
 
     client_nonce = str(a.get("client_nonce", ""))
@@ -177,7 +181,6 @@ def _auth_peer(req, addr, store, limiter, conn):
         req2 = recv_json(conn)
         a2 = req2.get("auth") or {}
         if (a2.get("uuid") != uid or a2.get("client_nonce") != client_nonce):
-            limiter.fail(addr[0])
             raise auth.AuthError("bad_challenge",
                                  "second message does not match challenge")
         try:
@@ -212,13 +215,11 @@ def _verify_peer_proof(uid, registered_pub_b64, eph_priv, client_nonce,
     (enforced by the caller via the returned grace flag).
     """
     if not proof or not client_nonce or not server_nonce:
-        limiter.fail(addr[0])
         raise auth.AuthError("bad_request", "missing proof fields")
     try:
         client_pub = auth._b64d(registered_pub_b64)
         shared = auth.x25519(eph_priv, client_pub)
     except auth.AuthError:
-        limiter.fail(addr[0])
         # Any malformed/absent registered pubkey cannot produce a
         # possession proof: fail identically (no oracle on why). Migrated
         # legacy peers keep a real pubkey in the keystore (privkey is
@@ -226,7 +227,7 @@ def _verify_peer_proof(uid, registered_pub_b64, eph_priv, client_nonce,
         raise auth.AuthError("invalid_proof", "possession proof failed") from None
     if hmac.compare_digest(_peer_hmac(shared, client_nonce, server_nonce, uid),
                            str(proof)):
-        limiter.clear(addr[0])
+        limiter.decay(addr[0])
         return {"uuid": uid, "grace": False}
 
     # Grace path: old key right after rotation.
@@ -240,10 +241,9 @@ def _verify_peer_proof(uid, registered_pub_b64, eph_priv, client_nonce,
             if shared_prev is not None and hmac.compare_digest(
                     _peer_hmac(shared_prev, client_nonce, server_nonce, uid),
                     str(proof)):
-                limiter.clear(addr[0])
+                limiter.decay(addr[0])
                 return {"uuid": uid, "grace": True}
 
-    limiter.fail(addr[0])
     raise auth.AuthError("invalid_proof", "possession proof mismatch")
 
 
@@ -276,7 +276,6 @@ def _auth_admin(req, addr, store, limiter, conn, admins, scope):
         a2 = req2.get("auth") or {}
         if (a2.get("admin_id") != admin_id
                 or a2.get("client_nonce") != client_nonce):
-            limiter.fail(addr[0])
             raise auth.AuthError("bad_challenge",
                                  "second message does not match challenge")
         try:
@@ -291,10 +290,9 @@ def _auth_admin(req, addr, store, limiter, conn, admins, scope):
         raise auth.AuthError("bad_request",
                              "proof without challenge is never valid")
     if scope not in rec.get("scopes", []):
-        limiter.fail(addr[0])
         raise auth.AuthError("forbidden_scope",
                              f"admin credential lacks scope '{scope}'")
-    limiter.clear(addr[0])
+    limiter.decay(addr[0])
     return rec
 
 

@@ -594,6 +594,156 @@ class TestRateLimit(unittest.TestCase):
                       f"expected rate_limited after 3 fails, got {codes}")
 
 
+class TestRateLimiterSemantics(unittest.TestCase):
+    """F-3 regressions: exactly-one-fail, no self-extension, no laundering.
+
+    Pre-fix bugs these guard against:
+      * every internal limiter.fail() ALSO hit handle_client's outer
+        limiter.fail() -> rejections counted TWICE;
+      * the rate_limited rejection itself appended a failure -> a locked-out
+        source extended its own lockout with every probe;
+      * limiter.clear() on success wiped the whole bucket -> one legit peer
+        behind the same NAT laundered an attacker's failures indefinitely.
+    """
+
+    def setUp(self):
+        patcher = unittest.mock.patch(
+            "shomescale_rotation.generate_keypair", fake_generate_keypair)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        env_patcher = unittest.mock.patch.dict(os.environ, {}, clear=False)
+        env_patcher.start()
+        self.addCleanup(env_patcher.stop)
+        os.environ.pop(auth.ENROLL_TOKEN_ENV, None)
+        self.srv = ServerHarness()
+        self.addCleanup(self.srv.stop)
+
+    def _bucket(self):
+        return list(self.srv.limiter.fails.get("127.0.0.1", []))
+
+    def test_rejection_counts_exactly_one_failure(self):
+        # Double-count regression. The harness reads self.limiter at accept
+        # time, so swapping it here governs all subsequent connections.
+        self.srv.limiter = auth.AuthRateLimiter(max_fails=1000, window=60)
+        alice = self.srv.register("alice")
+
+        # Path A: anonymous admin action -> auth_required (always was 1).
+        for _ in range(2):
+            resp = self.srv.raw({"action": "get_status"})
+            self.assertEqual(resp.get("code"), "auth_required")
+        # Path B: tampered peer proof -> invalid_proof (was counted 2x:
+        # internal fail() in _verify_peer_proof + outer fail()).
+        for _ in range(3):
+            resp = self.srv.peer({"action": "get_peers", "uuid": alice["uuid"]},
+                                 alice["uuid"], alice["privkey"],
+                                 tamper_proof=True)
+            self.assertEqual(resp.get("code"), "invalid_proof")
+
+        stamps = self._bucket()
+        self.assertEqual(
+            len(stamps), 5,
+            f"expected exactly 1 stamp per rejection (5 total), got {len(stamps)}"
+            " — double-count bug reintroduced")
+
+    def test_success_does_not_wipe_recent_failures(self):
+        # clear() laundering regression: a valid auth between failures must
+        # NOT reset the in-window failure history.
+        self.srv.limiter = auth.AuthRateLimiter(max_fails=3, window=60)
+        alice = self.srv.register("alice")
+
+        for _ in range(2):
+            resp = self.srv.peer({"action": "get_peers", "uuid": alice["uuid"]},
+                                 alice["uuid"], alice["privkey"],
+                                 tamper_proof=True)
+            self.assertEqual(resp.get("code"), "invalid_proof")
+        self.assertEqual(len(self._bucket()), 2)
+
+        # Legit auth succeeds...
+        resp = self.srv.peer({"action": "get_peers", "uuid": alice["uuid"]},
+                             alice["uuid"], alice["privkey"])
+        self.assertEqual(resp.get("status"), "ok")
+        # ...but the two recent failures SURVIVE it (old clear() -> 0).
+        self.assertEqual(
+            len(self._bucket()), 2,
+            "successful auth wiped recent failures (clear()-laundering bug)")
+
+        # One more failure reaches the threshold; next attempt is locked out.
+        resp = self.srv.peer({"action": "get_peers", "uuid": alice["uuid"]},
+                             alice["uuid"], alice["privkey"],
+                             tamper_proof=True)
+        self.assertEqual(resp.get("code"), "invalid_proof")
+        resp = self.srv.peer({"action": "get_peers", "uuid": alice["uuid"]},
+                             alice["uuid"], alice["privkey"])
+        self.assertEqual(
+            resp.get("code"), "rate_limited",
+            "success must not launder failures: lockout must still engage")
+
+    def test_rate_limited_response_does_not_extend_lockout(self):
+        import time as _time
+        store_tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(store_tmp.cleanup)
+        store = PeersStore(os.path.join(store_tmp.name, "peers.json"))
+        limiter = auth.AuthRateLimiter(max_fails=2, window=0.5)
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        s.bind(("127.0.0.1", 0))
+        s.listen(8)
+        s.settimeout(2)
+        port = s.getsockname()[1]
+        stop = threading.Event()
+
+        def loop():
+            while not stop.is_set():
+                try:
+                    conn, addr = s.accept()
+                except (socket.timeout, OSError):
+                    continue
+                threading.Thread(target=server_mod.handle_client,
+                                 args=(conn, addr, store, None, limiter),
+                                 daemon=True).start()
+        threading.Thread(target=loop, daemon=True).start()
+        self.addCleanup(lambda: (stop.set(), s.close()))
+
+        def anon_get_status():
+            c = socket.create_connection(("127.0.0.1", port), timeout=5)
+            try:
+                send_json(c, {"action": "get_status"})
+                return recv_json(c).get("code")
+            finally:
+                c.close()
+
+        self.assertEqual(anon_get_status(), "auth_required")
+        self.assertEqual(anon_get_status(), "auth_required")  # arms lockout
+        stamps_before = sorted(limiter.fails["127.0.0.1"])
+        self.assertEqual(len(stamps_before), 2)
+
+        # Hammer while locked out: responses are rate_limited and must NOT
+        # append new failures (old code self-extended the lockout).
+        for _ in range(3):
+            self.assertEqual(anon_get_status(), "rate_limited")
+        stamps_after = sorted(limiter.fails["127.0.0.1"])
+        self.assertEqual(
+            stamps_after, stamps_before,
+            "rate_limited rejections added new failures (self-extending "
+            "lockout bug)")
+
+        # Lockout expires window after the last REAL failure even though the
+        # source kept probing throughout the window.
+        _time.sleep(0.7)
+        self.assertEqual(anon_get_status(), "auth_required")
+
+    def test_decay_prunes_only_entries_older_than_window(self):
+        import time as _time
+        limiter = auth.AuthRateLimiter(max_fails=5, window=60)
+        now = _time.time()
+        limiter.fails["k"] = [now - 120, now - 10]
+        limiter.decay("k")
+        self.assertEqual(limiter.fails["k"], [now - 10])
+        limiter.fails["k"] = [now - 120]
+        limiter.decay("k")
+        self.assertNotIn("k", limiter.fails)  # all stale -> bucket dropped
+
+
 class TestRevocationAndGrace(AuthTestBase):
     """Rotation must be survivable (grace fetch) but revocation must bite."""
 

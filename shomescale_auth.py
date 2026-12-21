@@ -394,7 +394,22 @@ class PendingChallenge:
 
 
 class AuthRateLimiter:
-    """Reject a source after too many failed authentications."""
+    """Reject a source after too many failed authentications.
+
+    Semantics (F-3 fix, see docs/THREAT_MODEL.md):
+      * ``fail`` is called from EXACTLY ONE site (handle_client's AuthError
+        handler). Auth helpers only raise; they never count. A rejection is
+        therefore always one stamp, never two.
+      * ``check`` raising ``rate_limited`` is NOT a new failure: the outer
+        handler skips it, so hammering a locked-out source cannot extend the
+        lockout window. The source recovers window seconds after its last
+        REAL failure, even if it keeps probing while locked out.
+      * Successful authentication calls ``decay``, NOT clear-all: entries
+        older than the window are pruned, recent failures survive. A legit
+        peer behind the same NAT as an attacker can no longer launder the
+        attacker's failure history (co-location limitation is documented as
+        an accepted risk in THREAT_MODEL).
+    """
 
     def __init__(self, max_fails=10, window=60.0):
         self.max_fails = max_fails
@@ -415,9 +430,20 @@ class AuthRateLimiter:
         with self.lock:
             self.fails.setdefault(key, []).append(time.time())
 
-    def clear(self, key):
+    def decay(self, key):
+        """Prune failures older than the window; KEEP recent ones.
+
+        Called on successful authentication. Never wipes the bucket: a
+        success must not launder an in-window failure history (the old
+        clear() allowed exactly that via a co-located legit peer).
+        """
+        now = time.time()
         with self.lock:
-            self.fails.pop(key, None)
+            stamps = [t for t in self.fails.get(key, []) if now - t < self.window]
+            if stamps:
+                self.fails[key] = stamps
+            else:
+                self.fails.pop(key, None)
 
 
 def enroll_token_required():
