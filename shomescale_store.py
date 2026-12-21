@@ -146,7 +146,10 @@ class PeersStore:
             json.dump(data, f, indent=2)
             f.flush()
             os.fsync(f.fileno())
-        # peers.json holds per-peer auth tokens (and privkeys): owner-only.
+        # peers.json holds per-peer metadata (pubkey, endpoints, IPs) and
+        # key generations only — auth tokens are gone (possession proofs)
+        # and private keys live in keystore.json. Still owner-only:
+        # topology metadata + revocation flags are sensitive.
         os.chmod(tmp, 0o600)
         os.replace(tmp, self.peers_file)
 
