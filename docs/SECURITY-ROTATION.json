@@ -1,0 +1,32 @@
+{
+  "schema": 1,
+  "compromised_keys": [
+    {
+      "id": "WG-2026-001",
+      "type": "wireguard-private-key",
+      "sha256_fingerprint": "070e21a51672b10bcba99ba1f8eb112402bf176dd0538738ed307e3a8a428dc3",
+      "identity": "pi-cluster01-wg interface key, 100.64.0.1/24 mesh (lab, retired)",
+      "first_leaked_commit": "22a2eb994c725733a36e503db970f20700085be2",
+      "removed_from_tree_commit": "d3f0296",
+      "blobs": [
+        { "id": "3950b38da0f7ba1a00d2999114ac5b4283aba084", "path": "wg0.conf" },
+        { "id": "450e0eefef209708760943dc46b2115f6125f0c2", "path": "config.json" }
+      ],
+      "status": "revoked; pending operator-approved history purge",
+      "rotated_at": "2026-12-21",
+      "live_check": {
+        "date": "2026-12-21",
+        "hosts_checked": ["192.168.35.211", "192.168.35.212", "192.168.35.213", "gateway (orange-pi01)"],
+        "result": "no WireGuard interface and no file copy of the key on any host; all peers.json entries online:false since 2025-09"
+      },
+      "replacement": "fresh wg genkey pair minted 2026-12-21, stored outside the repo at /root/.shomescale/ (mode 0600); repo working-tree copies neutralized"
+    }
+  ],
+  "fixture_keys": [
+    {
+      "sha256_fingerprint": "66687aadf862bd776c8fc18b8e9f8e20089714856ee233b3902a591d0d5f2925",
+      "identity": "synthetic QA golden fixture 'beacon' key (base64 of 32 zero bytes, all-A); not a real secret",
+      "paths": ["tests/golden/wg0-with-beacon.golden"]
+    }
+  ]
+}

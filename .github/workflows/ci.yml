@@ -26,6 +26,21 @@ jobs:
         # or root required.
         run: uv run pytest tests/ -q
 
+  secret-scan:
+    name: secret hygiene (gate G1)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0  # full history so the gate sees every blob
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.12"
+      - name: Scan working tree and history for WireGuard key material
+        run: python3 scripts/secret_scan.py --history
+      - name: Scan history from the test suite too (belt and braces)
+        run: uv run --with pytest pytest tests/test_secret_hygiene.py -q
+
   lint:
     name: ruff + mypy baseline
     runs-on: ubuntu-latest
