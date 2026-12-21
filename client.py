@@ -109,8 +109,6 @@ def cmd_register(server_host, server_port, name, listen_port, paths):
             "listen_port": listen_port,
             "server_host": server_host, "server_port": server_port,
         }
-        # Auth token issued at registration: proves our identity on later
-        # hello/get_keys/get_peers requests. Treat like a private key.
         if local_ip:
             config["local_ip"] = local_ip
         _save_config(paths["config"], config)

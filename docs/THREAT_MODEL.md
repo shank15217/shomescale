@@ -2,7 +2,8 @@
 
 Scope: the TCP coordination protocol (`server.py` ↔ `client_daemon.py`) and the
 admin surface for `rotate_keys` / `reload_acls` / `get_status`.
-Web dashboard auth/XSS is tracked as a separate finding; see *Out of scope*.
+Web dashboard auth/XSS was FIXED in this security train; see *Closed in
+this train* and `docs/dashboard-security.md`.
 
 ## Assets
 
@@ -114,6 +115,20 @@ Additional enforced properties:
    don't leak the secret; secret is never on the wire (HMAC transcript).
 6. **Auth-bombing** → per-source rate limit.
 
+## Closed in this train — web dashboard
+
+Previously listed as an open out-of-scope finding; both dashboard issues are
+fixed and tested (see `docs/dashboard-security.md`, `tests/test_web_security.py`,
+25 tests):
+
+* **Unauthenticated `/api/status` + `/api/topology`** → every dashboard route
+  (`/`, assets, `/api/*`) now requires a bearer token or an HMAC-signed
+  `HttpOnly`/`SameSite=Strict` session cookie; non-loopback binds without a
+  token are refused at startup (`make_server()` raises).
+* **`innerHTML` stored-XSS on peer data** → all dynamic nodes are built with
+  `createElement` and written only via `textContent`; no HTML sinks remain in
+  the shipped JS (asserted by tests); strict CSP forbids inline script.
+
 ## Residual / accepted risks (explicit)
 
 * **No transport encryption (TLS) yet.** Passive sniffing reveals: register
@@ -154,8 +169,6 @@ Additional enforced properties:
 
 ## Out of scope (separate tracked findings)
 
-* Web dashboard: `/api/status` + `/api/topology` are still unauthenticated
-  reads and the UI renders peer data via `innerHTML` (XSS) — separate card.
 * WireGuard data plane itself.
 
 ## Test evidence
@@ -166,4 +179,4 @@ replay), server-nonce echo equality (mismatched echoed nonce rejected on
 both methods), cross-peer key requests, ACL identity
 binding, scope enforcement, revoke-of-admin, revoked-peer, rotation grace +
 expiry, enrollment token, rate limiting, RFC 7748 X25519 vectors on both the
-`cryptography` backend and the pure-Python fallback. Full suite: 112 passed.
+`cryptography` backend and the pure-Python fallback. Full suite: 232 passed.

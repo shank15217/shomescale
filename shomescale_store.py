@@ -141,7 +141,10 @@ class PeersStore:
             _, _, gen = self.keys.get_keypair(uid)
             if gen > 0:
                 data[uid]["key_generation"] = gen
-        # peers.json holds per-peer auth tokens (and privkeys): created
+        # peers.json holds per-peer metadata (pubkey, endpoints, IPs) and
+        # key generations only — auth tokens are gone (possession proofs)
+        # and private keys live in keystore.json. Still owner-only:
+        # topology metadata + revocation flags are sensitive. Created
         # owner-only from the first byte via O_EXCL 0600, never
         # momentarily world-readable (P2-13).
         shared.write_private_json(self.peers_file, data)
