@@ -1,0 +1,14 @@
+[
+ {
+  "scenario": "direct",
+  "handshake": false
+ },
+ {
+  "scenario": "A_lanes",
+  "handshake": false
+ },
+ {
+  "scenario": "B_header_shim",
+  "handshake": false
+ }
+]
