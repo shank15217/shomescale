@@ -87,7 +87,8 @@ ADMIN_ACTIONS = {
 }
 
 # Actions that REQUIRES an authenticated peer identity.
-PEER_ACTIONS = frozenset({"hello", "get_peers", "get_keys"})
+PEER_ACTIONS = frozenset({"hello", "get_peers", "get_keys",
+                          "report_path"})
 
 
 # Window during which a peer's PREVIOUS key may still authenticate, solely

@@ -1,0 +1,24 @@
+[Interface]
+Address = 100.64.0.1/24
+PrivateKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+ListenPort = 51820
+
+[Peer]
+PublicKey = BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=
+AllowedIPs = 100.64.0.2/32
+Endpoint = 198.51.100.77:40123
+PersistentKeepalive = 25
+
+[Peer]
+PublicKey = CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC=
+AllowedIPs = 100.64.0.3/32
+Endpoint = 192.168.35.10:51820
+PersistentKeepalive = 25
+
+[Peer]
+# shomescale observer beacon — private half of this key is held by
+# nobody; the listener never replies; no handshake can complete.
+PublicKey = M3RNb8Dz99M09wgkY/OkU94V82rj+adJC/0QkEtpHjg=
+AllowedIPs = 100.64.0.254/32
+Endpoint = relay.example:3478
+PersistentKeepalive = 25
