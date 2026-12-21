@@ -98,8 +98,6 @@ def cmd_register(server_host, server_port, name, listen_port, paths):
         }
         # Auth token issued at registration: proves our identity on later
         # hello/get_keys/get_peers requests. Treat like a private key.
-        if resp.get("auth_token"):
-            config["auth_token"] = resp["auth_token"]
         if local_ip:
             config["local_ip"] = local_ip
         _save_config(paths["config"], config)

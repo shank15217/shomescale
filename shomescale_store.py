@@ -1,10 +1,8 @@
 """shomescale server: thread-safe peers store with ACL support."""
 
-import hmac
 import json
 import logging
 import os
-import secrets
 import threading
 import time
 import uuid
@@ -133,14 +131,12 @@ class PeersStore:
 
             node_uuid = str(uuid.uuid4())
             privkey, pubkey = self.keys.create_keypair(node_uuid)
-            auth_token = secrets.token_hex(32)
             prefix = shared.INTERNAL_NETWORK.rsplit(".", 1)[0]
             internal_ip = f"{prefix}.{self.ip_counter}"
             now = time.time()
             self.peers[node_uuid] = {
                 "name": name,
                 "uuid": node_uuid,
-                "auth_token": auth_token,
                 "pubkey": pubkey,
                 "endpoint": endpoint,
                 "local_endpoint": local_endpoint,
@@ -160,7 +156,6 @@ class PeersStore:
             "internal_ip": internal_ip,
             "uuid": node_uuid,
             "name": name,
-            "auth_token": auth_token,
         }
 
     def rotate_keys(self):
@@ -205,28 +200,6 @@ class PeersStore:
             self._save_unlocked()
 
         return True, {"status": "ok"}
-
-    def authenticate(self, identity, supplied_secret):
-        """Verify a peer identity (uuid or name) against its registration secret.
-
-        Returns (uuid, name) on success, (None, None) on any failure.
-        Peers registered before auth secrets existed have none stored and
-        therefore cannot authenticate (they must re-register).
-        Comparison is constant-time.
-        """
-        if not identity or not supplied_secret:
-            return None, None
-        with self.lock:
-            info = self.peers.get(identity)
-            if info is None:
-                uid = self.name_index.get(identity)
-                info = self.peers.get(uid) if uid else None
-            if info is None:
-                return None, None
-            stored = info.get("auth_token") or ""
-            if not stored or not hmac.compare_digest(stored, supplied_secret):
-                return None, None
-            return info["uuid"], info["name"]
 
     def get_peers(self, source_name=None, source_uuid=None, all_peers=False):
         """Return list of online peers the requesting peer is allowed to see.

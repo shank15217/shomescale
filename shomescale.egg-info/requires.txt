@@ -1,6 +1,0 @@
-
-[dev]
-pytest>=7.0
-dnspython>=2.0
-ruff>=0.6
-mypy>=1.8

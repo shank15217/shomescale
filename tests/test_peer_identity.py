@@ -63,7 +63,7 @@ def register(store, name, port):
     resp = rpc(store, {"action": "register", "name": name,
                         "pubkey": "dummy", "port": port})
     assert resp["status"] == "ok", resp
-    return resp  # uuid + auth_token
+    return resp  # uuid + privkey
 
 
 def authed_rpc(store, req, peer):

@@ -109,7 +109,6 @@ class TestIntegrationRegistration:
             assert resp["status"] == "ok"
             assert "uuid" in resp
             assert "internal_ip" in resp
-            assert resp.get("auth_token"), "server must issue an auth token"
             assert resp.get("privkey"), "server must return the private key"
 
             self._send({
