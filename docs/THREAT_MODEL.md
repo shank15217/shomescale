@@ -63,12 +63,20 @@ never in source). Without it, registration is open — logged loudly at startup.
 
 Additional enforced properties:
 
-* **Replay resistance** — server nonce fresh per connection; proof bound to
-  (client nonce, server nonce, uuid); captured exchanges fail on reuse
-  (tested). Proofs supplied *without* a challenge are hard-rejected.
-* **Replay-window note** — within one still-open connection, a captured
-  proof could be re-sent until close; connections are single-request and
-  close immediately, so the window is negligible (documented residual).
+* **Replay resistance** — server nonce fresh per connection; the response
+  MUST echo the exact nonce the server issued on that connection
+  (constant-time compare via single-use `PendingChallenge.consume`) and
+  proofs are verified ONLY against the server's own stored issued nonce,
+  never the client-echoed value. This echo-equality is the admin path's
+  *sole* replay defence — its HMAC key is static (`sha256(secret)`) with no
+  ephemeral — and is enforced for both methods; captured exchanges,
+  including a full captured admin msg2 replayed on a fresh connection, fail
+  on reuse (tested). Proofs supplied *without* a challenge are
+  hard-rejected.
+* **Replay-window note** — challenge state is single-use: `consume()`
+  burns the challenge on the first response (success or mismatch), so a
+  re-sent proof is not accepted even on a still-open connection;
+  connections are additionally single-request and close immediately.
 * **Revocation** — `KeyEngine.revoke()` blocks authentication outright,
   including the rotation grace.
 * **Rotation grace** — after rotation a peer's *previous* key authenticates
@@ -124,8 +132,10 @@ Additional enforced properties:
 
 ## Test evidence
 
-`tests/test_auth.py` (31 tests): anonymous rejection for every protected
-action, tampered/wrong/replayed proofs, cross-peer key requests, ACL identity
+`tests/test_auth.py` (34 tests): anonymous rejection for every protected
+action, tampered/wrong/replayed proofs (peer AND admin full-exchange
+replay), server-nonce echo equality (mismatched echoed nonce rejected on
+both methods), cross-peer key requests, ACL identity
 binding, scope enforcement, revoke-of-admin, revoked-peer, rotation grace +
 expiry, enrollment token, rate limiting, RFC 7748 X25519 vectors on both the
 `cryptography` backend and the pure-Python fallback. Full suite: 112 passed.

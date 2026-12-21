@@ -307,6 +307,118 @@ class TestBadProofs(AuthTestBase):
         self.assertEqual(replayed.get("code"), "invalid_proof")
 
 
+class TestServerNonceEquality(AuthTestBase):
+    """P0-A regression (t_0cb221ea): the server must verify proofs against
+    the nonce IT ISSUED and reject any response that does not echo that
+    exact value. The admin HMAC key is static (sha256(secret)) with no
+    ephemeral, so without this check a captured admin msg2 replays forever
+    on fresh connections (full admin auth)."""
+
+    def setUp(self):
+        super().setUp()
+        self.admin_id, self.secret = self.srv.admins.create(
+            "ops", [auth.SCOPE_STATUS_READ])
+
+    def _capture_admin_exchange(self):
+        """Full legit get_status session; returns (msg1, msg2) wire frames."""
+        client_nonce = auth.new_nonce()
+        msg1 = {"action": "get_status",
+                "auth": {"method": "admin-hmac", "admin_id": self.admin_id,
+                         "client_nonce": client_nonce}}
+        s = _connect(self.srv.port)
+        try:
+            send_json(s, msg1)
+            ch = recv_json(s)
+            self.assertEqual(ch.get("status"), "challenge")
+            msg2 = {"action": "get_status",
+                    "auth": {"method": "admin-hmac",
+                             "admin_id": self.admin_id,
+                             "client_nonce": client_nonce,
+                             "server_nonce": ch["server_nonce"],
+                             "proof": auth.admin_proof(
+                                 self.secret, client_nonce,
+                                 ch["server_nonce"], self.admin_id)}}
+            send_json(s, msg2)
+            ok = recv_json(s)
+            self.assertEqual(ok["status"], "ok")  # first use works
+            self.assertIn("data", ok)
+        finally:
+            s.close()
+        return msg1, msg2
+
+    def test_replay_of_captured_admin_exchange_rejected(self):
+        # Mirror of test_replay_of_captured_exchange_rejected for ADMIN.
+        # Attacker holds only frames captured from one plaintext session,
+        # zero knowledge of the secret.
+        msg1, msg2 = self._capture_admin_exchange()
+        s = _connect(self.srv.port)
+        try:
+            send_json(s, msg1)
+            recv_json(s)              # fresh challenge - attacker ignores it
+            send_json(s, msg2)        # captured proof bound to OLD nonce
+            resp = recv_json(s)
+        finally:
+            s.close()
+        self.assertEqual(resp["status"], "error")
+        self.assertEqual(resp.get("code"), "bad_challenge")
+        self.assertNotIn("data", resp)  # no status payload leaked
+
+    def test_admin_mismatched_echoed_server_nonce_rejected(self):
+        # A valid HMAC over a DIFFERENT server_nonce (fabricated or from
+        # another session) must be rejected: the echo is never accepted as
+        # verification input.
+        client_nonce = auth.new_nonce()
+        wrong = auth.new_nonce()
+        s = _connect(self.srv.port)
+        try:
+            send_json(s, {"action": "get_status", "auth": {
+                "method": "admin-hmac", "admin_id": self.admin_id,
+                "client_nonce": client_nonce}})
+            ch = recv_json(s)
+            self.assertEqual(ch.get("status"), "challenge")
+            send_json(s, {"action": "get_status", "auth": {
+                "method": "admin-hmac", "admin_id": self.admin_id,
+                "client_nonce": client_nonce, "server_nonce": wrong,
+                "proof": auth.admin_proof(self.secret, client_nonce, wrong,
+                                          self.admin_id)}})
+            resp = recv_json(s)
+        finally:
+            s.close()
+        self.assertEqual(resp["status"], "error")
+        self.assertEqual(resp.get("code"), "bad_challenge")
+        self.assertNotIn("data", resp)
+
+    def test_peer_mismatched_echoed_server_nonce_rejected(self):
+        # Defense in depth on the peer path (ephemeral already binds the
+        # proof per-connection): a valid proof over a wrong echoed nonce
+        # is rejected at the nonce-equality gate, before HMAC verification.
+        reg = self.srv.register("alice")
+        client_nonce = auth.new_nonce()
+        wrong = auth.new_nonce()
+        s = _connect(self.srv.port)
+        try:
+            send_json(s, {"action": "get_keys", "uuid": reg["uuid"],
+                          "auth": {"method": "wg-keyproof",
+                                   "uuid": reg["uuid"],
+                                   "client_nonce": client_nonce}})
+            ch = recv_json(s)
+            self.assertEqual(ch.get("status"), "challenge")
+            send_json(s, {"action": "get_keys", "uuid": reg["uuid"],
+                          "auth": {"method": "wg-keyproof",
+                                   "uuid": reg["uuid"],
+                                   "client_nonce": client_nonce,
+                                   "server_nonce": wrong,
+                                   "proof": auth.peer_proof(
+                                       reg["privkey"], ch["server_pubkey"],
+                                       client_nonce, wrong, reg["uuid"])}})
+            resp = recv_json(s)
+        finally:
+            s.close()
+        self.assertEqual(resp["status"], "error")
+        self.assertEqual(resp.get("code"), "bad_challenge")
+        self.assertNotIn("keys", resp)
+
+
 class TestLeastPrivilege(AuthTestBase):
     def test_peer_cannot_fetch_other_peers_keys(self):
         alice = self.srv.register("alice")

@@ -162,17 +162,31 @@ def _auth_peer(req, addr, store, limiter, conn):
         # the client's second message on this connection.
         eph_priv = os.urandom(32)
         eph_pub_b64 = base64.b64encode(auth.x25519_pub(eph_priv)).decode()
+        # PendingChallenge is the single authoritative record of what THIS
+        # connection issued: the response must echo its server_nonce and
+        # the proof is verified only against that stored value. (The
+        # ephemeral already binds proofs per-connection, but the echoed
+        # nonce must never be trusted as verification input.)
+        challenge = auth.PendingChallenge(
+            kind="peer", identity=uid, client_nonce=client_nonce,
+            server_nonce=auth.new_nonce(), eph_priv=eph_priv,
+            server_eph_pub_b64=eph_pub_b64)
         send_json(conn, {"status": "challenge",
-                         "server_nonce": auth.new_nonce(),
-                         "server_pubkey": eph_pub_b64})
+                         "server_nonce": challenge.server_nonce,
+                         "server_pubkey": challenge.server_eph_pub_b64})
         req2 = recv_json(conn)
         a2 = req2.get("auth") or {}
         if (a2.get("uuid") != uid or a2.get("client_nonce") != client_nonce):
             limiter.fail(addr[0])
             raise auth.AuthError("bad_challenge",
                                  "second message does not match challenge")
+        try:
+            issued_nonce = challenge.consume(a2.get("server_nonce", ""))
+        except auth.AuthError:
+            limiter.fail(addr[0])
+            raise
         return _verify_peer_proof(uid, registered_pub, eph_priv,
-                                  client_nonce, str(a2.get("server_nonce", "")),
+                                  client_nonce, issued_nonce,
                                   a2.get("proof"), addr, limiter, store)
 
     # Single-message path (proof supplied up front is only valid if the
@@ -243,12 +257,21 @@ def _auth_admin(req, addr, store, limiter, conn, admins, scope):
     if admins is None:
         raise auth.AuthError("no_admins", "no admin credentials configured")
 
-    server_nonce = auth.new_nonce()
     client_nonce = str(a.get("client_nonce", ""))
     if a.get("proof") is None:
         if not client_nonce:
             raise auth.AuthError("bad_request", "auth.client_nonce missing")
-        send_json(conn, {"status": "challenge", "server_nonce": server_nonce})
+        # The admin HMAC key is STATIC (sha256(secret)) with no ephemeral,
+        # so replay resistance lives entirely in the server nonce: the
+        # response must echo the exact nonce issued on THIS connection
+        # and is verified only against that stored value. Without this
+        # equality check, msg2 of one captured plaintext admin session
+        # replays forever on fresh connections (full admin).
+        challenge = auth.PendingChallenge(
+            kind="admin", identity=admin_id, client_nonce=client_nonce,
+            server_nonce=auth.new_nonce())
+        send_json(conn, {"status": "challenge",
+                         "server_nonce": challenge.server_nonce})
         req2 = recv_json(conn)
         a2 = req2.get("auth") or {}
         if (a2.get("admin_id") != admin_id
@@ -256,8 +279,12 @@ def _auth_admin(req, addr, store, limiter, conn, admins, scope):
             limiter.fail(addr[0])
             raise auth.AuthError("bad_challenge",
                                  "second message does not match challenge")
-        rec = admins.verify_proof(admin_id, client_nonce,
-                                  str(a2.get("server_nonce", "")),
+        try:
+            issued_nonce = challenge.consume(a2.get("server_nonce", ""))
+        except auth.AuthError:
+            limiter.fail(addr[0])
+            raise
+        rec = admins.verify_proof(admin_id, client_nonce, issued_nonce,
                                   a2.get("proof"))
     else:
         # Same hard reject as the peer path: pre-supplied proofs are invalid.
