@@ -228,7 +228,7 @@ class TestIntegrationRegistration:
         assert "keys" not in leak
 
     def test_get_keys_cannot_fetch_other_peers_keys(self):
-        """A peer's valid token must not unlock another peer's keypair."""
+        """A peer's valid wg-keyproof must not unlock another peer's keypair."""
         with unittest.mock.patch("shomescale_rotation.generate_keypair",
                                   side_effect=iter([
                                       ("K1" + "A" * 41 + "=", "K1" + "B" * 41 + "="),
@@ -239,8 +239,9 @@ class TestIntegrationRegistration:
             b = self._send({"action": "register", "name": "key-b",
                              "pubkey": "dummy2", "port": 51821})
 
-        steal = self._send({"action": "get_keys", "uuid": b["uuid"],
-                             "auth_token": a["auth_token"]})
+        # A completes a valid keyproof for its OWN identity but asks for B's
+        # keypair. Identity is bound to the signer, so this must be refused.
+        steal = authed(self.port, {"action": "get_keys", "uuid": b["uuid"]}, a)
         assert steal["status"] == "error"
         assert "keys" not in steal
 
