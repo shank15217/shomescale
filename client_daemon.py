@@ -164,7 +164,7 @@ def run(config, config_file, server_host, server_port):
             if local_ip:
                 req["local_endpoint"] = f"{local_ip}:{config['listen_port']}"
             response = send_request(server_host, server_port, req,
-                                    peer_auth=None)
+                                    peer_auth=peer_auth)
             if response.get("revoked"):
                 raise PeerRevokedError("server rejected heartbeat: peer revoked")
             if response["status"] != "ok":

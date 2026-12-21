@@ -132,8 +132,11 @@ def _auth_peer(req, addr, store, limiter, conn):
         # via a distinguishable pre-challenge error beyond 'unknown_peer').
         limiter.fail(addr[0])
         raise auth.AuthError("unknown_peer", "uuid not registered")
-    if store.keys.is_revoked(uid):
+    if store.is_revoked(uid):
         # Revoked peers lose BOTH the current key and the rotation grace.
+        # store.is_revoked covers BOTH revocation authorities (keystore
+        # flag and the peers.json entry), so no half-revoked state can
+        # slip past the auth gate into dispatch.
         limiter.fail(addr[0])
         raise auth.AuthError("revoked", "peer key material revoked")
 
@@ -276,8 +279,14 @@ def _dispatch_peer(action, req, ident, addr, store):
             name = store.peers.get(uid, {}).get("name")
         if name is None:
             return {"status": "error", "msg": "Unknown peer"}
-        return {"status": "ok", "peers": store.get_peers(
-            source_name=name)}
+        peers = store.get_peers(source_name=name)
+        if peers is None:
+            # Fail-closed store denial for a revoked identity: never
+            # serialize as {"status":"ok","peers":null}. Convert to the
+            # unified revoked signal (code + boolean) so the daemon's
+            # teardown trigger fires on the boolean field.
+            raise auth.AuthError("revoked", "peer key material revoked")
+        return {"status": "ok", "peers": peers}
     if action == "get_keys":
         # Least privilege: a peer may retrieve ONLY its own keypair.
         requested = req.get("uuid", "")
