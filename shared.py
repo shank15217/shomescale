@@ -3,6 +3,9 @@
 Used by both server and client modules.
 """
 
+import ipaddress as _ipaddress
+import re as _re
+
 # ---------------------------------------------------------------------------
 # Network
 # ---------------------------------------------------------------------------
@@ -55,3 +58,72 @@ ADMIN_SECRET_ENV = "SHOMESCALE_ADMIN_SECRET"
 # Files (overwritten in main() with absolute paths)
 # ---------------------------------------------------------------------------
 SCRIPT_DIR = "./"
+
+# ---------------------------------------------------------------------------
+# Input validation (P0-B: register/hello wg0.conf injection defence)
+#
+# Pure, exception-free validators. A peer-controlled string must pass ONE of
+# these before it may be stored or emitted into a WireGuard config. The
+# regexes are ``\\Z``-anchored (not ``$``!) so a trailing newline can never
+# split a wg-quick directive line (PreUp/PreDown run as root).
+# ---------------------------------------------------------------------------
+PEER_NAME_MAX_LEN = 64
+# First character must be alphanumeric: blocks dot-leading names ("..hidden")
+# that would produce broken DNS labels, and leading '-' that could be
+# misread as a CLI flag by shell tooling.
+_PEER_NAME_RE = _re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,%d}\Z"
+                            % (PEER_NAME_MAX_LEN - 1))
+_PORT_RE = _re.compile(r"[0-9]{1,5}\Z")
+_IPV4_RE = _re.compile(r"(?:[0-9]{1,3}\.){3}[0-9]{1,3}\Z")
+
+
+def validate_port(port):
+    """Strictly parse a peer-reported port. Returns int or None.
+
+    Accepts an int (not bool) or an all-digits string. Rejects floats,
+    signs/whitespace/newlines, 0 and >65535.
+    """
+    if isinstance(port, bool):
+        return None
+    if isinstance(port, int):
+        value = port
+    elif isinstance(port, str) and _PORT_RE.match(port):
+        value = int(port)
+    else:
+        return None
+    if 1 <= value <= 65535:
+        return value
+    return None
+
+
+def validate_peer_name(name):
+    """Return the name unchanged if valid, else None.
+
+    Charset [A-Za-z0-9._-], length 1..64, first character alphanumeric.
+    """
+    if isinstance(name, str) and _PEER_NAME_RE.match(name):
+        return name
+    return None
+
+
+def canonical_ipv4_endpoint(value):
+    """Strictly parse an ``IPv4:port`` endpoint string.
+
+    Returns the canonical ``a.b.c.d:port`` or None. Rejects hostnames,
+    IPv6, CIDR suffixes, whitespace and CR/LF — anything that could forge
+    an extra wg-quick directive line downstream.
+    """
+    if not isinstance(value, str):
+        return None
+    host, sep, port_text = value.rpartition(":")
+    if not sep:
+        return None
+    port = validate_port(port_text)
+    if port is None or not _IPV4_RE.match(host):
+        return None
+    try:
+        addr = _ipaddress.IPv4Address(host)
+    except ValueError:
+        return None
+    return "%s:%d" % (addr, port)
+

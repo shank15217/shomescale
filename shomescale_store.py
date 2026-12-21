@@ -248,7 +248,21 @@ class PeersStore:
         Args:
             endpoint: the public/NAT'd endpoint seen by the server.
             local_endpoint: the LAN endpoint reported by the client (optional).
+
+        Both endpoints are re-validated HERE (defense in depth behind the
+        server trust boundary): these strings are distributed to every peer
+        and rendered into wg0.conf, so a newline would be root code execution
+        via wg-quick PreUp/PreDown. Non-canonical values are refused.
         """
+        endpoint = shared.canonical_ipv4_endpoint(endpoint)
+        if endpoint is None:
+            return False, {"status": "error",
+                           "msg": "endpoint must be IPv4:port"}
+        if local_endpoint is not None:
+            local_endpoint = shared.canonical_ipv4_endpoint(local_endpoint)
+            if local_endpoint is None:
+                return False, {"status": "error",
+                               "msg": "local_endpoint must be IPv4:port"}
         with self.lock:
             existing_uid = self.name_index.get(name)
             if existing_uid is not None and self._is_revoked_unlocked(existing_uid):
@@ -327,7 +341,19 @@ class PeersStore:
         Args:
             endpoint: the public/NAT'd endpoint.
             local_endpoint: the LAN endpoint reported by the client (optional).
+
+        Endpoint fields are refused unless strictly canonical IPv4:port
+        (see register() — same wg0.conf injection defence).
         """
+        endpoint = shared.canonical_ipv4_endpoint(endpoint)
+        if endpoint is None:
+            return False, {"status": "error",
+                           "msg": "endpoint must be IPv4:port"}
+        if local_endpoint is not None:
+            local_endpoint = shared.canonical_ipv4_endpoint(local_endpoint)
+            if local_endpoint is None:
+                return False, {"status": "error",
+                               "msg": "local_endpoint must be IPv4:port"}
         with self.lock:
             uid = self.peers.get(name_or_uuid, {}).get("uuid")
             if uid is None:

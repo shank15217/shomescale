@@ -57,6 +57,7 @@ import stat
 import threading
 import time
 
+import shared
 from shomescale_protocol import send_json, recv_json
 
 AUTH_VERSION = b"shomescale-auth-v1"
@@ -99,6 +100,40 @@ class AuthError(Exception):
         super().__init__(msg or code)
         self.code = code
         self.msg = msg or code
+
+
+# ---------------------------------------------------------------------------
+# Register/hello input validation (P0-B: wg0.conf newline injection -> root
+# RCE via wg-quick PreUp/PreDown). Peer-supplied name/port/local_endpoint
+# flow into EVERY peer's wg0.conf, so they are validated HERE, at the trust
+# boundary, before reaching the store or any config renderer.
+# ---------------------------------------------------------------------------
+
+def require_peer_name(name):
+    """Peer display name: [A-Za-z0-9._-]{1,64}, leading char alphanumeric."""
+    ok = shared.validate_peer_name(name)
+    if ok is None:
+        raise AuthError("bad_request",
+                        "name must match [A-Za-z0-9._-]{1,64} "
+                        "(alphanumeric first character)")
+    return ok
+
+
+def require_port(port):
+    """Peer listen port: strict integer 1-65535 (int or digits-only string)."""
+    value = shared.validate_port(port)
+    if value is None:
+        raise AuthError("bad_request", "port must be an integer 1-65535")
+    return value
+
+
+def require_ipv4_endpoint(endpoint):
+    """Client-reported LAN endpoint: strictly canonical IPv4:port."""
+    canon = shared.canonical_ipv4_endpoint(endpoint)
+    if canon is None:
+        raise AuthError("bad_request",
+                        "local_endpoint must be IPv4:port")
+    return canon
 
 
 # ---------------------------------------------------------------------------

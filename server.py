@@ -71,11 +71,20 @@ def handle_client(conn, addr, store, admins=None, limiter=None):
         elif action == "register":
             # Bootstrap trust anchor. Optional enrollment token gate.
             auth.check_enroll_token(req.get("enroll_token"))
+            # P0-B: every field below is attacker-controlled and flows into
+            # EVERY peer's wg0.conf. Validate at the trust boundary; a
+            # newline in name/port/local_endpoint would forge wg-quick
+            # directives (PreUp/PreDown run as root).
+            name = auth.require_peer_name(req["name"])
+            port = auth.require_port(req["port"])
+            local_endpoint = req.get("local_endpoint")
+            if local_endpoint is not None:
+                local_endpoint = auth.require_ipv4_endpoint(local_endpoint)
             ok, response = store.register(
-                req["name"],
+                name,
                 req["pubkey"],
-                f"{addr[0]}:{req['port']}",
-                local_endpoint=req.get("local_endpoint"),
+                f"{addr[0]}:{port}",
+                local_endpoint=local_endpoint,
             )
             if ok:
                 # Private key goes ONLY to the registering peer itself.
@@ -272,8 +281,14 @@ def _dispatch_peer(action, req, ident, addr, store):
         raise auth.AuthError("stale_key",
                              "peer key rotated; fetch new keys first")
     if action == "hello":
-        ok, response = store.hello(uid, f"{addr[0]}:{req['port']}",
-                                   local_endpoint=req.get("local_endpoint"))
+        # P0-B: same trust-boundary validation as register; hello rewrites
+        # the endpoint fields that every other peer's wg0.conf is built from.
+        port = auth.require_port(req["port"])
+        local_endpoint = req.get("local_endpoint")
+        if local_endpoint is not None:
+            local_endpoint = auth.require_ipv4_endpoint(local_endpoint)
+        ok, response = store.hello(uid, f"{addr[0]}:{port}",
+                                   local_endpoint=local_endpoint)
         return response
     if action == "get_peers":
         # ACL filtering is bound to the AUTHENTICATED identity. Anonymous
