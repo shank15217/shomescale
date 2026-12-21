@@ -1,6 +1,7 @@
 # ADR: shomescale relay data-plane framing (S5-0)
 
-- Status: **Accepted** (decision); measurement table: **blocked-in-environment**, see §7
+- Status: **Accepted** (decision); measurement table: **measured** — see
+  `experiments/s5-0-relay-dataplane/results.md` (all AC rows filled, 2026-12-21)
 - Date: 2026-12-21
 - Deciders: programmerpaul (proposal), pending QAQuinn review; blocking delta D5 from R1 (`shomescale-r1-research-delta.md` §2.4/2.5/D4/D5/D11)
 - Experiment: `experiments/s5-0-relay-dataplane/` (netns harness, relay/shim prototypes)
@@ -31,14 +32,15 @@ somewhere. The three candidate framings and their ceilings:
 The netns lab (`netlab.py`, 3 nodes + 1 relay, bridge underlay with 10 ms
 netem WAN delay, kernel WG mesh, `iperf3`/`ping` benches) verified:
 
-1. **A blind per-node-lane relay can carry kernel-WG handshakes to the lane
-   port** — `tcpdump` at the relay shows nodes' WG `handshake_init` arriving
-   at `BASE+node_index` lanes with no payload inspection by the relay. (Run-1
-   of this experiment claimed *end-to-end* completion here; that was a
-   harness bug — the relay had the lanes unbound and the observed packets
-   were arriving at nobody. End-to-end completion is what `netlab.py bench`
-   now measures; see `results.md`.) The design is feasible at the WG level:
-   the relay only needs the port, never the payload.
+1. **A blind per-node-lane relay carries kernel-WG sessions end-to-end** —
+   `netlab.py bench scenario A_lanes` passes with 0 % mesh loss on all six
+   pairs, RTT 21.5 ms through the relay, TCP 87.6 Mbit/s, relay CPU 2.0 %
+   (`results.md`). The relay parses no payload: the design is feasible at the
+   WG level, the relay only needs the port, never the payload. But note the
+   *price of "works"*: this is `relay_a` **v2**, a per-flow stateful relay
+   (finding 6). Run-1's end-to-end claim here was a harness bug (lanes
+   unbound; packets arriving at nobody) and v1's "obvious" relay design is
+   provably non-functional — details below and in `results.md`.
 2. **A cannot be frameless.** The lane-owner tuple must be advertised *from
    the kernel WG socket's own source tuple*. A first prototype used a
    separate UDP "puncher" process; the relay then learned a tuple nobody
@@ -72,6 +74,26 @@ netem WAN delay, kernel WG mesh, `iperf3`/`ping` benches) verified:
    the allocation prevents a relay from being *made* to forward to third
    parties and prevents ungranted nodes from allocating at all. The VNI field
    in B's header exists precisely to be that sealed allocation id.
+6. **A's naive form is provably broken; working A is a stateful allocation
+   relay** (`relay_a` v1→v2, measured). v1 (forward from the lane socket,
+   drop owner-sourced packets as keepalives) never completes even ONE pair:
+   kernel WG replies to the *last-seen source*, so every lane-owner reply is
+   addressed to the relay socket the owner saw — arriving on the owner's own
+   lane, where v1 drops it. The minimal working form (v2) allocates an
+   ephemeral *return socket* per flow and, crucially, must **demux the return
+   socket by source tuple** (peer→owner, owner→peer) because WG *roams*: after
+   the first forward both endpoints pin their data to the return port. v2.0
+   (forward-everything-to-the-peer) echoed the peer's own post-handshake
+   traffic back to it — the exact signature `handshake ok, relay fwd>0
+   dropped=0, ping 0 received`. Consequences for the decision: (a) A is not
+   "just a port mapping" — the relay carries per-flow state, ephemeral-port
+   allocation, idle GC, and a first-wins unauthenticated claim; it needs a
+   bind/allocation protocol anyway, which erases A's only structural
+   advantage; (b) A's flows are keyed by *source tuple*, so pair identity
+   remains absent even in the working form (§2.5's problem is unchanged);
+   (c) WG's responder-side `latest-handshakes` timestamp can stay 0 while the
+   session carries traffic — harnesses must verdict on the data plane, and so
+   must production health checks.
 
 ## 3. Option A's node-count ceiling (AC3), stated exactly
 
@@ -88,7 +110,14 @@ netem WAN delay, kernel WG mesh, `iperf3`/`ping` benches) verified:
   the next claim refresh; (d) fd and socket-buffer scaling is per node
   (fine at homelab N, unlike relay-side memory at 28 k — each lane socket
   carries rcvbuf). The port ceiling (~28 k) is the *asymptotic* breakage,
-  reached only after semantics break.
+  reached only after semantics break. The measured working relay (v2) adds a
+  second, sharper consumption: every *active flow* also holds an ephemeral
+  return port (`ip_local_port_range`, ~28 k) — lanes plus flows must fit one
+  65 535-port space per relay IP, and the fd/rcvbuf cost is per flow, not per
+  node. At 300 Mbit/s UDP the Python prototype already lost 6.5 % of packets
+  at ~2 % CPU (socket buffer/scheduling limits), so A's practical per-relay
+  ceiling on modest hardware is throughput-bound long before it is
+  port-bound.
 
 ## 4. Decision
 
@@ -131,19 +160,39 @@ UDP-first, framed second); C is B minus UDP, not a separate datapath.
 - S5a (t_8cf58e0d) proceeds against the framed relay; T8's static relay
   token is replaced by allocation-time control-plane admission (D11).
 
-## 6. Measurement status and a retracted environment claim
+## 6. Measurement status — and the full retraction history, honestly
 
-The pps/throughput/CPU/latency/MTU table (AC2) is produced by
-`experiments/s5-0-relay-dataplane/netlab.py bench` on this host. An earlier
-revision of this ADR blamed missing numbers on a host-wide systemd eBPF UDP
-egress firewall; that diagnosis was **wrong** (the programs are attached only
-to `systemd-{udevd,journald,logind}`, and the EPIPE symptoms were bare
-`socket.socket()` = TCP in probe code). The true blockers were three harness
-bugs, fixed and documented in `experiments/s5-0-relay-dataplane/README.md`
-("Retraction"). The decision above stands on the structural evidence (§2,
-§3), which does not depend on the overhead numbers: B is chosen even if its
-shim costs ~2× A's relay CPU, because A cannot express the pair bindings at
-any CPU cost.
+The pps/throughput/CPU/latency/MTU table (AC2) is **measured and filled** in
+`experiments/s5-0-relay-dataplane/results.md` (direct / A lanes / B
+header+shim, same topology, one bench run). The history of why it was not
+filled on the first three tries, in order, because each layer was blamed on
+the wrong thing:
+
+1. **The "systemd eBPF UDP egress firewall" claim was false** and is hereby
+   retracted. The `sd_fw_egress` programs attach only to
+   `systemd-{udevd,journald,logind}` cgroups (verified with
+   `bpftool cgroup tree`), never to lab processes; the `EPIPE`/`ENOTCONN`
+   symptoms came from test probe code calling `sendto` on bare
+   `socket.socket()` — which in Python is **TCP**, not UDP.
+2. Three harness bugs behind that were fixed and documented in the
+   experiment `README.md` ("Retraction"): trafficless
+   `latest-handshakes` polling, A's lane bind range vs endpoint mismatch, and
+   leaked self-directed ping processes.
+3. Even after those fixes the A/B benches still failed — and the remaining
+   cause was **not the environment at all, but real design bugs in the
+   prototypes**: `relay_a` v1 dropped every owner reply (§2.6), `shim_b` was
+   fed base64 keys where it parsed hex and had a black-holed return path, and
+   the harness verdict trusted a WG responder-side timestamp that stays 0 on
+   live sessions. All fixed; all four failures reproduced and re-verified by
+   trace (`dbg_a7..dbg_a10.py`, `results.md` "Structural findings").
+
+Measured numbers support the §4 decision quantitatively: relay CPU B ≈ A
+(1.9 vs 2.0 % at flood), added latency B over A ≈ 0.8 ms RTT, node-side shim
+cost 3.4 % CPU + 2.4× A's UDP loss at 300 Mbit/s, B's real MTU headroom
+A − 70 B (currently masked by outer fragmentation — S5a must set DF/MSS-clamp
+in the shim). The decision does not depend on these margins: A cannot express
+pair bindings at any cost (§2.5, §2.6, §3), and working A is itself a
+stateful allocation relay, so "A avoids framing" is false at both edges.
 
 ## 7. Reproduction
 

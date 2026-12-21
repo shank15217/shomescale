@@ -2,6 +2,7 @@
  {
   "scenario": "direct",
   "relay_pids": [],
+  "node_pids": [],
   "mesh_loss": {
    "n1->n2": 0,
    "n1->n3": 0,
@@ -11,26 +12,39 @@
    "n3->n2": 0
   },
   "rtt": {
-   "avg_ms": 0.976,
-   "min_ms": 0.419,
+   "avg_ms": 0.897,
+   "min_ms": 0.35,
    "loss_pct": 0,
    "raw": [
-    "100 packets transmitted, 100 received, 0% packet loss, time 1041ms",
-    "rtt min/avg/max/mdev = 0.419/0.976/2.648/0.317 ms"
+    "100 packets transmitted, 100 received, 0% packet loss, time 1067ms",
+    "rtt min/avg/max/mdev = 0.350/0.897/3.010/0.325 ms"
    ]
   },
   "flood": {
-   "pps": null,
-   "tx": 5923,
-   "rx": null
+   "pps": 1199.4,
+   "tx": 5997,
+   "rx": 5996,
+   "pps_source": "tx/seconds estimate",
+   "raw_tail": [
+    "--- 10.77.0.13 ping statistics ---",
+    "5997 packets transmitted, 5996 received, 0.016675% packet loss, time 4993ms",
+    "rtt min/avg/max/mdev = 0.091/0.721/4.668/0.405 ms, ipg/ewma 0.832/0.697 ms"
+   ]
   },
-  "sys_busy_pct_during_flood": 3.6,
+  "sys_busy_pct_during_flood": 4.5,
   "relay_cpu_pct_of_flood": 0.0,
+  "node_procs_cpu_pct": 0.0,
   "tcp": {
-   "error": "{\n\t\"start\":\t{\n\t\t\"connected\":\t[{\n\t\t\t\t\"socket\":\t5,\n\t\t\t\t\"local_host\":\t\"10.77.0.11\",\n\t\t\t\t\"local_port\":\t33390,\n\t\t\t\t\"remote_host\":\t\"10.77.0.13\",\n\t\t\t\t\"remote_port\":\t5201\n\t\t\t}],\n\t\t\"version\":\t\"iperf 3.20\",\n\t\t\"system_info\":\t\"Linux orange-pi01 7.0.0-44-generic #44-Ubuntu SMP PREEMPT_DYNAMIC Fri Nov  6 02:50:28"
+   "bps": 557146317.412647,
+   "loss_pct": null,
+   "jitter_ms": null,
+   "retransmits": 0
   },
   "udp": {
-   "error": "{\n\t\"start\":\t{\n\t\t\"connected\":\t[{\n\t\t\t\t\"socket\":\t5,\n\t\t\t\t\"local_host\":\t\"10.77.0.11\",\n\t\t\t\t\"local_port\":\t43377,\n\t\t\t\t\"remote_host\":\t\"10.77.0.13\",\n\t\t\t\t\"remote_port\":\t5201\n\t\t\t}],\n\t\t\"version\":\t\"iperf 3.20\",\n\t\t\"system_info\":\t\"Linux orange-pi01 7.0.0-44-generic #44-Ubuntu SMP PREEMPT_DYNAMIC Fri Nov  6 02:50:28"
+   "bps": 299939267.566322,
+   "loss_pct": 0,
+   "jitter_ms": 0.03332400243004867,
+   "pps": 27415.2
   },
   "mtu_payload_max": 1392,
   "wall_s": 18.5,
@@ -38,10 +52,116 @@
  },
  {
   "scenario": "A_lanes",
-  "handshake": false
+  "relay_pids": [
+   397521
+  ],
+  "node_pids": [
+   397531,
+   397541,
+   397551
+  ],
+  "mesh_loss": {
+   "n1->n2": 0,
+   "n1->n3": 0,
+   "n2->n1": 0,
+   "n2->n3": 0,
+   "n3->n1": 0,
+   "n3->n2": 0
+  },
+  "rtt": {
+   "avg_ms": 21.459,
+   "min_ms": 20.9,
+   "loss_pct": 0,
+   "raw": [
+    "100 packets transmitted, 100 received, 0% packet loss, time 1067ms",
+    "rtt min/avg/max/mdev = 20.900/21.459/25.939/0.704 ms, pipe 3"
+   ]
+  },
+  "flood": {
+   "pps": 92.8,
+   "tx": 464,
+   "rx": 462,
+   "pps_source": "tx/seconds estimate",
+   "raw_tail": [
+    "--- 10.77.0.13 ping statistics ---",
+    "464 packets transmitted, 462 received, 0.431034% packet loss, time 4986ms",
+    "rtt min/avg/max/mdev = 20.615/21.440/24.036/0.399 ms, pipe 3, ipg/ewma 10.768/21.331 ms"
+   ]
+  },
+  "sys_busy_pct_during_flood": 6.3,
+  "relay_cpu_pct_of_flood": 2.0,
+  "node_procs_cpu_pct": 0.0,
+  "tcp": {
+   "bps": 87632367.921584,
+   "loss_pct": null,
+   "jitter_ms": null,
+   "retransmits": 182
+  },
+  "udp": {
+   "bps": 299960965.2249818,
+   "loss_pct": 6.548252972499817,
+   "jitter_ms": 0.0303129620821111,
+   "pps": 27418.0
+  },
+  "mtu_payload_max": 1392,
+  "wall_s": 18.9,
+  "handshake": true
  },
  {
   "scenario": "B_header_shim",
-  "handshake": false
+  "relay_pids": [
+   397697
+  ],
+  "node_pids": [
+   397698,
+   397699,
+   397700
+  ],
+  "mesh_loss": {
+   "n1->n2": 0,
+   "n1->n3": 0,
+   "n2->n1": 0,
+   "n2->n3": 0,
+   "n3->n1": 0,
+   "n3->n2": 0
+  },
+  "rtt": {
+   "avg_ms": 22.233,
+   "min_ms": 21.385,
+   "loss_pct": 0,
+   "raw": [
+    "100 packets transmitted, 100 received, 0% packet loss, time 1086ms",
+    "rtt min/avg/max/mdev = 21.385/22.233/25.001/0.560 ms, pipe 3"
+   ]
+  },
+  "flood": {
+   "pps": 81.2,
+   "tx": 406,
+   "rx": 404,
+   "pps_source": "tx/seconds estimate",
+   "raw_tail": [
+    "--- 10.77.0.13 ping statistics ---",
+    "406 packets transmitted, 404 received, 0.492611% packet loss, time 4987ms",
+    "rtt min/avg/max/mdev = 21.269/22.315/26.905/0.747 ms, pipe 3, ipg/ewma 12.313/22.273 ms"
+   ]
+  },
+  "sys_busy_pct_during_flood": 10.1,
+  "relay_cpu_pct_of_flood": 1.9,
+  "node_procs_cpu_pct": 3.4,
+  "tcp": {
+   "bps": 81752678.8621925,
+   "loss_pct": null,
+   "jitter_ms": null,
+   "retransmits": 28
+  },
+  "udp": {
+   "bps": 299960490.9183936,
+   "loss_pct": 15.809284818067754,
+   "jitter_ms": 0.034421993758642064,
+   "pps": 27416.8
+  },
+  "mtu_payload_max": 1392,
+  "wall_s": 19.0,
+  "handshake": true
  }
 ]

@@ -16,6 +16,7 @@ on the relay leg (=> ~20 ms RTT through the relay, like a WAN). Overlay
 Subcommands: build | smoke | bench | down
 """
 import argparse
+import base64
 import json
 import os
 import re
@@ -103,7 +104,9 @@ def gen_keys():
         dpriv = sh("wg", "genkey", capture=True).strip()
         dpub = subprocess.run(["wg", "pubkey"], input=dpriv, capture_output=True,
                               text=True, check=True).stdout.strip()
-        keys[n] = type("K", (), {"priv": priv, "p16": pub, "dpub": dpub})()
+        keys[n] = type("K", (), {"priv": priv, "p16": pub,
+                                 "hexpub": base64.b64decode(pub).hex(),
+                                 "dpub": dpub})()
     return keys
 
 
@@ -174,28 +177,22 @@ def sys_busy(window_s=3.0):
 
 
 def wait_handshakes(n, npeers, timeout=25):
-    """Kernel WG handshakes are ON-DEMAND: poll while probing with traffic,
-    else a fresh mesh with no flow deadlocks waiting for handshakes that
-    nothing triggers (measured harness bug #1). wg output formats vary:
-    count a peer as handshaked when the field is an epoch (>=1e9) or an
-    age in seconds < 120 ("never" is non-numeric and excluded)."""
+    """(kept name for callers) VERDICT = DATA PLANE, not wg timestamps:
+    kernel wg `latest-handshakes` can stay 0 on the RESPONDER side even while
+    its replies flow (measured: `transfer: 148 B received, 240 B sent` with
+    latest-handshake absent) — trusting it produced false HANDSHAKE FAILED.
+    This probes every peer with ping until loss-free on all (npeers) of them.
+    """
+    probes = [OL[o] for o in NODES if o != n][:npeers]
     t0 = time.time()
-    probes = [OL[o] for o in NODES if o != n]
-    i = 0
     while time.time() - t0 < timeout:
-        sh("ping", "-c", "1", "-W", "1", probes[i % len(probes)], ns=n,
-           check=False, capture=True)
-        i += 1
-        out = sh("wg", "show", "wg0", "latest-handshakes", ns=n, capture=True)
-        fresh = 0
-        for ln in out.splitlines():
-            parts = ln.strip().split("\t")
-            if len(parts) >= 2:
-                v = parts[-1].strip().split(" (")[0]
-                # this wg prints the handshake EPOCH, or 0 for "never"
-                if v.isdigit() and int(v) >= 1_000_000_000:
-                    fresh += 1
-        if fresh >= npeers:
+        ok = 0
+        for p in probes:
+            out = sh("ping", "-c", "2", "-W", "1", "-i", "0.2", p, ns=n,
+                     check=False, capture=True)
+            if " 0% packet loss" in out:
+                ok += 1
+        if ok >= len(probes):
             return True
         time.sleep(0.5)
     return False
@@ -225,10 +222,13 @@ def flood_pps(n, dst, seconds=5):
     out, _ = p.communicate(timeout=15)
     m = re.findall(r"([\d.]+) pps", out)
     tx = re.search(r"(\d+) packets transmitted", out)
-    rx = re.search(r"(\d+) packets? received", out)
-    return {"pps": float(m[-1]) if m else None,
-            "tx": int(tx.group(1)) if tx else None,
-            "rx": int(rx.group(1)) if rx else None}
+    rx = re.search(r"(\d+) received", out)  # iputils: "X transmitted, Y received"
+    txv = int(tx.group(1)) if tx else None
+    rxv = int(rx.group(1)) if rx else None
+    pps = float(m[-1]) if m else (round(txv / seconds, 1) if txv else None)
+    return {"pps": pps, "tx": txv, "rx": rxv,
+            "pps_source": "ping" if m else ("tx/seconds estimate" if txv else None),
+            "raw_tail": out.strip().splitlines()[-3:] if out else []}
 
 
 def iperf3_server(n):
@@ -239,13 +239,38 @@ def iperf3_client(n, dst, udp=False, bw="300M", t=5):
     cmd = ["iperf3", "-c", dst, "-t", str(t), "-J"]
     if udp:
         cmd += ["-u", "-b", bw]
-    out = sh(*cmd, ns=n, capture=True, check=False)
+    r = subprocess.run(["ip", "netns", "exec", n, *cmd],
+                       capture_output=True, text=True)
+    out, errtxt = r.stdout, r.stderr.strip()
+    j = None
     try:
         j = json.loads(out)
+    except json.JSONDecodeError:
+        cut = out.rfind("}")  # tolerate trailing junk after the JSON object
+        if cut > 0:
+            try:
+                j = json.loads(out[:cut + 1])
+            except json.JSONDecodeError:
+                j = None
+    if j is None or "end" not in j:
+        return {"error": f"rc={r.returncode} stderr={errtxt[:180]} "
+                        f"stdout_tail={(out or '')[-180:]}"}
+    try:
         e = j["end"]
-        s = e["sum"] if not udp else e["streams"][0]
+        if udp:
+            s = e["streams"][0]
+            # UDP: client stream may lack final stats; prefer server block
+            if "sum" in e:
+                s = {**s, **{k: v for k, v in e["sum"].items()
+                             if k in ("bits_per_second", "lost_percent",
+                                      "jitter_ms", "packets")}}
+        else:
+            # iperf3 >= 3.16 TCP: sum_sent/sum_received, no end.sum
+            s = e.get("sum") or e.get("sum_sent") or e["sum_received"]
+            if "retransmits" not in s and "sum_sent" in e:
+                s = {**s, "retransmits": e["sum_sent"].get("retransmits")}
         res = {"bps": s["bits_per_second"],
-               "loss_pct": s.get("lost_percent", None),
+               "loss_pct": s.get("lost_percent"),
                "jitter_ms": s.get("jit_ms") or s.get("jitter_ms")}
         if udp and s.get("packets") is not None:
             res["pps"] = s["packets"] / t
@@ -317,8 +342,8 @@ def scenario_b(keys):
     procs = [spawn([PY, f"{HERE}/relay_b.py", "--port", str(RELAY_B_PORT),
                     "--vni", str(VNI)], ns=NS_RELAY)]
     for n, i in NODES.items():
-        priv, pub = keys[n].priv, keys[n].p16
-        peer_specs = [f"{INJECT_BASE + NODES[o]}={keys[o].p16}"
+        priv, pub = keys[n].priv, keys[n].hexpub
+        peer_specs = [f"{INJECT_BASE + NODES[o]}={keys[o].hexpub}"
                       for o in NODES if o != n]
         procs.append(spawn(
             [PY, f"{HERE}/shim_b.py", "--self-key-hex", pub,
@@ -335,8 +360,9 @@ def scenario_b(keys):
     return procs, ok
 
 
-def measure(name, relay_pids):
-    r = {"scenario": name, "relay_pids": relay_pids}
+def measure(name, procs):
+    relay_pids, node_pids = procs[:1], procs[1:]  # procs[0] is the relay proc
+    r = {"scenario": name, "relay_pids": relay_pids, "node_pids": node_pids}
     iperf_pid = iperf3_server("n3")
     time.sleep(0.5)
     # connectivity sanity (all pairs)
@@ -348,7 +374,7 @@ def measure(name, relay_pids):
     r["mesh_loss"] = mesh
     t0 = time.time()
     r["rtt"] = ping_stats("n1", OL["n3"])
-    c0 = {p: cpu_ticks(p) for p in relay_pids}
+    c0 = {p: cpu_ticks(p) for p in procs}
     flood = flood_pps("n1", OL["n3"], seconds=5)
     busy = sys_busy(2.0)
     r["flood"] = flood
@@ -356,6 +382,8 @@ def measure(name, relay_pids):
     dt = 5.0 + 2.0
     tot = sum(max(0.0, (cpu_ticks(p) or 0.0) - (c0[p] or 0.0)) for p in relay_pids)
     r["relay_cpu_pct_of_flood"] = round(100.0 * tot / dt, 1)
+    ntot = sum(max(0.0, (cpu_ticks(p) or 0.0) - (c0[p] or 0.0)) for p in node_pids)
+    r["node_procs_cpu_pct"] = round(100.0 * ntot / dt, 1)
     r["tcp"] = iperf3_client("n1", OL["n3"])
     r["udp"] = iperf3_client("n1", OL["n3"], udp=True)
     r["mtu_payload_max"] = mtu_probe("n1", OL["n3"])
