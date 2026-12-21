@@ -2,8 +2,9 @@
 
 A dashboard exposed with --web-allow-public must not be brute-forceable
 forever: after LOGIN_MAX_FAILS wrong tokens inside the window the server
-answers 429 (token not even compared), recovers when the window drains,
-and a successful login clears the source's failure history.
+answers 429 (token not even compared) and recovers when the window
+drains. A successful login DECAYS (prunes out-of-window stamps) but
+never clears the source's history - F-3 invariant, see THREAT_MODEL.
 """
 
 import os
@@ -76,15 +77,31 @@ class LoginThrottleCase(unittest.TestCase):
         code, _ = self.req(f"/login?token={TOKEN}")
         self.assertEqual(code, 200)
 
-    def test_success_clears_failure_history(self):
+    def test_success_does_not_launder_failure_history(self):
+        # F-3 invariant (THREAT_MODEL): a successful login DECAYS the
+        # bucket (prunes only out-of-window stamps); recent failures
+        # SURVIVE, so a co-located legit admin cannot hand an attacker a
+        # fresh guessing budget.
         for _ in range(LOGIN_MAX_FAILS - 1):
             self.req("/login?token=wrong")
         code, _ = self.req(f"/login?token={TOKEN}")
         self.assertEqual(code, 200)
-        # Fresh budget: another full round of wrong tokens still yields
-        # 401s (not an instant 429 from a stale counter).
+        # In-window failures survived the success: ONE more wrong token
+        # crosses the limit and the very next attempt is a 429.
+        self.assertEqual(self.req("/login?token=wrong")[0], 401)
+        self.assertEqual(self.req("/login?token=wrong")[0], 429)
+
+    def test_success_prunes_stale_failures(self):
+        # decay() half of the semantics: out-of-window stamps ARE pruned
+        # on success, so a source with an aged-out history is not
+        # permanently handicapped.
         for _ in range(LOGIN_MAX_FAILS - 1):
-            self.assertEqual(self.req("/login?token=wrong")[0], 401)
+            self.req("/login?token=wrong")
+        for stamps in self.limiter.fails.values():
+            stamps[:] = [time.time() - shomescale_web.LOGIN_WINDOW_SECONDS - 1]
+        code, _ = self.req(f"/login?token={TOKEN}")
+        self.assertEqual(code, 200)
+        self.assertEqual(self.limiter.fails.get("127.0.0.1"), None)
 
     def test_good_login_works_within_budget(self):
         # Positive control: a single wrong attempt never trips the gate.

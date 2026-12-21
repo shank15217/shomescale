@@ -367,7 +367,10 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self._send_401()
             return
         if limiter is not None:
-            limiter.clear(source)
+            # F-3 invariant: a success DECAYS (prunes only out-of-window
+            # stamps), never clears — a legit admin behind a shared NAT
+            # must not launder an attacker's in-window guessing history.
+            limiter.decay(source)
         cookie = (
             f"{COOKIE_NAME}={make_session_cookie(self.token)}; "
             "Path=/; HttpOnly; SameSite=Strict; Max-Age="
