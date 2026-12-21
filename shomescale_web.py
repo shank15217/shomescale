@@ -26,12 +26,20 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 import shared
+import shomescale_auth as auth
 
 logger = logging.getLogger("shomescale-web")
 
 DEFAULT_WEB_HOST = "127.0.0.1"
 SESSION_TTL_SECONDS = 7 * 24 * 3600
 COOKIE_NAME = "shomescale_session"
+
+# P2-11: /login throttle. Reuses the coordination-side AuthRateLimiter
+# pattern: sliding window of failures per source address; once over the
+# limit the token is NOT compared at all and the client gets 429 until
+# old failures expire.
+LOGIN_MAX_FAILS = 10
+LOGIN_WINDOW_SECONDS = 300
 
 # Token accepted from the environment so operators need not put secrets in
 # shell history / argv.
@@ -242,6 +250,7 @@ def bearer_authorized(token, auth_header):
 class DashboardHandler(BaseHTTPRequestHandler):
     store = None
     token = None          # None => auth disabled (loopback-only deployments)
+    login_limiter = None  # AuthRateLimiter for /login (set by make_server)
     server_version = "shomescale"
 
     # -- plumbing ----------------------------------------------------------
@@ -330,13 +339,35 @@ class DashboardHandler(BaseHTTPRequestHandler):
 
         Only token holders can authenticate; wrong token => 401 and no
         cookie (unauthorized-access test covers this).
+
+        P2-11: failed logins are throttled per source address
+        (LOGIN_MAX_FAILS per sliding LOGIN_WINDOW_SECONDS window). While
+        throttled the token is never compared and the reply is 429 +
+        Retry-After, so a dashboard exposed with --web-allow-public is
+        not brute-forceable forever. Behind a reverse proxy every client
+        shares the proxy's source address - ALSO enable proxy-side rate
+        limiting (docs/dashboard-security.md §2).
         """
+        source = self.client_address[0] if self.client_address else "?"
+        limiter = self.login_limiter
+        if limiter is not None:
+            try:
+                limiter.check(source)
+            except auth.AuthError:
+                logger.warning("Dashboard /login throttled for %s", source)
+                self._send_json(429, {"error": "Too many failed logins"},
+                                {"Retry-After": str(LOGIN_WINDOW_SECONDS)})
+                return
         supplied = (parse_qs(query).get("token") or [""])[0]
         if not self.token or not secrets.compare_digest(
                 supplied.encode("utf-8", "surrogateescape"),
                 self.token.encode()):
+            if limiter is not None:
+                limiter.fail(source)
             self._send_401()
             return
+        if limiter is not None:
+            limiter.clear(source)
         cookie = (
             f"{COOKIE_NAME}={make_session_cookie(self.token)}; "
             "Path=/; HttpOnly; SameSite=Strict; Max-Age="
@@ -373,7 +404,9 @@ def make_server(store, port=shared.DEFAULT_WEB_PORT, host=DEFAULT_WEB_HOST,
             )
 
     handler = type("BoundDashboardHandler", (DashboardHandler,),
-                   {"store": store, "token": token})
+                   {"store": store, "token": token,
+                    "login_limiter": auth.AuthRateLimiter(
+                        LOGIN_MAX_FAILS, LOGIN_WINDOW_SECONDS)})
     srv = ThreadingHTTPServer((host, port), handler)
     srv.daemon_threads = True
     bound_host, bound_port = srv.server_address[0], srv.server_address[1]

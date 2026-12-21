@@ -141,14 +141,10 @@ class PeersStore:
             _, _, gen = self.keys.get_keypair(uid)
             if gen > 0:
                 data[uid]["key_generation"] = gen
-        tmp = self.peers_file + ".tmp"
-        with open(tmp, "w") as f:
-            json.dump(data, f, indent=2)
-            f.flush()
-            os.fsync(f.fileno())
-        # peers.json holds per-peer auth tokens (and privkeys): owner-only.
-        os.chmod(tmp, 0o600)
-        os.replace(tmp, self.peers_file)
+        # peers.json holds per-peer auth tokens (and privkeys): created
+        # owner-only from the first byte via O_EXCL 0600, never
+        # momentarily world-readable (P2-13).
+        shared.write_private_json(self.peers_file, data)
 
     def _name_taken(self, name):
         return name in self.name_index

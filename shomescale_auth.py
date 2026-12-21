@@ -59,7 +59,6 @@ import hmac
 import json
 import os
 import secrets
-import stat
 import threading
 import time
 
@@ -283,16 +282,9 @@ class AdminEngine:
                 self.records = {}
 
     def _save(self):
-        tmp = self.path + ".tmp"
-        with open(tmp, "w") as f:
-            json.dump(self.records, f, indent=2)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp, self.path)
-        try:
-            os.chmod(self.path, stat.S_IRUSR | stat.S_IWUSR)  # 0600
-        except OSError:
-            pass
+        # Created 0600 via O_EXCL from the start (never momentarily
+        # world-readable, no chmod race - P2-13).
+        shared.write_private_json(self.path, self.records)
 
     def create(self, name, scopes=None):
         """Create an admin credential. Returns (admin_id, secret_once).

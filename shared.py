@@ -4,6 +4,7 @@ Used by both server and client modules.
 """
 
 import ipaddress as _ipaddress
+import os
 import re as _re
 
 # ---------------------------------------------------------------------------
@@ -126,4 +127,46 @@ def canonical_ipv4_endpoint(value):
     except ValueError:
         return None
     return "%s:%d" % (addr, port)
+
+
+# ---------------------------------------------------------------------------
+# Secret-file persistence helper
+# ---------------------------------------------------------------------------
+def write_private_json(path, data):
+    """Atomically persist `data` as JSON at `path`, owner-readable only.
+
+    The temp file is created with O_CREAT|O_WRONLY|O_EXCL and mode 0600,
+    so it is NEVER momentarily world-readable: the classic
+    "write(open(path,'w')) then chmod" pattern exposes the secret for the
+    whole write window (and to any reader racing the chmod). Because the
+    fd is opened 0600 from the start, the renamed file is 0600 with no
+    chmod needed at all.
+
+    O_EXCL also refuses to follow a pre-planted symlink or clobber an
+    attacker-created .tmp (classic TOCTOU on predictable temp names); a
+    stale .tmp from a crashed run is removed and retried once.
+    """
+    tmp = path + ".tmp"
+    flags = os.O_CREAT | os.O_WRONLY | os.O_EXCL
+    try:
+        fd = os.open(tmp, flags, 0o600)
+    except FileExistsError:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        fd = os.open(tmp, flags, 0o600)
+    try:
+        with os.fdopen(fd, "w") as f:
+            import json as _json  # local: shared.py stays stdlib-lean
+            _json.dump(data, f, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
