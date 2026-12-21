@@ -488,20 +488,10 @@ def live_server():
     stop_server(srv)
 
 
-@pytest.mark.parametrize("case", [
-    pytest.param(
-        c,
-        marks=pytest.mark.xfail(
-            strict=True,
-            reason="D-QAD-1 (INP-04): _parse trusts OPT rdlength with no bounds check "
-                   "(pos += 11 + rdlength may overrun the packet); a malformed OPT "
-                   "gets a 62B answer to a 47B query, TC=0 — matrix criterion "
-                   "'response size <= query size unless TC' violated. Fix: reject the "
-                   "packet when pos+11+rdlength > len(data); flip this marker then.",
-        ),
-    ) if c == "opt-rdlength-overflow" else c
-    for c in sorted(CORPUS)
-])
+# D-QAD-1 fixed in shomescale_dns._parse (OPT rdlength bounds check, card
+# t_b0795b52): the strict-xfail marker on "opt-rdlength-overflow" is flipped —
+# the malformed OPT is now dropped, INP-04 criterion holds for the full corpus.
+@pytest.mark.parametrize("case", sorted(CORPUS))
 def test_inp04_malformed_corpus_no_crash_no_amplification(case, live_server):
     addr, _ = live_server
     packet = _corpus()[case]

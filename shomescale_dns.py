@@ -183,6 +183,11 @@ class DNSServer:
                 rtype, rclass, _, rdlength = struct.unpack(
                     "!HHIH", data[pos + 1 : pos + 11]
                 )
+                if pos + 11 + rdlength > len(data):
+                    # D-QAD-1: RDATA overruns the datagram — malformed packet,
+                    # drop it (same as the other truncated cases) instead of
+                    # answering an unbounded-rdlength OPT.
+                    return None
                 if rtype == TYPE_OPT:
                     client_udp = rclass if rclass >= 512 else 512
                 pos += 11 + rdlength
