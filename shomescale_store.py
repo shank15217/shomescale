@@ -1,5 +1,6 @@
 """shomescale server: thread-safe peers store with ACL support."""
 
+import ipaddress
 import json
 import logging
 import os
@@ -17,6 +18,15 @@ class PeersStore:
     """Thread-safe peers registry backed by a JSON file.
 
     Keys are uuid4 strings. Human names are display names only.
+
+    Revocation model:
+    - The keystore (shomescale_rotation.KeyEngine) is the revocation
+      authority: the ``revoked`` flag is persisted to keystore.json and
+      survives restarts and key rotations.
+    - The peers dict mirrors the flag (``info["revoked"]``) for display
+      and for the case where a keystore entry is rebuilt from peers.json.
+    - All credential / peer-distribution paths (get_peers, get_peer_keys,
+      register, hello, DNS records) enforce revocation.
     """
 
     def __init__(self, peers_file, acls_file=None):
@@ -29,6 +39,16 @@ class PeersStore:
         self.start_time = time.time()
         self.acls = AclEngine(acls_file)
         self.keys = KeyEngine(base_dir)
+
+        # Validated internal-IP pool derived from shared constants.
+        self._net = ipaddress.ip_network(
+            f"{shared.INTERNAL_NETWORK}/{shared.INTERNAL_NETMASK}", strict=False
+        )
+        self._ip_prefix = str(self._net.network_address).rsplit(".", 1)[0]
+        _hosts = list(self._net.hosts())  # excludes network + broadcast
+        self._min_octet = int(str(_hosts[0]).rsplit(".", 1)[1])
+        self._max_octet = int(str(_hosts[-1]).rsplit(".", 1)[1])
+
         self._load()
 
     def _load(self):
@@ -66,19 +86,21 @@ class PeersStore:
                         self.name_index[name] = uid
 
             if self.peers:
-                self.ip_counter = (
-                    max(
-                        int(info["internal_ip"].split(".")[-1])
-                        for info in self.peers.values()
-                    )
-                    + 1
-                )
+                # Resume the counter above the highest valid host octet seen.
+                # Malformed internal_ip values are skipped, not fatal.
+                max_octet = 0
+                for info in self.peers.values():
+                    tail = str(info.get("internal_ip", "")).rsplit(".", 1)[-1]
+                    if tail.isdigit():
+                        max_octet = max(max_octet, int(tail))
+                self.ip_counter = max_octet + 1
 
         now = time.time()
         for _uid, info in self.peers.items():
-            if info.get("online", False):
+            if info.get("online", False) and not info.get("revoked"):
                 info["last_hello"] = now
             else:
+                # Revoked peers never come back online on load
                 info["online"] = False
                 info["last_hello"] = 0
 
@@ -86,14 +108,29 @@ class PeersStore:
         for uid, info in self.peers.items():
             privkey, pubkey, gen = self.keys.get_keypair(uid)
             if gen == 0 and info.get("pubkey"):
-                # No keystore entry - create one (key_generation stays at 1)
+                # No keystore entry - create one (key_generation stays at 1).
+                # Preserve any revocation flag recorded on the peer entry.
+                #
+                # F2 (pubkey-in-privkey fix): a legacy peer's keypair was
+                # generated CLIENT-side, so the server never held its
+                # private key. The old backfill wrote the *pubkey* into the
+                # privkey slot, and any key fetch handed that garbage to the
+                # peer to install as a WireGuard private key. The entry now
+                # carries privkey=None plus a needs_rotation marker: auth
+                # still works (possession proofs verify against the real
+                # pubkey), key distribution stays closed until the first
+                # rotation mints a server-side keypair.
                 self.keys.keystore[uid] = {
-                    "privkey": info["pubkey"],  # we don't have the actual privkey
+                    "privkey": None,
                     "pubkey": info["pubkey"],
                     "key_generation": 1,
                     "last_rotated_at": info.get("registered_at", now),
-                    "revoked": False,
+                    "revoked": bool(info.get("revoked", False)),
+                    "needs_rotation": True,
                 }
+            elif gen > 0 and info.get("revoked") and not self.keys.keystore[uid].get("revoked"):
+                # peers.json says revoked but the keystore flag was lost: fail closed
+                self.keys.keystore[uid]["revoked"] = True
         self.keys._save()
 
     def _save_unlocked(self):
@@ -104,16 +141,127 @@ class PeersStore:
             _, _, gen = self.keys.get_keypair(uid)
             if gen > 0:
                 data[uid]["key_generation"] = gen
-        tmp = self.peers_file + ".tmp"
-        with open(tmp, "w") as f:
-            json.dump(data, f, indent=2)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp, self.peers_file)
+        # peers.json holds per-peer metadata (pubkey, endpoints, IPs) and
+        # key generations only — auth tokens are gone (possession proofs)
+        # and private keys live in keystore.json. Still owner-only:
+        # topology metadata + revocation flags are sensitive. Created
+        # owner-only from the first byte via O_EXCL 0600, never
+        # momentarily world-readable (P2-13).
+        shared.write_private_json(self.peers_file, data)
 
     def _name_taken(self, name):
         return name in self.name_index
 
+    def _allocate_ip_unlocked(self):
+        """Allocate a unique internal IP inside the valid host range.
+
+        Wraps around at the end of the pool and skips addresses still in
+        use. Returns None when the pool is exhausted (caller must reject
+        registration instead of emitting invalid/out-of-range addresses).
+        """
+        used = {info.get("internal_ip") for info in self.peers.values()}
+        span = self._max_octet - self._min_octet + 1
+        octet = self.ip_counter
+        if octet < self._min_octet or octet > self._max_octet:
+            octet = self._min_octet
+        for _ in range(span):
+            candidate = f"{self._ip_prefix}.{octet}"
+            if candidate not in used:
+                # Next allocation starts after the one just handed out.
+                self.ip_counter = octet + 1
+                return candidate
+            octet = self._min_octet if octet >= self._max_octet else octet + 1
+        return None
+
+    def _resolve_uid_unlocked(self, name_or_uuid):
+        """Resolve a name or uuid to a peer uuid. Caller must hold self.lock."""
+        if not name_or_uuid:
+            return None
+        if name_or_uuid in self.peers:
+            return name_or_uuid
+        return self.name_index.get(name_or_uuid)
+
+    def _is_revoked_unlocked(self, uid):
+        """Revocation check for a *known* uid. Unknown uids are not 'revoked'.
+
+        A peer counts as revoked if either the keystore (authority) or the
+        peer entry carries the flag. Caller must hold self.lock.
+        """
+        if uid is None or uid not in self.peers:
+            return False
+        return bool(self.peers[uid].get("revoked")) or self.keys.is_revoked(uid)
+
+    # -- revocation management --
+
+    def is_revoked(self, name_or_uuid):
+        """True only for KNOWN peers that are revoked."""
+        with self.lock:
+            uid = self._resolve_uid_unlocked(name_or_uuid)
+            return self._is_revoked_unlocked(uid)
+
+    def revoke_peer(self, name_or_uuid):
+        """Revoke a peer by name or uuid.
+
+        Effects: credentials are denied (get_peer_keys), the peer disappears
+        from every other peer's peer list (get_peers -> wg syncconf drops it),
+        heartbeats and re-registration are rejected, DNS records stop
+        resolving it, and the flag persists in keystore.json + peers.json.
+        """
+        with self.lock:
+            uid = self._resolve_uid_unlocked(name_or_uuid)
+            if uid is None:
+                return False, {"status": "error", "msg": "Unknown name or uuid"}
+            self.keys.revoke(uid)
+            self.peers[uid]["revoked"] = True
+            self.peers[uid]["online"] = False
+            self._save_unlocked()
+            logger.info("Peer revoked: %s (%s)", self.peers[uid].get("name"), uid)
+            return True, {
+                "status": "ok",
+                "uuid": uid,
+                "name": self.peers[uid].get("name"),
+                "revoked": True,
+            }
+
+    def unrevoke_peer(self, name_or_uuid):
+        """Lift a revocation. Server-side only: there is NO automatic
+        client recovery.
+
+        Server-side effects: credentials for the existing keypair become
+        retrievable again (get_peer_keys), the entry returns to other
+        peers' peer lists, and DNS resolves it again.
+
+        What does NOT happen: the client never comes back by itself. A
+        daemon that was revoked wiped its private key and wg0.conf
+        (client_daemon.handle_revocation) and exits; on restart it refuses
+        to start without credentials and NEVER re-registers on its own.
+        Credentials for a revoked-then-unrevoked peer are never
+        auto-recreated; fresh enrollment still goes through the
+        enrollment gate like any new peer.
+
+        Recovery is a manual operator procedure — see README
+        'Recovering a revoked node': restore the escrowed keypair from the
+        server's keystore.json into the peer's config.json, or re-enroll
+        the node via a fresh register.
+        """
+        with self.lock:
+            uid = self._resolve_uid_unlocked(name_or_uuid)
+            if uid is None:
+                return False, {"status": "error", "msg": "Unknown name or uuid"}
+            self.keys.clear_revocation(uid)
+            self.peers[uid]["revoked"] = False
+            self._save_unlocked()
+            logger.info("Revocation lifted: %s (%s)", self.peers[uid].get("name"), uid)
+            return True, {
+                "status": "ok",
+                "uuid": uid,
+                "name": self.peers[uid].get("name"),
+                "revoked": False,
+                # Contract (see docstring): the client is NOT recovered by
+                # this call; the operator must restore credentials or
+                # re-enroll the node manually.
+                "recovery": "manual",
+            }
     # -- public, lock-protected methods --
 
     def register(self, name, pubkey, endpoint, local_endpoint=None):
@@ -122,15 +270,37 @@ class PeersStore:
         Args:
             endpoint: the public/NAT'd endpoint seen by the server.
             local_endpoint: the LAN endpoint reported by the client (optional).
+
+        Both endpoints are re-validated HERE (defense in depth behind the
+        server trust boundary): these strings are distributed to every peer
+        and rendered into wg0.conf, so a newline would be root code execution
+        via wg-quick PreUp/PreDown. Non-canonical values are refused.
         """
+        endpoint = shared.canonical_ipv4_endpoint(endpoint)
+        if endpoint is None:
+            return False, {"status": "error",
+                           "msg": "endpoint must be IPv4:port"}
+        if local_endpoint is not None:
+            local_endpoint = shared.canonical_ipv4_endpoint(local_endpoint)
+            if local_endpoint is None:
+                return False, {"status": "error",
+                               "msg": "local_endpoint must be IPv4:port"}
         with self.lock:
+            existing_uid = self.name_index.get(name)
+            if existing_uid is not None and self._is_revoked_unlocked(existing_uid):
+                # A revoked identity cannot re-register until an admin lifts it
+                return False, {"status": "error", "msg": "Peer revoked", "revoked": True}
             if self._name_taken(name):
                 return False, {"status": "error", "msg": "Name already taken"}
 
             node_uuid = str(uuid.uuid4())
+            internal_ip = self._allocate_ip_unlocked()
+            if internal_ip is None:
+                return False, {
+                    "status": "error",
+                    "msg": "Internal IP pool exhausted",
+                }
             privkey, pubkey = self.keys.create_keypair(node_uuid)
-            prefix = shared.INTERNAL_NETWORK.rsplit(".", 1)[0]
-            internal_ip = f"{prefix}.{self.ip_counter}"
             now = time.time()
             self.peers[node_uuid] = {
                 "name": name,
@@ -144,9 +314,9 @@ class PeersStore:
                 "registered_at": now,
                 "bytes_rx": 0,
                 "bytes_tx": 0,
+                "revoked": False,
             }
             self.name_index[name] = node_uuid
-            self.ip_counter += 1
             self._save_unlocked()
 
         return True, {
@@ -157,21 +327,29 @@ class PeersStore:
         }
 
     def rotate_keys(self):
-        """Rotate keypair for every online peer. Returns list of (uuid, new_pubkey, gen)."""
+        """Rotate keypair for every online, non-revoked peer.
+
+        Revoked peers are skipped entirely: rotation never refreshes their
+        credentials and never clears the revocation flag.
+        Returns list of rotated entries.
+        """
         with self.lock:
             rotated = []
             for uid, info in self.peers.items():
-                if info.get("online", False):
-                    privkey, pubkey, gen = self.keys.rotate(uid)
-                    if privkey:
-                        info["pubkey"] = pubkey
-                        rotated.append({
-                            "uuid": uid,
-                            "name": info["name"],
-                            "pubkey": pubkey,
-                            "key_generation": gen,
-                            "privkey": privkey,
-                        })
+                if not info.get("online", False):
+                    continue
+                if self._is_revoked_unlocked(uid):
+                    continue
+                privkey, pubkey, gen = self.keys.rotate(uid)
+                if privkey:
+                    info["pubkey"] = pubkey
+                    rotated.append({
+                        "uuid": uid,
+                        "name": info["name"],
+                        "pubkey": pubkey,
+                        "key_generation": gen,
+                        "privkey": privkey,
+                    })
             self._save_unlocked()
             logger.info("Rotated keys for %d peers", len(rotated))
         return rotated
@@ -179,16 +357,39 @@ class PeersStore:
     def hello(self, name_or_uuid, endpoint, local_endpoint=None):
         """Update heartbeat. Accepts name or uuid.
 
+        Revoked peers are rejected with ``revoked: True`` so their daemon
+        can tear down local WireGuard state.
+
         Args:
             endpoint: the public/NAT'd endpoint.
             local_endpoint: the LAN endpoint reported by the client (optional).
+
+        Endpoint fields are refused unless strictly canonical IPv4:port
+        (see register() — same wg0.conf injection defence).
         """
+        endpoint = shared.canonical_ipv4_endpoint(endpoint)
+        if endpoint is None:
+            return False, {"status": "error",
+                           "msg": "endpoint must be IPv4:port"}
+        if local_endpoint is not None:
+            local_endpoint = shared.canonical_ipv4_endpoint(local_endpoint)
+            if local_endpoint is None:
+                return False, {"status": "error",
+                               "msg": "local_endpoint must be IPv4:port"}
         with self.lock:
             uid = self.peers.get(name_or_uuid, {}).get("uuid")
             if uid is None:
                 uid = self.name_index.get(name_or_uuid)
             if uid is None:
                 return False, {"status": "error", "msg": "Unknown name or uuid"}
+
+            if self._is_revoked_unlocked(uid):
+                return False, {
+                    "status": "error",
+                    "msg": "Peer revoked",
+                    "revoked": True,
+                    "uuid": uid,
+                }
 
             self.peers[uid]["endpoint"] = endpoint
             if local_endpoint is not None:
@@ -199,40 +400,90 @@ class PeersStore:
 
         return True, {"status": "ok"}
 
-    def get_peers(self, source_name=None, source_uuid=None, include_self=False):
-        """Return list of online peers filtered by ACL rules.
+    def get_peers(self, source_name=None, source_uuid=None, all_peers=False):
+        """Return list of online peers the requesting peer is allowed to see.
 
-        Only returns peers that the requesting peer is allowed to see.
-        If include_self is True, the requesting peer is included in the results.
+        Identity resolution: source_uuid wins, then source_name (a name or a
+        uuid). ACL rules are evaluated against the resolved canonical *name*
+        so name-pattern rules work regardless of how the client identified.
+
+        Deny-by-default: a request whose identity cannot be resolved gets an
+        empty list — anonymous peer-list requests must never bypass ACL
+        filtering. The requester's own entry is always excluded.
+
+        all_peers=True skips ACL/self filtering entirely. Trusted admin
+        surfaces (web dashboard) only — never reachable via the client
+        protocol.
         """
         with self.lock:
-            candidates = []
-            for uid, info in self.peers.items():
-                if not info["online"]:
-                    continue
-                if not include_self and source_name and info.get("name") == source_name:
-                    continue
-                if not include_self and source_uuid and uid == source_uuid:
-                    continue
-                candidates.append({
-                    "name": info["name"],
-                    "uuid": uid,
-                    "pubkey": info["pubkey"],
-                    "endpoint": info["endpoint"],
-                    "local_endpoint": info.get("local_endpoint"),
-                    "internal_ip": info["internal_ip"],
-                    "allowed_ips": info["internal_ip"] + "/32",
-                    "key_generation": self.keys.get_pubkey(uid)[1],
-                })
+            # Resolve identity -> (uuid, canonical name)
+            resolved_uuid = None
+            resolved_name = None
+            if source_uuid and source_uuid in self.peers:
+                resolved_uuid = source_uuid
+                resolved_name = self.peers[source_uuid]["name"]
+            elif source_name:
+                if source_name in self.peers:  # uuid passed as name
+                    resolved_uuid = source_name
+                    resolved_name = self.peers[source_name]["name"]
+                elif source_name in self.name_index:
+                    resolved_uuid = self.name_index[source_name]
+                    resolved_name = source_name
 
-            # Apply ACL filtering
-            allowed = self.acls.filter_peers(source_name or source_uuid, candidates)
+            if resolved_uuid and self._is_revoked_unlocked(resolved_uuid):
+                # Fail-closed defense-in-depth: a revoked identity must never
+                # receive a peer list, even if an upstream auth layer is
+                # bypassed or mis-wired (revocation-branch invariant).
+                logger.warning("get_peers from revoked peer %s; denied",
+                               resolved_name)
+                return None
+
+            if all_peers:
+                candidates = []
+                for uid, info in self.peers.items():
+                    if not info["online"]:
+                        continue
+                    candidates.append(self._peer_entry(uid, info))
+                return candidates
+
+            if resolved_name is None:
+                logger.warning(
+                    "get_peers from unresolvable identity %r; returning no peers",
+                    source_uuid or source_name)
+                return []
+
+            candidates = [
+                self._peer_entry(uid, info)
+                for uid, info in self.peers.items()
+                if info["online"] and uid != resolved_uuid
+            ]
+
+            # Apply ACL filtering against the canonical name
+            allowed = self.acls.filter_peers(resolved_name, candidates)
 
         return allowed
 
+    def _peer_entry(self, uid, info):
+        """Build a peer-list entry (caller must hold self.lock)."""
+        return {
+            "name": info["name"],
+            "uuid": uid,
+            "pubkey": info["pubkey"],
+            "endpoint": info["endpoint"],
+            "local_endpoint": info.get("local_endpoint"),
+            "internal_ip": info["internal_ip"],
+            "allowed_ips": info["internal_ip"] + "/32",
+            "key_generation": self.keys.get_pubkey(uid)[1],
+        }
+
     def get_peer_keys(self, peer_uuid):
-        """Get the current keypair for a peer (privkey + pubkey + generation)."""
+        """Get the current keypair for a peer (privkey + pubkey + generation).
+
+        Returns None for revoked peers (credentials denied).
+        """
         with self.lock:
+            if self._is_revoked_unlocked(peer_uuid):
+                return None
             privkey, pubkey, gen = self.keys.get_keypair(peer_uuid)
             if privkey is None:
                 return None
@@ -256,6 +507,7 @@ class PeersStore:
                     "pubkey": info["pubkey"],
                     "endpoint": info["endpoint"],
                     "online": info["online"],
+                    "revoked": self._is_revoked_unlocked(uid),
                     "last_hello": info.get("last_hello", 0),
                     "time_since_hello": round(time_since_hello, 1),
                     "registered_at": info.get("registered_at", 0),
@@ -270,6 +522,7 @@ class PeersStore:
             "total_peers": len(peers),
             "online": online_count,
             "offline": len(peers) - online_count,
+            "revoked": sum(1 for p in peers if p["revoked"]),
             "peers": peers,
         }
 
@@ -278,7 +531,7 @@ class PeersStore:
         with self.lock:
             records = {}
             for uid, info in self.peers.items():
-                if info["online"]:
+                if info["online"] and not self._is_revoked_unlocked(uid):
                     records[info["name"].lower()] = info["internal_ip"]
                     records[uid[:8]] = info["internal_ip"]
         return records
@@ -319,6 +572,7 @@ class PeersStore:
                     "uuid": uid,
                     "internal_ip": info["internal_ip"],
                     "online": info.get("online", False),
+                    "revoked": self._is_revoked_unlocked(uid),
                     "_k": uid,
                 })
                 peer_names.append(info["name"])

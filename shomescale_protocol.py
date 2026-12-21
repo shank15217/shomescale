@@ -13,12 +13,19 @@ def send_json(sock, obj):
     sock.sendall(header + payload)
 
 
-def recv_json(sock):
+def recv_json(sock, timeout=None):
     """Read a complete JSON message from the socket.
 
     Protocol: 4-byte big-endian length prefix + UTF-8 JSON body.
     Blocks until the full message is received or connection closes.
+
+    If timeout is given (seconds), it is applied to the socket before
+    reading; a stalled read then raises TimeoutError instead of blocking
+    forever. The timeout stays set on the socket afterwards (it also
+    bounds subsequent sends), which is the intended hardening behavior.
     """
+    if timeout is not None:
+        sock.settimeout(timeout)
     header = b""
     while len(header) < 4:
         chunk = sock.recv(4 - len(header))

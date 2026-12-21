@@ -35,22 +35,59 @@ class AclEngine:
         self.rules = []
         self._load()
 
+    def _allow_all(self):
+        self.groups = {}
+        self.rules = [{"from": "*", "to": "*", "action": "allow"}]
+        self.isolation_pairs = []  # Symmetric group-pair isolations
+
+    def _deny_all(self):
+        # Fail-closed: no rule ever matches -> is_allowed() and
+        # filter_peers() deny everything.
+        self.groups = {}
+        self.rules = []
+        self.isolation_pairs = []
+
     def _load(self):
-        """Load or create default ACLs (allow all)."""
-        if not self.acls_file or not os.path.exists(self.acls_file):
-            # Default: allow everything
-            self.groups = {}
-            self.rules = [{"from": "*", "to": "*", "action": "allow"}]
-            self.isolation_pairs = []  # Symmetric group-pair isolations
+        """Load ACLs from the configured file.
+
+        Semantics (integration decisions):
+        - No ACL file configured (``AclEngine(None)``) -> allow-all. An
+          operator who never adopted ACLs must not go dark on upgrade.
+        - ACL file configured but MISSING or CORRUPT/invalid -> FAIL CLOSED
+          (deny-all). An operator who explicitly pointed the server at an
+          ACL file expects policy enforcement; a vanished or broken file
+          must never silently downgrade the mesh to allow-all.
+        """
+        if not self.acls_file:
+            self._allow_all()
+            return
+
+        if not os.path.exists(self.acls_file):
+            logger.error(
+                "Configured ACL file %s is missing; failing closed (deny-all)",
+                self.acls_file,
+            )
+            self._deny_all()
             return
 
         try:
             with open(self.acls_file, "r") as f:
                 data = json.load(f)
-            self.groups = data.get("groups", {})
-            self.rules = data.get("rules", [{"from": "*", "to": "*", "action": "allow"}])
+            if not isinstance(data, dict):
+                raise ValueError("acls.json top level must be an object")
+            groups = data.get("groups", {})
+            rules = data.get("rules",
+                             [{"from": "*", "to": "*", "action": "allow"}])
+            isolation = data.get("isolate", [])
+            if not isinstance(groups, dict) or not isinstance(rules, list) \
+                    or not isinstance(isolation, list) \
+                    or not all(isinstance(r, dict) for r in rules) \
+                    or not all(isinstance(i, dict) for i in isolation):
+                raise ValueError("acls.json has invalid structure")
+            self.groups = groups
+            self.rules = rules
             # Parse symmetric isolation pairs (new format)
-            self.isolation_pairs = data.get("isolate", [])
+            self.isolation_pairs = isolation
             if not self.isolation_pairs:
                 # Backward compat: convert deny rules to symmetric isolation pairs
                 seen = set()
@@ -69,10 +106,12 @@ class AclEngine:
                 if not self.rules:
                     self.rules = [{"from": "*", "to": "*", "action": "allow"}]
         except Exception:
-            logger.exception("Failed to load ACLs, using allow-all default")
-            self.groups = {}
-            self.rules = [{"from": "*", "to": "*", "action": "allow"}]
-            self.isolation_pairs = []
+            # F1: a corrupt policy file must never fall back to allow-all.
+            logger.exception(
+                "Failed to load ACLs from %s; failing closed (deny-all)",
+                self.acls_file,
+            )
+            self._deny_all()
 
     def reload(self):
         """Reload ACLs from disk."""
@@ -99,39 +138,51 @@ class AclEngine:
             return self._match(spec, source_name)
         return False
 
+    def _first_match_action(self, source_name, dest_name):
+        """Evaluate ordered rules for one directed pair.
+
+        Returns the action ("allow"/"deny") of the FIRST matching rule,
+        or None when no rule matches. Symmetric isolation always wins and
+        is reported as "deny". This is the single source of truth for ACL
+        semantics so every code path agrees on the default.
+        """
+        # Check symmetric isolation first
+        if self._is_isolated(source_name, dest_name):
+            return "deny"
+
+        # First matching rule wins
+        for rule in self.rules:
+            from_spec = rule.get("from", "*")
+            to_spec = rule.get("to", "*")
+            if self._peers_in_set(from_spec, source_name) and self._peers_in_set(
+                to_spec, dest_name
+            ):
+                return rule.get("action", "allow")
+        return None
+
     def filter_peers(self, source_name, candidates):
         """Filter peer list based on ACL rules.
 
-        For each candidate, check if source_name is allowed to see it.
-        Symmetric isolation: if source is in isolation pair with dest,
-        neither can see the other.
-        Returns only allowed peers.
+        Deny-by-default: an unidentified source (None/empty) sees nothing —
+        anonymous peer-list requests must never return peers.
+
+        Visibility is BIDIRECTIONAL (integration decision P2-6): WireGuard
+        tunnels are symmetric, so a candidate is shown only when
+        communication is allowed in BOTH directions. A one-way rule grants
+        nothing — showing a peer the tunnel could not actually carry
+        traffic to creates half-open tunnel expectations the dashboard
+        renders as allowed. Rule evaluation itself uses the single
+        `_first_match_action` evaluator shared with is_allowed.
         """
-        if source_name is None:
-            # No identity provided (e.g. API call without auth) - return all
-            return candidates
+        if not source_name:
+            return []
 
         allowed = []
         for peer in candidates:
             dest_name = peer.get("name", "")
-
-            # Check symmetric isolation first
-            if self._is_isolated(source_name, dest_name):
-                continue
-
-            # Check allow rules
-            for rule in self.rules:
-                from_spec = rule.get("from", "*")
-                to_spec = rule.get("to", "*")
-                action = rule.get("action", "allow")
-
-                if self._peers_in_set(from_spec, source_name) and self._peers_in_set(
-                    to_spec, dest_name
-                ):
-                    if action == "allow":
-                        allowed.append(peer)
-                    break  # first match wins
-
+            if self._first_match_action(source_name, dest_name) == "allow" and \
+                    self._first_match_action(dest_name, source_name) == "allow":
+                allowed.append(peer)
         return allowed
 
     def _is_isolated(self, source_name, dest_name):
@@ -165,21 +216,14 @@ class AclEngine:
 
         WireGuard tunnels are bidirectional - if A can reach B, B can reach A.
         Isolation pairs are checked symmetrically.
-        """
-        # Check symmetric isolation first
-        if self._is_isolated(source_name, dest_name):
-            return False
+        If no rule matches, the default is DENY (matches the module
+        docstring) via the shared first-match evaluator.
 
-        # Check allow rules
-        for rule in self.rules:
-            action = rule.get("action", "allow")
-            from_spec = rule.get("from", "*")
-            to_spec = rule.get("to", "*")
-            if self._peers_in_set(from_spec, source_name) and self._peers_in_set(
-                to_spec, dest_name
-            ):
-                return action == "allow"
-        return True
+        NOTE: is_allowed tests ONE direction (src -> dst). Peer-list
+        visibility additionally requires the reverse direction — see
+        filter_peers and the P2-6 integration decision.
+        """
+        return self._first_match_action(source_name, dest_name) == "allow"
 
     def get_rules_summary(self):
         """Return a human-readable summary of ACL rules."""

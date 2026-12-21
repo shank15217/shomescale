@@ -209,7 +209,8 @@ class TestStoreLocalEndpoint:
         with unittest.mock.patch("shomescale_rotation.generate_keypair",
                                   return_value=("A" * 43 + "=", "B" * 43 + "=")):
             from shomescale_store import PeersStore
-            store = PeersStore(str(tmp_path / "peers.json"), str(tmp_path / "acls.json"))
+                        # ACLs unconfigured (F1: a configured-but-missing file fails closed)
+            store = PeersStore(str(tmp_path / "peers.json"), None)
             # Register with local_endpoint
             ok, resp = store.register(
                 "node-a", "pubkey",
@@ -227,7 +228,8 @@ class TestStoreLocalEndpoint:
         with unittest.mock.patch("shomescale_rotation.generate_keypair",
                                   return_value=("A" * 43 + "=", "B" * 43 + "=")):
             from shomescale_store import PeersStore
-            store = PeersStore(str(tmp_path / "peers.json"), str(tmp_path / "acls.json"))
+                        # ACLs unconfigured (F1: a configured-but-missing file fails closed)
+            store = PeersStore(str(tmp_path / "peers.json"), None)
             ok, resp = store.register("node-a", "pubkey", "203.0.113.5:51820")
             assert ok
             uid = resp["uuid"]
@@ -237,7 +239,8 @@ class TestStoreLocalEndpoint:
         with unittest.mock.patch("shomescale_rotation.generate_keypair",
                                   return_value=("A" * 43 + "=", "B" * 43 + "=")):
             from shomescale_store import PeersStore
-            store = PeersStore(str(tmp_path / "peers.json"), str(tmp_path / "acls.json"))
+                        # ACLs unconfigured (F1: a configured-but-missing file fails closed)
+            store = PeersStore(str(tmp_path / "peers.json"), None)
             ok, resp = store.register("node-a", "pubkey", "203.0.113.5:51820")
             assert ok
 
@@ -261,7 +264,8 @@ class TestStoreLocalEndpoint:
 
         with unittest.mock.patch("shomescale_rotation.generate_keypair", next_key):
             from shomescale_store import PeersStore
-            store = PeersStore(str(tmp_path / "peers.json"), str(tmp_path / "acls.json"))
+                        # ACLs unconfigured (F1: a configured-but-missing file fails closed)
+            store = PeersStore(str(tmp_path / "peers.json"), None)
             store.register("node-a", "pubkey", "203.0.113.5:51820",
                            local_endpoint="192.168.35.10:51820")
             store.register("node-b", "pubkey2", "198.51.100.5:51820",
