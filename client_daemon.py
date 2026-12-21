@@ -108,7 +108,13 @@ def run(config, config_file, server_host, server_port):
     # Authenticated identity for every coordination request (shomescale-auth-v1).
     if not (config.get("uuid") and config.get("privkey")):
         logger.error("config.json lacks uuid/privkey; server now requires "
-                     "authenticated requests. Re-register this node.")
+                     "authenticated requests. If this node was revoked, "
+                     "unrevoking it on the server does NOT restore local "
+                     "credentials — the daemon never re-registers itself. "
+                     "Recover manually (README 'Recovering a revoked node'): "
+                     "restore the escrowed keypair into config.json, or "
+                     "re-enroll this node via 'register' behind the "
+                     "enrollment gate.")
         return
     peer_auth = {"uuid": config["uuid"], "privkey": config["privkey"]}
 

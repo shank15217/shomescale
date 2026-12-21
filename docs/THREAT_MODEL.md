@@ -113,6 +113,16 @@ Additional enforced properties:
   their keypair (documented operator step).
 * **Registration without enrollment token** is open to anyone reaching the
   port — IP-restrict the coordination port or set `SHOMESCALE_ENROLL_TOKEN`.
+* **Unrevoke is server-side only (manual-only recovery).** A revoked daemon
+  wipes its local private key and `wg0.conf` and exits; it never
+  re-registers, so lifting a revocation does NOT bring the node back on its
+  own — `unrevoke_peer` only restores server-side access for the existing
+  keypair. Recovery is a documented operator step (README "Recovering a
+  revoked node"): copy the escrowed keypair back into the peer's
+  `config.json`, or re-enroll via `register` behind the enrollment gate.
+  Accepted because automatic credential re-creation would either bypass the
+  enrollment gate or require embedding the shared bootstrap token in every
+  client.
 * Rate limiter is in-memory and per-process (fine for a home/lab coordinator).
 * DoS on TCP/10000 (connection churn) unmitigated beyond message-size limit.
 
