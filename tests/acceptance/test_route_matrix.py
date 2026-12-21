@@ -54,7 +54,13 @@ def _mk_router(store, name, lan_ip, online=True):
 
 
 def _advertise(store, name, cidrs):
-    return store.advertise_routes(name, cidrs)
+    # S2 @ 70e55bd exposes advertise(); keep the descriptive name as a
+    # forward-compatible alias if a later card renames it.
+    fn = getattr(store, "advertise_routes", None) or getattr(store, "advertise", None)
+    if fn is None:
+        pytest.fail("RED: store has no advertise()/advertise_routes() entry "
+                    "point — " + ROUTES_SPEC)
+    return fn(name, cidrs)
 
 
 # --------------------------------------------------------------------------
