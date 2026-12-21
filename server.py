@@ -192,7 +192,8 @@ def _auth_peer(req, addr, store, limiter, conn):
         try:
             issued_nonce = challenge.consume(a2.get("server_nonce", ""))
         except auth.AuthError:
-            limiter.fail(addr[0])
+            # F-3: auth helpers never count — handle_client is the single
+            # fail() site (a bad/replayed server_nonce still fails once there).
             raise
         return _verify_peer_proof(uid, registered_pub, eph_priv,
                                   client_nonce, issued_nonce,
@@ -300,7 +301,8 @@ def _auth_admin(req, addr, store, limiter, conn, admins, scope):
         try:
             issued_nonce = challenge.consume(a2.get("server_nonce", ""))
         except auth.AuthError:
-            limiter.fail(addr[0])
+            # F-3: auth helpers never count — handle_client is the single
+            # fail() site (a bad/replayed server_nonce still fails once there).
             raise
         rec = admins.verify_proof(admin_id, client_nonce, issued_nonce,
                                   a2.get("proof"))
