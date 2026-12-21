@@ -39,7 +39,7 @@ uv run --no-project --with pytest --with dnspython python -m pytest tests/ -m ch
 | F7 resolver images (specs only; runtime probe first) | `fixtures/f_containers.py`, `images/*.Dockerfile` | container |
 | F8 TLS world (throwaway CA, pin-mismatch + expired) | `fixtures/f_tls.py` | default |
 
-Strict-xfail red-first rows currently in the harness: **ACL-01**
+Strict-xfail red-first rows currently in the harness: **ACL-01** (full ACL-01..09 property+policy-v3 equivalence suite in test_acl_symmetry_policy_v3.py, QA-P t_84f17fc8)
 (is_allowed vs filter_peers) and **G1** (privkey escrow). They are not
 allowed to disappear; they must flip to passing tests on the fix.
 

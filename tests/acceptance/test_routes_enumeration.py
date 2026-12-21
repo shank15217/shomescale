@@ -23,6 +23,9 @@ ALLOWLIST = {
     "server.py": "control-plane/API listener; host:port from config (docs: bind 0.0.0.0)",
     "shomescale_dns.py": "mesh DNS listener on :53 (0.0.0.0 by design until P-bindings land)",
     "test_integration.py": "test helper; start_server(host='127.0.0.1') default, ephemeral port",
+    "test_acl_symmetry_policy_v3.py": "ACL-07 wire test: srv listener binds the "
+        "F1 TESTBED-internal IP 10.240.1.2 and only ever runs inside the "
+        "qah-srv network namespace (never a host listener); QA-P t_84f17fc8",
 }
 
 LOOPBACK_TOKENS = ("127.0.0.1", "localhost", "LOOPBACK", "::1")
