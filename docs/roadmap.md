@@ -55,6 +55,9 @@ per-branch pass status must be quoted from the card, not from this table (audit 
 | Q4 | IPv6-first before NAT traversal, if the deployment has v6 | S4 ordering; ADR-0001/0006 | keep S4 as designed |
 | Q5 | Canonical directory-server host (README says Rocky `.141`, Hetzner, and the design says orange-pi01) | `docs/topology.md`; S0 firewall assumptions | none — this one must be answered before calling anything "supported" |
 
+**Recommended answers, options, costs and the exact change list for all five:** `decisions/2026-12-20-operator-rulings.md`
+(decision memo, signature block in §6). Nothing in §2 moves to `Accepted` until §6 is signed.
+
 ## 5. Documentation obligations per stage (do not defer)
 
 | Stage | Docs that must change in the same PR |

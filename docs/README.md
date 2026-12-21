@@ -95,6 +95,8 @@ Carried in the ADRs, listed here so they are not lost:
 4. **May the directory server also be an exit node?** Design recommends no. ADR-0005, design §10 Q2.
 5. **IPv6-first before NAT traversal?** Design §10 Q4 — cheaper than S4 if the real deployment has v6.
 
+Options, tradeoffs, recommended answers and the resulting change list for all five: `decisions/2026-12-20-operator-rulings.md`.
+
 ## 6. Related
 
 - Parity design and staged plan: `design/networking-design.md` (card `t_05848605`).
