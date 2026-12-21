@@ -77,6 +77,15 @@ Additional enforced properties:
   must re-register.
 * **Rate limiting** — `AuthRateLimiter`: >10 failed authentications per
   source address in 60 s ⇒ `rate_limited` (in-memory, per server).
+  Counting semantics are deliberately serialized (F-3 fix):
+  - `handle_client`'s AuthError handler is the SINGLE `fail()` site; auth
+    helpers only raise. Every rejection counts exactly once.
+  - A `rate_limited` rejection is not a new failure, so hammering during a
+    lockout cannot self-extend it — the source recovers `window` seconds
+    after its last *real* failure.
+  - A *successful* authentication calls `decay()` (prune entries older than
+    the window), never clear-all: recent failures survive a success, so a
+    legit co-located peer cannot launder an attacker's failure history.
 * **ACL identity binding** — ACL filtering uses the *authenticated* identity
   resolved uuid→**name** (AclEngine matches names; passing a uuid silently
   bypassed name-based isolation groups — that pre-existing bug is fixed and
@@ -114,6 +123,15 @@ Additional enforced properties:
 * **Registration without enrollment token** is open to anyone reaching the
   port — IP-restrict the coordination port or set `SHOMESCALE_ENROLL_TOKEN`.
 * Rate limiter is in-memory and per-process (fine for a home/lab coordinator).
+* **Per-source-IP granularity (NAT co-location).** The limiter buckets by
+  source address, so everything behind one NAT/shared egress IP is ONE
+  bucket: an attacker co-located with legit peers reaches the threshold and
+  locks them out too (accept 10-fails-in-60-s threshold; decay, not
+  clear-all, only removes the *laundering* amplification — it does not fix
+  the shared-bucket collateral). Conversely, an attacker cannot be pinned
+  below the bucket either. Accepted for a home/lab coordinator with no
+  per-identity limiter; a per-uuid/per-admin-id second bucket would be the
+  upgrade if co-tenant lockout ever matters.
 * DoS on TCP/10000 (connection churn) unmitigated beyond message-size limit.
 
 ## Out of scope (separate tracked findings)
