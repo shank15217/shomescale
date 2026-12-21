@@ -3,7 +3,7 @@
 - **Status:** Proposed (skeleton — blocked on operator ruling Q2: may the directory server be an exit node)
 - **Date:** 2026-12-20
 - **Deciders:** operator (Q2), programmerpaul, skepticsammy
-- **Cards:** **none yet** (S3 is design-only; see ADR-0001 follow-ups)
+- **Cards:** `t_5a7db662` (S3 exit node — carded; its scope depends on Q2, so this ADR stays a skeleton)
 - **Depends on:** ADR-0003 (route manager), ADR-0004 (forwarding + MSS)
 
 ## Context

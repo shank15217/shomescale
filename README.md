@@ -32,7 +32,8 @@ See [shomescale-architecture.html](shomescale-architecture.html) for the full in
 - **ACL group isolation** — symmetric bidirectional isolation between groups
 - **Server-managed key rotation** — central key authority with generation counter and live update
 - **Key revocation** — exclude compromised peers from key rotation
-- **Comprehensive test suite** — 81 pytest tests (protocol, ACL, rotation, DNS, dashboard, integration, local mesh)
+- **Comprehensive test suite** — 81 pytest tests (protocol, ACL, rotation, DNS, dashboard, integration, local mesh).
+  Counts, per-file breakdown and the commands that produce them: [`docs/testing.md`](docs/testing.md)
 
 ## Modules
 
@@ -129,7 +130,8 @@ uv run ruff check .
 uv run mypy .
 ```
 
-**Test coverage (81 tests):**
+**Test coverage (81 tests)** — this table and [`docs/testing.md`](docs/testing.md) are the same rows; the doc
+carries the commands and is the authoritative copy:
 
 | File | Tests | What's covered |
 |------|-------|----------------|
@@ -158,9 +160,29 @@ uv run mypy .
 | 53 | UDP | DNS resolution (`*.shomescale`) |
 | 8080 | TCP | Web dashboard (optional) |
 
+## Documentation
+
+Full documentation lives in [`docs/`](docs/README.md):
+
+| Doc | What it answers |
+|-----|-----------------|
+| [`docs/roadmap.md`](docs/roadmap.md) | **Status of record.** Stages S0–S6, execution waves, branch inventory, open operator rulings |
+| [`docs/testing.md`](docs/testing.md) | Test tiers, and the command behind every test count. The authoritative count home |
+| [`docs/adr/`](docs/adr/README.md) | Architecture decisions with the alternatives that were rejected |
+| [`docs/design/parity-index.md`](docs/design/parity-index.md) | Map of the Tailscale-parity work: what exists, what is scored how, where docs disagree |
+| [`docs/audit/2026-12-20-baseline-audit.md`](docs/audit/2026-12-20-baseline-audit.md) | Every falsifiable doc claim checked against `main@de20b84` |
+
+**Read the audit before trusting a feature claim below.** Baseline
+`main@de20b84` ships no authenticated control plane: the coordination channel is unauthenticated plaintext and
+private keys are escrowed server-side. Closing that is the S0 gate (`docs/adr/0002`), and until it merges the
+ACL and revocation features are **not** enforceable guarantees. `shomescale-architecture.html` carries the same
+caveat in its drift banner.
+
 ## Roadmap
 
-See [ROADMAP.md](ROADMAP.md) for the full feature roadmap and technical debt tracking.
+[`docs/roadmap.md`](docs/roadmap.md) is the status of record: it tracks all thirteen branches, the S0–S6 stages
+and the operator rulings that gate them. [ROADMAP.md](ROADMAP.md) is the older `main`-only feature list and is
+kept as a quick front-door summary until it is replaced (phase P2 in `docs/README.md` §4).
 
 **Upcoming features:**
 - Subnet routing (expose home LAN via mesh)

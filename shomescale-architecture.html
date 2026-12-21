@@ -35,6 +35,15 @@
 </head>
 <body>
   <div class="container">
+    <div style="border:1px solid #f59e0b;background:rgba(245,158,11,0.08);border-radius:8px;padding:12px 16px;margin-bottom:1.5rem;font-size:11px;line-height:1.6;color:#fbbf24;">
+      <strong>Documentation drift notice (2026-12-21).</strong> This file is a hand-maintained diagram of the
+      <code>main@de20b84</code> code and it is partially stale. Two claims were corrected on 2026-12-21: the mesh
+      range is <code>100.64.0.0/24</code> (254 peers), not <code>/10</code>, and the suite is 81 tests, not 64.
+      What this diagram does <em>not</em> reflect: the thirteen unmerged branches, the S0 security gate, and the
+      fact that keys are currently escrowed server-side. Authoritative docs: <code>docs/roadmap.md</code>,
+      <code>docs/testing.md</code>, <code>docs/design/parity-index.md</code>. Regenerate-or-retire this file is
+      phase P3 in <code>docs/README.md</code>.
+    </div>
     <div class="header">
       <div class="header-row">
         <div class="pulse-dot"></div>
@@ -292,7 +301,7 @@
         <ul>
           <li>WireGuard P2P tunnels via wg syncconf</li>
           <li>Full mesh: every node connects to every other</li>
-          <li>100.64.0.0/10 CGNAT range for internal IPs</li>
+          <li>100.64.0.0/24 CGNAT range for internal IPs (254 peers)</li>
           <li>UDP :51820 on each Pi node</li>
           <li>10 Raspberry Pi nodes (Debian 13)</li>
         </ul>
@@ -338,13 +347,13 @@
           <li>shomescale_store_acls.py - ACL engine</li>
           <li>shomescale_rotation.py - KeyEngine</li>
           <li>shomescale_dns.py - DNS server</li>
-          <li>64 pytest tests (100% passing)</li>
+          <li>81 pytest tests (100% passing — see docs/testing.md)</li>
         </ul>
       </div>
     </div>
 
     <p class="footer">
-      shomescale v1.0 &bull; 12 modules &bull; 64 tests &bull; 10-node live deployment &bull; WireGuard + Python 3
+      shomescale v1.0 &bull; 12 modules &bull; 81 tests &bull; 10-node live deployment &bull; WireGuard + Python 3
     </p>
   </div>
 </body>

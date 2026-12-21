@@ -3,7 +3,8 @@
 - **Status:** Proposed
 - **Date:** 2026-12-20
 - **Deciders:** operator (Q3: mesh size target; lease retention), programmerpaul
-- **Cards:** `t_2c659c24` (S6, branch `feat/ha-epochs-leases-t_2c659c24`, 112 collected tests)
+- **Cards:** `t_2c659c24` (S6, branch `feat/ha-epochs-leases-t_2c659c24`, 112 collected tests);
+  `t_ee7697a8` (S6b) owns the lease allocator and the reserved-address register (ADR-0014)
 - **Depends on:** ADR-0001 (sequencing — S6 last), ADR-0003 (route manager)
 
 ## Context

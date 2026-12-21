@@ -2,6 +2,12 @@
 
 Status legend: ✅ Done | ⚠️ Partial | ❌ Not Started | 🔜 Next
 
+> **This file is `main`-only and is not the status of record.** It lists what is merged at
+> `main@de20b84`; thirteen unmerged branches and the S0 security gate are invisible to it. The status of
+> record is [`docs/roadmap.md`](docs/roadmap.md); decisions are in [`docs/adr/`](docs/adr/README.md); the
+> evidence for the caveats below is [`docs/audit/2026-12-20-baseline-audit.md`](docs/audit/2026-12-20-baseline-audit.md).
+> Test counts in this file are links — [`docs/testing.md`](docs/testing.md) is their only home.
+
 ## 📊 Core Infrastructure
 
 | Feature | Status | Notes |
@@ -12,7 +18,7 @@ Status legend: ✅ Done | ⚠️ Partial | ❌ Not Started | 🔜 Next
 | DNS resolution (`*.shomescale`) | ✅ | `dnsmasq` forwarding to server port 53 |
 | Web dashboard (`:8080`) | ✅ | Peer list, topology graph, ACL rules |
 | Key rotation & revocation | ✅ | Server-managed keypairs, gen counter, live update |
-| Test framework (pytest) | ✅ | 81 tests, unit + protocol + ACL + rotation + DNS + dashboard + integration + local mesh |
+| Test framework (pytest) | ✅ | 81 tests, unit + protocol + ACL + rotation + DNS + dashboard + integration + local mesh — see [docs/testing.md](docs/testing.md) |
 | CI (GitHub Actions) | ✅ | pytest matrix py3.9–3.13 + ruff/mypy baseline on push/PR |
 
 ## 🚧 Current Roadmap
@@ -50,4 +56,4 @@ Status legend: ✅ Done | ⚠️ Partial | ❌ Not Started | 🔜 Next
 | Web dashboard | 10 | ✅ Complete |
 | Integration | 5 | ✅ Complete |
 | Local mesh | 17 | ✅ Complete |
-| **Total** | **81** | ✅ **All passing** |
+| **Total** | **81** | ✅ **All passing** — command and date: [docs/testing.md §2](docs/testing.md) |

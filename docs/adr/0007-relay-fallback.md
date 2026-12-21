@@ -1,9 +1,10 @@
 # ADR-0007: Relay fallback — UDP port demultiplexing first, DERP-style TCP/443 later
 
-- **Status:** Proposed (skeleton — no card yet)
+- **Status:** Proposed (skeleton — the framing decision is in flight as `t_429aca04`)
 - **Date:** 2026-12-20
 - **Deciders:** operator (relay hosting), programmerpaul
-- **Cards:** **none yet** (S5 is design-only; see ADR-0001 follow-ups)
+- **Cards:** `t_429aca04` (S5-0 relay framing decision, running), `t_8cf58e0d` (S5a relay map + framed
+  protocol), `t_9c063ef1` (S5 data plane, gated after S5a and S5-0)
 - **Depends on:** ADR-0006 (path state), ADR-0002 (identity for tokens)
 
 ## Context
