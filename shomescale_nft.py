@@ -10,14 +10,19 @@ and the mandatory MSS clamp (T12).
 Skeleton order is exactly the design's §6.3 (any silent widening of a
 forward rule must show up as a golden-file diff):
 
+    tcp flags syn tcp option maxseg size set rt mtu  # T12, both directions
+                                                     # (`flags syn` matches
+                                                     #  SYN *and* SYN-ACK)
+                                                     # FIRST — SYN/SYN-ACK
+                                                     # packets are accepted
+                                                     # by the ct/prefix rules
+                                                     # below, so a clamp
+                                                     # after them is a no-op
     ct state established,related accept
     iifname "wg0" ip saddr != <mesh> drop          # T5 antispoof
     iifname "wg0" ip saddr @lan_<p>_src ip daddr <p> accept   # per-prefix
     iifname "wg0" drop                             # nothing else from tunnel
     iifname "<lan>" ip daddr <mesh> ct state new accept       # LAN->mesh
-    tcp flags syn tcp option maxseg size set rt mtu  # T12, both directions
-                                                     # (`flags syn` matches
-                                                     #  SYN *and* SYN-ACK)
 
 postrouting masquerade is rendered ONLY for prefixes with ``mode=nat``
 (``route`` mode ships no NAT and relies on a static route on LAN hosts).
@@ -82,6 +87,21 @@ def render_ruleset(prefixes, mesh_prefix="100.64.0.0/24", wg_if="wg0",
     lines += ["", "  chain forward {",
               '    type filter hook forward priority filter; policy drop;',
               "",
+              "    # T12 MSS clamp on both SYN directions (mandatory, §6.3). "
+              "MUST"]
+    lines += ["    # precede every accept rule: SYNs and SYN-ACKs of an "
+              "established"]
+    lines += ["    # flow hit ``ct state established`` / prefix accepts "
+              "first, so a"]
+    lines += ["    # clamp parked at the bottom of the chain never rewrites "
+              "anything."]
+    if clamp:
+        lines += ["    tcp flags syn tcp option maxseg size set rt mtu"]
+    else:
+        lines += ["    # MSS clamp DISABLED — black-hole test scaffolding "
+                  "only, never ship",
+                  "    # tcp flags syn tcp option maxseg size set rt mtu"]
+    lines += ["",
               "    ct state established,related accept",
               "",
               "    # T5 antispoof: only mesh sources may enter from the tunnel",
@@ -96,14 +116,6 @@ def render_ruleset(prefixes, mesh_prefix="100.64.0.0/24", wg_if="wg0",
     for lan in lan_ifaces:
         lines.append('    iifname "%s" ip daddr %s ct state new accept'
                      % (lan, mesh_prefix))
-    lines += [""]
-    if clamp:
-        lines += ["    # T12 MSS clamp on both directions (mandatory, §6.3)",
-                  "    tcp flags syn tcp option maxseg size set rt mtu"]
-    else:
-        lines += ["    # MSS clamp DISABLED — black-hole test scaffolding "
-                  "only, never ship",
-                  "    # tcp flags syn tcp option maxseg size set rt mtu"]
     lines += ["  }"]
 
     nat = [p for p in prefixes if p.get("mode") == "nat"]

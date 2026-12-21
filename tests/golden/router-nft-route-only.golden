@@ -20,6 +20,12 @@ table inet shomescale {
   chain forward {
     type filter hook forward priority filter; policy drop;
 
+    # T12 MSS clamp on both SYN directions (mandatory, §6.3). MUST
+    # precede every accept rule: SYNs and SYN-ACKs of an established
+    # flow hit ``ct state established`` / prefix accepts first, so a
+    # clamp parked at the bottom of the chain never rewrites anything.
+    tcp flags syn tcp option maxseg size set rt mtu
+
     ct state established,related accept
 
     # T5 antispoof: only mesh sources may enter from the tunnel
@@ -29,8 +35,5 @@ table inet shomescale {
 
     # LAN -> mesh (return traffic is handled by ct; this is for new flows)
     iifname "eth1" ip daddr 100.64.0.0/24 ct state new accept
-
-    # T12 MSS clamp on both directions (mandatory, §6.3)
-    tcp flags syn tcp option maxseg size set rt mtu
   }
 }

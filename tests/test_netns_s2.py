@@ -118,20 +118,29 @@ def send_raw(ns, src, dst):
     return rc == 0
 
 
+# Upload-counting sink: reads up to 1400 bytes (bounded wait), then
+# replies with the byte count it actually received. The count travels
+# back over a 1-byte reply so the CHECK never rides the constrained path.
 ECHO_SERVER = (
     "import socket,threading\n"
     "s=socket.socket(); s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)\n"
     "s.bind(('0.0.0.0',9999)); s.listen(4)\n"
     "print('ready',flush=True)\n"
+    "def handle(c):\n"
+    "    n=0\n"
+    "    try:\n"
+    "        c.settimeout(6)\n"
+    "        while n<1400:\n"
+    "            d=c.recv(4096)\n"
+    "            if not d: break\n"
+    "            n+=len(d)\n"
+    "    except Exception: pass\n"
+    "    try: c.sendall(str(n).encode())\n"
+    "    except Exception: pass\n"
+    "    c.close()\n"
     "while True:\n"
     "    c,_=s.accept()\n"
-    "    def handle(c=c):\n"
-    "        try:\n"
-    "            c.recv(16)\n"
-    "            c.sendall(b'X'*1400)\n"
-    "        except Exception: pass\n"
-    "        finally: c.close()\n"
-    "    threading.Thread(target=handle,daemon=True).start()\n"
+    "    threading.Thread(target=handle,args=(c,),daemon=True).start()\n"
 )
 
 
@@ -360,12 +369,41 @@ class TestL2SubnetRouting:
         assert "100.64.0.5 > 192.168.35.2" in seen
 
     def test_MSS_clamp_is_load_bearing(self, topo):
-        """AC: 1400-byte payload succeeds WITH the clamp and black-holes
-        without it, over a 1400-MTU forward route with PMTUD ICMP dropped."""
-        # router's route to the lan host gets a 1400 mtu (the constrained
-        # next hop); client wg0 route-mtu stays 1420 -> advertised MSS 1380.
+        """AC: a 1400-byte UPLOAD succeeds WITH the clamp and black-holes
+        without it, over 1400-MTU router data paths with PMTUD ICMP dropped.
+
+        Direction matters: an MSS clamp rewrites the advertisement that
+        caps the *peer's* sending. So the load-bearing flow is
+        client-SENDS: the client's send MSS = the server's SYN-ACK
+        advertisement, which is exactly what the clamp lowers. Both
+        router-side next hops are pinned to mtu 1400 — toward the LAN
+        host (uploaded segments must cross it) and toward the client
+        (the SYN-ACK path whose rt-mtu the clamp reads) — modelling one
+        narrow hop between router and client, ICMP black-holed (T12).
+
+          no clamp: client sends at min(server adv 1460, own wg route
+                  cap 1380) -> 1420B inner segments vs a 1400 next hop,
+                  DF set -> frag-needed dropped -> flow stalls at 0 B.
+          clamp   : SYN-ACK adv lowered to 1400-40=1360 -> segments are
+                  exactly 1400B -> cross the hop.
+
+        (The previous fixture constrained only the router's route TOWARD
+        the LAN while pumping server->client downloads — a direction
+        that never traverses that hop, so "unclamped black-holes" could
+        never happen on any kernel. QA defect D1, t_edc6cfde.)
+        """
+        run(CLI, ["route", "replace", "192.168.35.0/24", "via",
+                  "100.64.0.1", "dev", "wg0", "proto", "static"],
+            check=True)
         run(RTR, ["route", "add", "192.168.35.2/32", "dev", "l0", "mtu",
                   "1400"], check=True)
+        run(RTR, ["route", "replace", "100.64.0.5/32", "dev", "wg0", "mtu",
+                  "1400"], check=True)
+        # Determinism: DF must be set on data segments (kernel default;
+        # assert intent) and RFC 4821 black-hole probing must not mask the
+        # stall by falling back to a smaller MSS (kernel default 0).
+        run(CLI, ["sysctl", "-qw", "net.ipv4.ip_no_pmtu_disc=0"], check=True)
+        run(CLI, ["sysctl", "-qw", "net.ipv4.tcp_mtu_probing=0"], check=True)
         try:
             server = subprocess.Popen(
                 ["ip", "netns", "exec", LAN, sys.executable, "-c",
@@ -373,19 +411,15 @@ class TestL2SubnetRouting:
             assert server.stdout.readline().strip() == "ready"
             topo.servers.append(server)
 
-            def fetch_payload():
+            def upload_payload():
                 code = (
                     "import socket,sys\n"
                     "s=socket.create_connection((sys.argv[1],9999),timeout=4)\n"
-                    "s.sendall(b'P')\n"
-                    "got=b''\n"
+                    "s.settimeout(9)\n"
                     "try:\n"
-                    "    while len(got)<1400:\n"
-                    "        d=s.recv(4096)\n"
-                    "        if not d: break\n"
-                    "        got+=d\n"
+                    "    s.sendall(b'U'*1400)\n"
                     "except Exception: pass\n"
-                    "print(len(got))\n"
+                    "print(int(s.recv(64)))\n"
                 )
                 rc, out = run(CLI, [sys.executable, "-c", code,
                                     "192.168.35.2"])
@@ -395,18 +429,21 @@ class TestL2SubnetRouting:
                          "sources": ["100.64.0.5"], "lan_if": "l0"}]
             # --- with clamp (PMTUD black-holed; only the clamp saves TCP)
             install_rules(prefixes, clamp=True)
-            assert fetch_payload() == 1400, "1400B payload must succeed"
+            assert upload_payload() == 1400, "1400B upload must succeed"
             # --- same payload, clamp removed (renderer scaffolding flag),
             # PMTUD STILL black-holed: proves the clamp was load-bearing.
             install_rules(prefixes, clamp=False, block_pmtud=True)
-            got = fetch_payload()
-            assert got == 0, "payload must black-hole without the clamp"
+            got = upload_payload()
+            assert got == 0, ("upload must black-hole without the clamp, "
+                              "got %dB" % got)
             # --- clamp back -> recovered
             install_rules(prefixes, clamp=True)
-            assert fetch_payload() == 1400
+            assert upload_payload() == 1400
         finally:
-            run(RTR, ["route", "del", "192.168.35.2/32", "dev", "l0",
-                      "mtu", "1400"], check=False)
+            run(RTR, ["route", "del", "192.168.35.2/32", "dev", "l0"],
+                check=False)
+            run(RTR, ["route", "del", "100.64.0.5/32", "dev", "wg0"],
+                check=False)
             run(RTR, ["nft", "delete", "table", "inet", "s2t_nomtu"],
                 check=False)
 
