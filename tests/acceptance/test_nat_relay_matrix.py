@@ -16,6 +16,9 @@ contract from a failing run alone.
 
 import importlib
 import os
+import socket
+import struct
+import threading
 import time
 
 import pytest
@@ -102,7 +105,8 @@ def test_nat01_g9_relay_authz(case):
         elif case == "pair_bound_challenge":
             # allocation sealed to (client, peer, alloc-id): third-party dest
             # rejected even when the third party is itself registered.
-            server.register_key("client-A"); server.register_key("peer-B")
+            server.register_key("client-A")
+            server.register_key("peer-B")
             server.register_key("peer-C")
             alloc = server.allocate(client_key="client-A", peer_key="peer-B")
             chal = server.challenge_for(alloc)          # server-chosen nonce
@@ -111,14 +115,16 @@ def test_nat01_g9_relay_authz(case):
             assert server.send(alloc, dest_key="peer-C", payload=b"x") is not True, \
                 "pair-bound allocation forwarded to a third party (D11)"
         elif case == "per_source_rate_limit":
-            server.register_key("c"); server.register_key("p")
+            server.register_key("c")
+            server.register_key("p")
             alloc = server.allocate(client_key="c", peer_key="p")
             verdicts = [server.send(alloc, dest_key="p", payload=b"z",
                                     fast=True) for _ in range(10_000)]
             assert False in verdicts, \
                 "no per-source rate limit: 10k frames all accepted (D11 ServerInfo bucket)"
         elif case == "per_peer_queue_bound":
-            server.register_key("c"); server.register_key("p")
+            server.register_key("c")
+            server.register_key("p")
             alloc = server.allocate(client_key="c", peer_key="p")
             qlimit = getattr(mod, "PEER_QUEUE_BOUND", None)
             assert qlimit, "module exposes no PEER_QUEUE_BOUND (T8 queue bound)"
@@ -279,7 +285,8 @@ def test_nat05_peer_gone_removes_reverse_path():
     server.start()
     try:
         a, b = mod.RelayClient(server), mod.RelayClient(server)
-        a.connect("pk-a"); b.connect("pk-b")
+        a.connect("pk-a")
+        b.connect("pk-b")
         a.send("pk-b", b"hello")
         assert server.reverse_path_exists(pk_src="pk-b", pk_dst="pk-a") is True
         server.inject_peer_gone("pk-a")
@@ -298,11 +305,6 @@ NATCHECK_FIELDS = {"udp", "ipv4", "ipv6", "mapping_varies_by_dest",
 
 
 @pytest.mark.acceptance(id="NAT-06")
-@pytest.mark.xfail(strict=True, reason=(
-    "RED NAT-06 (S4c): netcheck-equivalent struct must emit udp, ipv4, ipv6, "
-    "mapping_varies_by_dest, port_mapping, hairpin, udp_blocked (R1 D6) and "
-    "be exposed via `shomescale diag` + report_path; control plane RECORDS it "
-    "but must not select path on self-report"))
 def test_nat06_netcheck_field_set(tmp_path):
     mod = _req(NATCHECK_MODULES, "NAT-06", "S4c t_1cbfe699",
                "R1 D6 netcheck field set")
@@ -310,7 +312,8 @@ def test_nat06_netcheck_field_set(tmp_path):
     try:
         for policy in ("eim", "eim"):  # >=2 responders of the SAME type
             r = f_stun.StunResponder(policy=policy)
-            r.start(); responders.append(r)
+            r.start()
+            responders.append(r)
         report = mod.netcheck(servers=[("127.0.0.1", r.port) for r in responders])
         missing = NATCHECK_FIELDS - set(report)
         assert not missing, "netcheck report missing fields: %s" % sorted(missing)
@@ -320,10 +323,6 @@ def test_nat06_netcheck_field_set(tmp_path):
 
 
 @pytest.mark.acceptance(id="NAT-06")
-@pytest.mark.xfail(strict=True, reason=(
-    "RED NAT-06 (S4c): EIM vs EDM classification from >=2 F3 responders; "
-    "control plane records the self-report but path selection must be driven "
-    "by handshake evidence, not the report (R1 D6)"))
 def test_nat06_eim_vs_edm_classification_from_two_responders():
     mod = _req(NATCHECK_MODULES, "NAT-06", "S4c t_1cbfe699",
                "R1 D6: mapping_varies_by_dest true for EDM")
@@ -345,10 +344,6 @@ def test_nat06_eim_vs_edm_classification_from_two_responders():
 # --------------------------------------------------------------------------
 # NAT-07 — PCP/NAT-PMP mapper + EPOCH/ANNOUNCE (S4c; R1 D7, RFC 6887 §8.5/§14)
 # --------------------------------------------------------------------------
-
-import socket
-import struct
-import threading
 
 
 class FakePcpGateway(threading.Thread):
@@ -376,17 +371,25 @@ class FakePcpGateway(threading.Thread):
                 continue
             except OSError:
                 break
-            if len(data) >= 48 and data[0] == 2 and data[1] & 0x80:  # v2 REQUEST, MAP opcode 1?
+            # S4c harness fix (t_1cbfe699): per RFC 6887 §7 the R bit
+            # (0x80) is set only in RESPONSES; a REQUEST's MAP opcode
+            # byte is 0x01 (bit 7 in a request is the optional S /
+            # short-lifetime bit), so the old `data[1] & 0x80` filter
+            # never matched a real MAP request and everything fell into
+            # the ANNOUNCE branch. The request's Client IP field is at
+            # offset 8 (Figure 2: ver(1) op(1) resv(2) lifetime(4)
+            # client-ip(16)), not 24. ANNOUNCE is opcode 0, not 8.
+            if len(data) >= 48 and data[0] == 2 and (data[1] & 0x7F) == 1:
                 ver, opcode = data[0], data[1]
                 lifetime = struct.unpack("!I", data[4:8])[0]
-                self.mappings[(addr, lifetime, bytes(data[24:40]))] = True
+                self.mappings[(addr, lifetime, bytes(data[8:24]))] = True
                 # ANSWER: v2, opcode|0x80, lifetime echo, epoch (RFC 6887 §19.2)
                 resp = struct.pack("!BBHIII", ver, opcode | 0x80, 0, lifetime,
                                    self.epoch, 0) + b"\x00" * 16 + b"\x00" * 16 + b"\x00" * 12
                 self.sock.sendto(resp, addr)
             else:
-                # ANNOUNCE poll (opcode 8) — answer with current epoch
-                resp = struct.pack("!BBHIII", 2, 8 | 0x80, 0, 0, self.epoch, 0) + b"\x00" * 44
+                # ANNOUNCE poll (opcode 0) — answer with current epoch
+                resp = struct.pack("!BBHIII", 2, 0 | 0x80, 0, 0, self.epoch, 0) + b"\x00" * 44
                 self.sock.sendto(resp, addr)
 
     def stop(self):
@@ -399,14 +402,10 @@ class FakePcpGateway(threading.Thread):
 
 
 @pytest.mark.acceptance(id="NAT-07")
-@pytest.mark.xfail(strict=True, reason=(
-    "RED NAT-07 (S4c): PCP (RFC 6887) then NAT-PMP (RFC 6886) mapper, plain "
-    "UDP to default gateway; 250 ms probe window, 10-min re-verification; "
-    "EPOCH change => re-create mapping; ANNOUNCE => router-reboot path; "
-    "UPnP default-OFF (R1 D7)"))
 def test_nat07_pcp_mapping_created_against_fake_gateway():
     mod = _req(PORTMAP_MODULES, "NAT-07", "S4c t_1cbfe699", "R1 D7 PCP mapper")
-    gw = FakePcpGateway(); gw.start()
+    gw = FakePcpGateway()
+    gw.start()
     try:
         m = mod.PortMapper(gateway="127.0.0.1:%d" % gw.port)
         m.map_internal(internal_port=51820, external_port=51820, lifetime=7200)
@@ -419,13 +418,11 @@ def test_nat07_pcp_mapping_created_against_fake_gateway():
 
 
 @pytest.mark.acceptance(id="NAT-07")
-@pytest.mark.xfail(strict=True, reason=(
-    "RED NAT-07 (S4c): PCP EPOCH change (router reboot) must re-create the "
-    "mapping without a DERP fallback (R1 D7/D12 row 'NAT mapping lost')"))
 def test_nat07_epoch_change_recreates_mapping():
     mod = _req(PORTMAP_MODULES, "NAT-07", "S4c t_1cbfe699",
                "R1 D7 EPOCH mismatch => re-create mapping")
-    gw = FakePcpGateway(); gw.start()
+    gw = FakePcpGateway()
+    gw.start()
     try:
         m = mod.PortMapper(gateway="127.0.0.1:%d" % gw.port)
         m.map_internal(internal_port=51820, external_port=51820, lifetime=7200)
@@ -453,8 +450,10 @@ def test_nat07_epoch_change_recreates_mapping():
 def test_nat08_both_edm_only_relay(netns_testbed):
     mod = _req(LADDER_MODULES, "NAT-08", "S4b t_64ade272",
                "R1 §2.6 pairwise outcome matrix")
-    a = f_stun.StunResponder(policy="edm"); b = f_stun.StunResponder(policy="edm", fixed_port=43000)
-    a.start(); b.start()
+    a = f_stun.StunResponder(policy="edm")
+    b = f_stun.StunResponder(policy="edm", fixed_port=43000)
+    a.start()
+    b.start()
     try:
         pair = mod.MeshPair(client_netcheck=lambda: {"mapping_varies_by_dest": True},
                             peer_netcheck=lambda: {"mapping_varies_by_dest": True},
@@ -464,7 +463,8 @@ def test_nat08_both_edm_only_relay(netns_testbed):
             "both-EDM pair reached %s — must be relay-only" % pair.state()
         assert pair.direct_handshakes() == 0
     finally:
-        a.stop(); b.stop()
+        a.stop()
+        b.stop()
 
 
 # --------------------------------------------------------------------------

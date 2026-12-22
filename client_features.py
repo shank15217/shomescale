@@ -97,6 +97,14 @@ def effective_feature_set(features, safe_mode=False):
         value = effective[key]
         if key == "exit":
             parts.append("exit=%s" % ("on" if exit_cfg.get("enabled") else "off"))
+        elif key == "port_mapping":
+            # comma-safe flattening (S4c): the string is a comma-separated
+            # contract; the nested dict must never reach the %r branch.
+            pm = value or {}
+            parts.append("port_mapping=%s" %
+                         ("on" if pm.get("enabled") else "off"))
+            parts.append("port_mapping_upnp=%s" %
+                         ("on" if pm.get("upnp") else "off"))
         elif isinstance(value, bool):
             parts.append("%s=%s" % (key, "on" if value else "off"))
         else:

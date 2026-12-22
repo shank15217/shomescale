@@ -33,6 +33,16 @@ ALLOWLIST = {
     "test_netns_s2.py": "bind() appears inside a quoted python -c script "
         "string executed INSIDE an isolated netns testbed (never a host "
         "listener); added on network-train stage D merge of S2",
+    "shomescale_portmap.py": "ephemeral UDP CLIENT sockets (bind port 0, "
+        "sendto-based, never listen()): PCP/NAT-PMP exchange with the "
+        "default gateway and SSDP M-SEARCH discovery; S4c t_1cbfe699",
+    "shomescale_netcheck.py": "bind((\"::\", 0)) is the IPv6-support PROBE "
+        "socket — ephemeral, closed immediately, never a listener; "
+        "S4c t_1cbfe699",
+    "test_netns_s4c_portmap.py": "PCP responder binds 0.0.0.0:5351 INSIDE "
+        "the isolated s4c_gw network namespace and is torn down with it "
+        "(never a host listener); same pattern as test_netns_s2.py; "
+        "S4c t_1cbfe699",
 }
 
 LOOPBACK_TOKENS = ("127.0.0.1", "localhost", "LOOPBACK", "::1")

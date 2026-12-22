@@ -62,7 +62,7 @@ def test_netcheck_report_table(name, nat, views, udp, ipv4, varies):
 
 def test_report_is_mapping_and_json_round_trip():
     report = nc.netcheck(servers=(), classify=_fake_classify("eim", {}))
-    d = dict(report)                      # Mapping protocol works
+    dict(report)                      # Mapping protocol works
     assert set(report) == set(nc.REPORT_FIELDS)
     assert report["mapping_varies_by_dest"] == report.mapping_varies_by_dest
     js = json.dumps(report.to_dict(), sort_keys=True)
