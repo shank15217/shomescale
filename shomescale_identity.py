@@ -495,6 +495,26 @@ class DeviceEngine:
             self._save()
             return dict(rec)
 
+    def set_lifecycle(self, device_id, key_expires_at=None,
+                      expiry_disabled=False, last_rotation=0, grace_until=0):
+        """Mirror the R2.5 key-lifecycle fields onto the device record.
+
+        These are NON-BINDING metadata: the record signature covers the
+        binding subset only (device_id/node_pub/device_pub/name/tags/
+        owner/not_before/not_after), so lifecycle churn never invalidates
+        the coordinator statement and never needs a re-bind.
+        """
+        with self.lock:
+            rec = self.records.get(device_id)
+            if rec is None:
+                return None
+            rec["key_expires_at"] = key_expires_at
+            rec["expiry_disabled"] = bool(expiry_disabled)
+            rec["last_rotation"] = last_rotation
+            rec["grace_until"] = grace_until
+            self._save()
+            return dict(rec)
+
     def retire(self, device_id, old_node_pub):
         """Record a REPLACED public node key as stale (bounded history).
 

@@ -32,7 +32,10 @@ PEER_ONLY = ("hello", "get_peers", "get_keys")
 # uuid, so it rides the DENIAL sweeps (all of them) and the gate
 # enumeration, while the bare-payload positive control keeps PEER_ONLY.
 PEER_GATED = PEER_ONLY + ("rotate",)
-ADMIN_ONLY = ("rotate_keys", "reload_acls", "get_status", "revoke", "unrevoke")
+ADMIN_ONLY = ("rotate_keys", "reload_acls", "get_status", "revoke",
+              "unrevoke",
+              # R2.5 lifecycle admin actions (both gated keys:rotate)
+              "extend_key", "set_expiry")
 ALL_PRIVILEGED = PEER_GATED + ADMIN_ONLY
 
 
@@ -42,7 +45,7 @@ def _extra(action, uuid):
         return {"port": 51820}
     if action in ("get_keys", "rotate"):
         return {"uuid": uuid}
-    if action in ("revoke", "unrevoke"):
+    if action in ("revoke", "unrevoke", "extend_key", "set_expiry"):
         return {"peer": "someone"}
     return {}
 
@@ -89,6 +92,9 @@ class TestActionEnumeration(SweepTestBase):
         self.assertEqual(auth.ADMIN_ACTIONS["rotate_keys"], auth.SCOPE_KEYS_ROTATE)
         self.assertEqual(auth.ADMIN_ACTIONS["reload_acls"], auth.SCOPE_ACLS_RELOAD)
         self.assertEqual(auth.ADMIN_ACTIONS["get_status"], auth.SCOPE_STATUS_READ)
+        # R2.5 lifecycle actions ride the keys:rotate scope.
+        self.assertEqual(auth.ADMIN_ACTIONS["extend_key"], auth.SCOPE_KEYS_ROTATE)
+        self.assertEqual(auth.ADMIN_ACTIONS["set_expiry"], auth.SCOPE_KEYS_ROTATE)
 
 
 class TestAnonymousSweep(SweepTestBase):

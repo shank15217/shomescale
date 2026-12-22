@@ -34,8 +34,10 @@ import logging
 import os
 import threading
 import time
+from typing import Callable, Optional
 
 import shared
+import shomescale_lifecycle as lifecycle
 
 logger = logging.getLogger("shomescale-rotation")
 
@@ -73,10 +75,11 @@ class KeyEngine:
     transiently for legacy registration/rotation handouts.
     """
 
-    def __init__(self, base_dir="."):
+    def __init__(self, base_dir=".", clock: Optional[Callable[[], float]] = None):
         self.lock = threading.Lock()
-        self.keystore = {}     # uid -> public entry (privkey never stored)
-        self.escrow = {}       # uid -> privkey_b64 (legacy quarantine only)
+        self.clock: Callable[[], float] = clock or time.time
+        self.keystore: dict[str, dict] = {}  # uid -> public entry (no privkey)
+        self.escrow: dict[str, str] = {}     # uid -> privkey_b64 (quarantine)
         self.store_file = os.path.join(base_dir, PUBKEYS_FILE)
         self.escrow_file = os.path.join(base_dir, ESCROW_FILE)
         self.legacy_file = os.path.join(base_dir, KEYSTORE_FILE)
@@ -165,48 +168,89 @@ class KeyEngine:
             except OSError:
                 pass
 
+    # -- expiry policy (R2.5) --
+
+    def _apply_expiry_policy(self, entry, key_expiry_days=None, tagged=False):
+        """Stamp expires_at/expiry_disabled/expiry_days from the
+        INJECTED clock. Entries never carry private material; these
+        fields are public lifecycle metadata."""
+        expires_at, disabled, days = lifecycle.resolve_expiry(
+            key_expiry_days, tagged, self.clock())
+        entry["expires_at"] = expires_at
+        entry["expiry_disabled"] = disabled
+        entry["expiry_days"] = days
+
     # -- registration paths --
 
-    def add_client_pubkey(self, peer_uuid, pubkey, revoked=False):
+    def add_client_pubkey(self, peer_uuid, pubkey, revoked=False,
+                          key_expiry_days=None, tagged=False):
         """Record a CLIENT-generated node public key (v2 path).
 
         No private material is created or accepted here - by design the
         server cannot add a client private key to its own store.
+        Raises ValueError for an out-of-range key_expiry_days (caller
+        maps it to a protocol bad_request BEFORE any state is written).
         """
+        # Validate BEFORE touching state.
+        probe = {}
+        self._apply_expiry_policy(probe, key_expiry_days, tagged)
         with self.lock:
             self.keystore[peer_uuid] = {
                 "pubkey": pubkey,
                 "key_generation": 1,
-                "last_rotated_at": time.time(),
+                "last_rotated_at": self.clock(),
                 "revoked": revoked,
                 "provenance": PROV_CLIENT,
             }
+            entry = self.keystore[peer_uuid]
+            entry["expires_at"] = probe["expires_at"]
+            entry["expiry_disabled"] = probe["expiry_disabled"]
+            entry["expiry_days"] = probe["expiry_days"]
             self.escrow.pop(peer_uuid, None)
             self._save()
             return pubkey
 
-    def create_keypair(self, peer_uuid):
+    def create_keypair(self, peer_uuid, key_expiry_days=None, tagged=False):
         """LEGACY register only: mint a keypair and quarantine its priv.
 
         Kept for the dual-accept window (old clients have no local key).
         The private key is returned once to the registering peer and
         parked in escrow.json until that peer migrates to a
-        client-generated node key or is revoked.
+        client-generated node key or is revoked. Raises ValueError for
+        out-of-range key_expiry_days BEFORE any state is written.
         """
+        probe = {}
+        self._apply_expiry_policy(probe, key_expiry_days, tagged)
         with self.lock:
             privkey, pubkey = generate_keypair()
             self.keystore[peer_uuid] = {
                 "pubkey": pubkey,
                 "key_generation": 1,
-                "last_rotated_at": time.time(),
+                "last_rotated_at": self.clock(),
                 "revoked": False,
                 "provenance": PROV_ESCROW,
+                "expires_at": probe["expires_at"],
+                "expiry_disabled": probe["expiry_disabled"],
+                "expiry_days": probe["expiry_days"],
             }
             self.escrow[peer_uuid] = privkey
             self._save()
             return privkey, pubkey
 
     # -- rotation --
+
+    def _stamp_rotation(self, entry):
+        """Common bookkeeping after any successful rotation (R2.5):
+        a rotated key gets a FRESH lifetime from the device's stored
+        policy, and the replaced key's grace window is made explicit.
+        Caller must hold self.lock."""
+        from shomescale_auth import AUTH_GRACE_SECONDS
+        now = self.clock()
+        entry["last_rotated_at"] = now
+        entry["grace_until"] = now + AUTH_GRACE_SECONDS
+        if not entry.get("expiry_disabled"):
+            days = entry.get("expiry_days") or lifecycle.KEY_EXPIRY_DEFAULT_DAYS
+            entry["expires_at"] = now + days * lifecycle.DAY_SECONDS
 
     def rotate(self, peer_uuid):
         """Rotate a LEGACY escrowed peer server-side. Returns
@@ -226,6 +270,9 @@ class KeyEngine:
             if entry.get("provenance", PROV_ESCROW) != PROV_ESCROW or \
                     peer_uuid not in self.escrow:
                 # Client-owned key: force client-driven rotation instead.
+                # NO grace window here: the key itself did not change,
+                # only the demanded generation (the old key keeps working
+                # until the client proves the new one).
                 entry["needs_rotation"] = True
                 entry["key_generation"] = entry.get("key_generation", 1) + 1
                 self._save()
@@ -234,7 +281,7 @@ class KeyEngine:
             privkey, pubkey = generate_keypair()
             entry["pubkey"] = pubkey
             entry["key_generation"] = entry.get("key_generation", 1) + 1
-            entry["last_rotated_at"] = time.time()
+            self._stamp_rotation(entry)
             self.escrow[peer_uuid] = privkey
             self._save()
             return privkey, pubkey, entry["key_generation"]
@@ -275,9 +322,11 @@ class KeyEngine:
             entry["prev_pubkey"] = prev
             entry["pubkey"] = new_pubkey
             entry["key_generation"] = entry.get("key_generation", 1) + 1
-            entry["last_rotated_at"] = time.time()
             entry["provenance"] = PROV_CLIENT
             entry.pop("needs_rotation", None)
+            # R2.5: a proven client rotation is also the RE-AUTH for an
+            # expired key - the fresh key carries a fresh lifetime.
+            self._stamp_rotation(entry)
             had_escrow = self.escrow.pop(peer_uuid, None) is not None
             self._save()
             if had_escrow:
@@ -325,6 +374,76 @@ class KeyEngine:
         with self.lock:
             entry = self.keystore.get(peer_uuid) or {}
             return entry.get("provenance", PROV_ESCROW)
+
+    # -- key expiry / lifecycle (R2.5) --
+
+    def is_expired(self, peer_uuid) -> bool:
+        """Expiry verdict against the INJECTED clock (+skew tolerance).
+        Unknown peers and entries predating R2.5 (no expires_at) are
+        NOT expired; expiry begins at the next rotation."""
+        with self.lock:
+            entry = self.keystore.get(peer_uuid)
+            return lifecycle.entry_expired(entry, self.clock())
+
+    def expiry_info(self, peer_uuid):
+        """(expires_at|None, expiry_disabled, last_rotated_at,
+        grace_until) for a peer; all-None tuple when unknown."""
+        with self.lock:
+            entry = self.keystore.get(peer_uuid)
+            if entry is None:
+                return None, None, 0, 0
+            return (entry.get("expires_at"),
+                    bool(entry.get("expiry_disabled")),
+                    entry.get("last_rotated_at", 0),
+                    entry.get("grace_until", 0))
+
+    def extend(self, peer_uuid, minutes=lifecycle.EXTEND_DEFAULT_MINUTES):
+        """Admin rescue: push the expiry out by `minutes` from
+        max(now, current expires_at). Works on expired keys (that is the
+        point: the stranded device comes back without re-enrollment).
+        Returns the new expires_at, or None when unknown or when expiry
+        is disabled (nothing to extend)."""
+        minutes = lifecycle.is_valid_extend_minutes(minutes)
+        with self.lock:
+            entry = self.keystore.get(peer_uuid)
+            if entry is None or entry.get("expiry_disabled"):
+                return None
+            base = max(entry.get("expires_at") or self.clock(), self.clock())
+            entry["expires_at"] = base + minutes * 60
+            self._save()
+            return entry["expires_at"]
+
+    def set_expiry(self, peer_uuid, days=None, disable=None):
+        """Per-device expiry policy change.
+
+        days=1..180  -> expires_at = now + days, policy stored for
+                        future rotations;
+        disable=True -> expiry disabled (tagged-infrastructure default);
+        disable=False -> re-apply the stored/default policy now.
+
+        Returns (expires_at, expiry_disabled) or None when unknown.
+        Raises ValueError for out-of-range days.
+        """
+        if days is not None:
+            days = lifecycle.validate_expiry_days(days)
+        with self.lock:
+            entry = self.keystore.get(peer_uuid)
+            if entry is None:
+                return None
+            if days is not None:
+                entry["expiry_days"] = days
+                entry["expiry_disabled"] = False
+                entry["expires_at"] = self.clock() + days * lifecycle.DAY_SECONDS
+            elif disable is True:
+                entry["expiry_disabled"] = True
+                entry["expires_at"] = None
+            elif disable is False:
+                entry["expiry_disabled"] = False
+                days = entry.get("expiry_days") or lifecycle.KEY_EXPIRY_DEFAULT_DAYS
+                entry["expiry_days"] = days
+                entry["expires_at"] = self.clock() + days * lifecycle.DAY_SECONDS
+            self._save()
+            return entry.get("expires_at"), bool(entry.get("expiry_disabled"))
 
     # -- revocation --
 

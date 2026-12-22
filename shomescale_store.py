@@ -10,19 +10,30 @@ import uuid
 
 import shared
 import shomescale_identity as ident
+import shomescale_lifecycle as lifecycle
 from shomescale_store_acls import AclEngine
 from shomescale_rotation import KeyEngine, PROV_ESCROW
 
 logger = logging.getLogger("shomescale-store")
+
+STORE_STATE_FILE = "store_state.json"
+
 
 class PeersStore:
     """Thread-safe peers registry backed by a JSON file.
 
     v2 identity (R2.2): the durable subject is the DEVICE. A v2 peer is
     keyed by ``device_id = base32(sha256(device_pub)[:16])`` and the
-    entry carries ``uuid`` (alias of device_id), ``device_id`` and
-    ``device_pub``. The pubkey field is the peer's CLIENT-generated node
-    key; the server never holds the matching private key.
+    entry carries ``uuid`` (alias of device_id) and ``device_pub``. The
+    pubkey field is the peer's CLIENT-generated node key; the server
+    never holds the matching private key.
+
+    Key lifecycle (R2.5): every key carries an optional ``expires_at``
+    (see shomescale_lifecycle). Enforcement is "empty netmap + peer-side
+    drop", propagated by ONE ``config_epoch`` bump per transition:
+    an expired node receives an empty peer list and cannot fetch key
+    material, and every OTHER peer's next map omits it. The server clock
+    is injectable via ``set_clock`` (tests/HA never sleep on wall time).
 
     Legacy keys are still uuid4 strings; those peers carry
     ``legacy_escrow: True`` while the server holds their private key in
@@ -37,6 +48,9 @@ class PeersStore:
       and for the case where a keystore entry is rebuilt from peers.json.
     - All credential / peer-distribution paths (get_peers, get_peer_keys,
       register, hello, DNS records) enforce revocation.
+    - Revocation-by-expiry is DISTINCT from revocation (KEY-06): an
+      expired peer keeps its record and re-authenticates by rotating;
+      a revoked peer's credentials are destroyed.
     """
 
     def __init__(self, peers_file, acls_file=None):
@@ -47,12 +61,19 @@ class PeersStore:
         self.name_index = {}
         self.ip_counter = 1
         self.start_time = time.time()
+        self.clock = time.time          # injectable via set_clock (F6)
         self.acls = AclEngine(acls_file)
         self.keys = KeyEngine(base_dir)
         self.signer = ident.ServerSigningKey(
             os.path.join(base_dir, ident.SERVER_IDENTITY_FILE))
         self.devices = ident.DeviceEngine(
             os.path.join(base_dir, ident.DEVICES_FILE), self.signer)
+        self._state_file = os.path.join(base_dir, STORE_STATE_FILE)
+        self.config_epoch = 0           # monotonic netmap/ACL epoch (S6)
+        self._load_state()
+        self.audit = lifecycle.AuditLog(
+            os.path.join(base_dir, lifecycle.AUDIT_FILE),
+            clock=lambda: self.clock())
 
         # Validated internal-IP pool derived from shared constants.
         self._net = ipaddress.ip_network(
@@ -64,6 +85,89 @@ class PeersStore:
         self._max_octet = int(str(_hosts[-1]).rsplit(".", 1)[1])
 
         self._load()
+
+    # -- lifecycle plumbing (R2.5) --
+
+    def set_clock(self, clock):
+        """Inject the clock used by ALL lifecycle decisions (store,
+        KeyEngine and audit log). QA/HA fixtures never sleep on the
+        system clock (F6 FakeClock contract)."""
+        self.clock = clock
+        self.keys.clock = clock
+
+    def _load_state(self):
+        if os.path.exists(self._state_file):
+            try:
+                with open(self._state_file) as f:
+                    data = json.load(f)
+                self.config_epoch = int(data.get("config_epoch", 0))
+            except Exception:
+                self.config_epoch = 0
+
+    def _bump_epoch_unlocked(self):
+        """Advance the netmap epoch and persist it IMMEDIATELY (a crash
+        must not rewind it: peers cached an epoch-N map)."""
+        self.config_epoch += 1
+        shared.write_private_json(self._state_file,
+                                  {"config_epoch": self.config_epoch})
+        return self.config_epoch
+
+    def _is_expired_unlocked(self, uid) -> bool:
+        """Expiry verdict for a KNOWN uid (never for revoked ones:
+        revocation is the stricter, separate state)."""
+        if uid is None or uid not in self.peers:
+            return False
+        if self._is_revoked_unlocked(uid):
+            return False
+        return self.keys.is_expired(uid)
+
+    def is_key_expired(self, uid) -> bool:
+        with self.lock:
+            return self._is_expired_unlocked(uid)
+
+    def _enforce_expiry_unlocked(self):
+        """Detect valid->expired transitions, flag them, audit
+        node_key_expired and bump the epoch ONCE per transition. The
+        reverse transition (extend / proven rotation) is applied
+        directly by extend_key/rotate_node, which audit themselves.
+        Caller must hold self.lock."""
+        transitions = 0
+        for uid, info in self.peers.items():
+            expired = self._is_expired_unlocked(uid)
+            if expired and not info.get("key_expired"):
+                info["key_expired"] = True
+                transitions += 1
+                self.audit.emit(lifecycle.EVENT_EXPIRED, device_id=uid,
+                                name=info.get("name"),
+                                expires_at=info.get("key_expires_at"))
+                logger.warning("Node key EXPIRED for %s (%s): netmap "
+                               "emptied, peers drop it on next map",
+                               info.get("name"), uid)
+        if transitions:
+            self._bump_epoch_unlocked()
+        return transitions
+
+    def enforce_expiry(self):
+        with self.lock:
+            return self._enforce_expiry_unlocked()
+
+    def _sync_lifecycle_unlocked(self, uid):
+        """Mirror lifecycle fields pubkeys -> peers entry -> device
+        record so every surface (dashboard, status, signed record) tells
+        the same story. Caller must hold self.lock."""
+        expires_at, disabled, rotated_at, grace_until = \
+            self.keys.expiry_info(uid)
+        info = self.peers.get(uid)
+        if info is not None:
+            info["key_expires_at"] = expires_at
+            info["expiry_disabled"] = disabled
+            info["last_rotation"] = rotated_at
+            info["key_expired"] = self._is_expired_unlocked(uid)
+        device_id = (info or {}).get("device_id") or uid
+        self.devices.set_lifecycle(device_id, key_expires_at=expires_at,
+                                   expiry_disabled=disabled,
+                                   last_rotation=rotated_at,
+                                   grace_until=grace_until)
 
     def _load(self):
         if os.path.exists(self.peers_file):
@@ -234,6 +338,10 @@ class PeersStore:
             self.keys.revoke(uid)
             self.peers[uid]["revoked"] = True
             self.peers[uid]["online"] = False
+            self.peers[uid]["key_expired"] = False
+            self.audit.emit("peer_revoked", device_id=uid,
+                            name=self.peers[uid].get("name"))
+            self._bump_epoch_unlocked()
             self._save_unlocked()
             logger.info("Peer revoked: %s (%s)", self.peers[uid].get("name"), uid)
             return True, {
@@ -270,6 +378,9 @@ class PeersStore:
                 return False, {"status": "error", "msg": "Unknown name or uuid"}
             self.keys.clear_revocation(uid)
             self.peers[uid]["revoked"] = False
+            self.audit.emit("peer_unrevoked", device_id=uid,
+                            name=self.peers[uid].get("name"))
+            self._bump_epoch_unlocked()
             self._save_unlocked()
             logger.info("Revocation lifted: %s (%s)", self.peers[uid].get("name"), uid)
             return True, {
@@ -282,14 +393,100 @@ class PeersStore:
                 # re-enroll the node manually.
                 "recovery": "manual",
             }
+    # -- key lifecycle admin operations (R2.5) --
+
+    def extend_key(self, name_or_uuid,
+                   minutes=lifecycle.EXTEND_DEFAULT_MINUTES):
+        """Admin rescue for a stranded/expired device: push the node-key
+        expiry out by `minutes` (default 30). Restores connectivity
+        without touching key material; emits node_key_extended and bumps
+        the epoch once so peers re-include the device on their next map.
+        """
+        try:
+            minutes = lifecycle.is_valid_extend_minutes(minutes)
+        except ValueError as e:
+            return False, {"status": "error", "code": "bad_request",
+                           "msg": str(e)}
+        with self.lock:
+            uid = self._resolve_uid_unlocked(name_or_uuid)
+            if uid is None:
+                return False, {"status": "error",
+                               "msg": "Unknown name or uuid"}
+            try:
+                new_expires = self.keys.extend(uid, minutes=minutes)
+            except ValueError as e:
+                return False, {"status": "error", "code": "bad_request",
+                               "msg": str(e)}
+            if new_expires is None:
+                return False, {"status": "error", "code": "not_applicable",
+                               "msg": "unknown peer, or expiry is disabled "
+                                      "for this device (nothing to extend)"}
+            was_expired = bool(self.peers[uid].get("key_expired"))
+            self._sync_lifecycle_unlocked(uid)
+            self.audit.emit(lifecycle.EVENT_EXTENDED, device_id=uid,
+                            name=self.peers[uid].get("name"),
+                            minutes=minutes, expires_at=new_expires,
+                            was_expired=was_expired)
+            if was_expired:
+                self._bump_epoch_unlocked()
+            self._save_unlocked()
+            return True, {"status": "ok", "uuid": uid,
+                          "name": self.peers[uid].get("name"),
+                          "key_expires_at": new_expires,
+                          "extended_minutes": minutes,
+                          "config_epoch": self.config_epoch}
+
+    def set_key_expiry(self, name_or_uuid, days=None, disable=None):
+        """Per-device expiry policy: `days` (1..180), or
+        `disable=True/False`. Disabling emits expiry_disabled; any
+        change that un-expiring a device bumps the epoch once.
+        """
+        with self.lock:
+            uid = self._resolve_uid_unlocked(name_or_uuid)
+            if uid is None:
+                return False, {"status": "error",
+                               "msg": "Unknown name or uuid"}
+            try:
+                res = self.keys.set_expiry(uid, days=days, disable=disable)
+            except ValueError as e:
+                return False, {"status": "error", "code": "bad_request",
+                               "msg": str(e)}
+            if res is None:
+                return False, {"status": "error", "msg": "Unknown peer"}
+            expires_at, disabled = res
+            was_expired = bool(self.peers[uid].get("key_expired"))
+            self._sync_lifecycle_unlocked(uid)
+            if disabled:
+                self.audit.emit(lifecycle.EVENT_EXPIRY_DISABLED,
+                                device_id=uid,
+                                name=self.peers[uid].get("name"),
+                                reason="admin")
+            else:
+                self.audit.emit(lifecycle.EVENT_EXTENDED, device_id=uid,
+                                name=self.peers[uid].get("name"),
+                                key_expires_at=expires_at,
+                                reason="policy-set")
+            if was_expired and not self._is_expired_unlocked(uid):
+                self._bump_epoch_unlocked()
+            self._save_unlocked()
+            return True, {"status": "ok", "uuid": uid,
+                          "name": self.peers[uid].get("name"),
+                          "key_expires_at": expires_at,
+                          "expiry_disabled": disabled,
+                          "config_epoch": self.config_epoch}
+
     # -- public, lock-protected methods --
 
-    def register(self, name, pubkey, endpoint, local_endpoint=None):
+    def register(self, name, pubkey, endpoint, local_endpoint=None,
+                 key_expiry_days=None):
         """Register a new peer - server generates the keypair.
 
         Args:
             endpoint: the public/NAT'd endpoint seen by the server.
             local_endpoint: the LAN endpoint reported by the client (optional).
+            key_expiry_days: optional per-device node-key lifetime
+                (1..180); default 180 (R2.5). Out-of-range rejects
+                registration (bad_request) with no state written.
 
         Both endpoints are re-validated HERE (defense in depth behind the
         server trust boundary): these strings are distributed to every peer
@@ -305,6 +502,12 @@ class PeersStore:
             if local_endpoint is None:
                 return False, {"status": "error",
                                "msg": "local_endpoint must be IPv4:port"}
+        if key_expiry_days is not None:
+            try:
+                lifecycle.validate_expiry_days(key_expiry_days)
+            except ValueError as e:
+                return False, {"status": "error", "code": "bad_request",
+                               "msg": str(e)}
         with self.lock:
             existing_uid = self.name_index.get(name)
             if existing_uid is not None and self._is_revoked_unlocked(existing_uid):
@@ -320,8 +523,13 @@ class PeersStore:
                     "status": "error",
                     "msg": "Internal IP pool exhausted",
                 }
-            privkey, pubkey = self.keys.create_keypair(node_uuid)
-            now = time.time()
+            try:
+                privkey, pubkey = self.keys.create_keypair(
+                    node_uuid, key_expiry_days=key_expiry_days)
+            except ValueError as e:
+                return False, {"status": "error", "code": "bad_request",
+                               "msg": str(e)}
+            now = self.clock()
             self.peers[node_uuid] = {
                 "name": name,
                 "uuid": node_uuid,
@@ -341,6 +549,7 @@ class PeersStore:
                 "legacy_escrow": True,
             }
             self.name_index[name] = node_uuid
+            self._sync_lifecycle_unlocked(node_uuid)
             self._save_unlocked()
 
         return True, {
@@ -354,7 +563,7 @@ class PeersStore:
 
     def register_v2(self, name, device_pub, node_pub, endpoint,
                     local_endpoint=None, enroll_msg=None, device_sig=None,
-                    tags=None, owner=""):
+                    tags=None, owner="", key_expiry_days=None):
         """Enroll a v2 device. PUBLIC halves only - never a private key.
 
         The client proves possession of its device key with an Ed25519
@@ -362,6 +571,16 @@ class PeersStore:
         is device_id (also returned as ``uuid`` for compatibility), so
         later node-key rotations keep this peer's identity, IP and ACL
         position.
+
+        Key expiry (R2.5): the new node key gets ``key_expiry_days``
+        (1..180) from the injected clock, default 180; TAGGED devices
+        get expiry DISABLED unless ``key_expiry_days`` is passed
+        explicitly (override). A device whose key is currently EXPIRED
+        may NOT recover it through re-enroll: an enroll proves only the
+        device key, so allowing it would turn every expired node's
+        forgotten node.key into a bypass. The sanctioned paths are a
+        client-driven ``rotate`` (proves BOTH keys, for a reachable
+        device) or an admin ``extend`` (README KEY-LIFECYCLE runbook).
 
         Re-enroll: an existing peer presenting the SAME device key may
         refresh a lost node key (keeps IP/name); a different device key
@@ -382,6 +601,12 @@ class PeersStore:
         except Exception as e:  # AuthError carries the protocol code
             code = getattr(e, "code", "bad_key")
             return False, {"status": "error", "code": code, "msg": str(e)}
+        if key_expiry_days is not None:
+            try:
+                lifecycle.validate_expiry_days(key_expiry_days)
+            except ValueError as e:
+                return False, {"status": "error", "code": "bad_request",
+                               "msg": str(e)}
         if enroll_msg is None or device_sig is None:
             return False, {"status": "error", "code": "auth_required",
                            "msg": "v2 register requires a device-key "
@@ -422,6 +647,16 @@ class PeersStore:
                     return False, {"status": "error", "code": "stale_binding",
                                    "msg": "offered node key is older than "
                                           "the recorded binding"}
+                # R2.5 survival rule: an EXPIRED key is not recoverable
+                # through re-enroll (enroll proves only the device key).
+                # Rotate (both keys) or admin extend are the sanctioned
+                # paths; see docs/KEY-LIFECYCLE.md.
+                if self._is_expired_unlocked(device_id):
+                    return False, {"status": "error", "code": "key_expired",
+                                   "key_expired": True,
+                                   "msg": "node key expired; drive a "
+                                          "proven rotate or ask an admin "
+                                          "to extend this device"}
                 res = self.keys.apply_client_rotation(device_id, node_pub)
                 if res is None:
                     return False, {"status": "error", "msg": "Key store "
@@ -430,6 +665,11 @@ class PeersStore:
                 self.devices.bind(device_id, device_id, device_pub, node_pub,
                                   name, tags=tags, owner=owner)
                 self.devices.retire(device_id, res[2])
+                self._sync_lifecycle_unlocked(device_id)
+                self.audit.emit(lifecycle.EVENT_ROTATED, device_id=device_id,
+                                name=name, key_generation=res[1],
+                                path="enroll-recovery")
+                self._bump_epoch_unlocked()
                 self._save_unlocked()
                 rec = self.devices.get(device_id) or {}
                 return True, {
@@ -450,8 +690,15 @@ class PeersStore:
             if internal_ip is None:
                 return False, {"status": "error",
                                "msg": "Internal IP pool exhausted"}
-            now = time.time()
-            self.keys.add_client_pubkey(device_id, node_pub)
+            now = self.clock()
+            tagged = bool(tags)
+            try:
+                self.keys.add_client_pubkey(device_id, node_pub,
+                                            key_expiry_days=key_expiry_days,
+                                            tagged=tagged)
+            except ValueError as e:
+                return False, {"status": "error", "code": "bad_request",
+                               "msg": str(e)}
             self.peers[device_id] = {
                 "name": name,
                 "uuid": device_id,          # alias of device_id (compat)
@@ -472,6 +719,14 @@ class PeersStore:
             self.name_index[name] = device_id
             rec = self.devices.bind(device_id, device_id, device_pub,
                                     node_pub, name, tags=tags, owner=owner)
+            self._sync_lifecycle_unlocked(device_id)
+            if self.peers[device_id].get("expiry_disabled"):
+                # Tagged devices default to expiry-disabled (R2.5): the
+                # event makes the auto-decision auditable.
+                self.audit.emit(lifecycle.EVENT_EXPIRY_DISABLED,
+                                device_id=device_id, name=name,
+                                reason="tagged-default" if tagged and
+                                key_expiry_days is None else "policy")
             self._save_unlocked()
 
         return True, {
@@ -579,6 +834,16 @@ class PeersStore:
             info["device_id"] = device_id
             info["device_pub"] = trusted_device_pub
             self.devices.retire(device_id, prev_pub)
+            # R2.5: a proven rotation IS the re-auth for an expired key
+            # (the fresh key carries a fresh lifetime, stamped by
+            # KeyEngine). Clear the expiry flag, mirror the lifecycle,
+            # audit and bump the epoch ONCE so peers refresh immediately.
+            info["key_expired"] = False
+            self._sync_lifecycle_unlocked(uid)
+            self.audit.emit(lifecycle.EVENT_ROTATED, device_id=device_id,
+                            name=info["name"], key_generation=gen,
+                            path="rotate")
+            self._bump_epoch_unlocked()
             self._save_unlocked()
 
         return True, {
@@ -612,6 +877,11 @@ class PeersStore:
                 privkey, pubkey, gen = self.keys.rotate(uid)
                 if privkey:
                     info["pubkey"] = pubkey
+                    info["key_expired"] = False
+                    self._sync_lifecycle_unlocked(uid)
+                    self.audit.emit(lifecycle.EVENT_ROTATED, device_id=uid,
+                                    name=info["name"], key_generation=gen,
+                                    path="admin-rotate")
                     rotated.append({
                         "uuid": uid,
                         "name": info["name"],
@@ -619,6 +889,8 @@ class PeersStore:
                         "key_generation": gen,
                         "privkey": privkey,
                     })
+            if rotated:
+                self._bump_epoch_unlocked()
             self._save_unlocked()
             logger.info("Rotated keys for %d peers", len(rotated))
         return rotated
@@ -646,6 +918,7 @@ class PeersStore:
                 return False, {"status": "error",
                                "msg": "local_endpoint must be IPv4:port"}
         with self.lock:
+            self._enforce_expiry_unlocked()
             uid = self.peers.get(name_or_uuid, {}).get("uuid")
             if uid is None:
                 uid = self.name_index.get(name_or_uuid)
@@ -660,10 +933,23 @@ class PeersStore:
                     "uuid": uid,
                 }
 
+            if self._is_expired_unlocked(uid):
+                # R2.5: an expired key may not heartbeat (it is out of
+                # the mesh). NOT a revocation: the daemon keeps its key
+                # files and must drive a proven rotate to re-auth.
+                return False, {
+                    "status": "error",
+                    "code": "key_expired",
+                    "key_expired": True,
+                    "msg": "node key expired; drive a client-side rotate "
+                           "to re-authenticate (or ask an admin to extend)",
+                    "uuid": uid,
+                }
+
             self.peers[uid]["endpoint"] = endpoint
             if local_endpoint is not None:
                 self.peers[uid]["local_endpoint"] = local_endpoint
-            self.peers[uid]["last_hello"] = time.time()
+            self.peers[uid]["last_hello"] = self.clock()
             self.peers[uid]["online"] = True
             self._save_unlocked()
 
@@ -685,6 +971,7 @@ class PeersStore:
         protocol.
         """
         with self.lock:
+            self._enforce_expiry_unlocked()
             # Resolve identity -> (uuid, canonical name)
             resolved_uuid = None
             resolved_name = None
@@ -707,11 +994,20 @@ class PeersStore:
                                resolved_name)
                 return None
 
+            if resolved_uuid and self._is_expired_unlocked(resolved_uuid):
+                # R2.5 revocation-by-expiry: the expired node's netmap is
+                # EMPTY (not a filtered subset, not an error): its peers
+                # vanish from its map, and its own key leaves theirs.
+                # KEY-04 contract: [] and never None (None = revoked).
+                return []
+
             if all_peers:
                 candidates = []
                 for uid, info in self.peers.items():
                     if not info["online"]:
                         continue
+                    if self._is_expired_unlocked(uid):
+                        continue  # peers drop the expired node (KEY-04)
                     candidates.append(self._peer_entry(uid, info))
                 return candidates
 
@@ -725,6 +1021,7 @@ class PeersStore:
                 self._peer_entry(uid, info)
                 for uid, info in self.peers.items()
                 if info["online"] and uid != resolved_uuid
+                and not self._is_expired_unlocked(uid)
             ]
 
             # Apply ACL filtering against the canonical name
@@ -753,10 +1050,15 @@ class PeersStore:
     def get_peer_keys(self, peer_uuid):
         """Get the current keypair for a peer (privkey + pubkey + generation).
 
-        Returns None for revoked peers (credentials denied).
+        Returns None for revoked AND expired peers (credentials denied):
+        an expired node must re-authenticate, never quietly keep fetching
+        key material (KEY-04: "expired node cannot fetch peer keys AT ALL").
         """
         with self.lock:
+            self._enforce_expiry_unlocked()
             if self._is_revoked_unlocked(peer_uuid):
+                return None
+            if self._is_expired_unlocked(peer_uuid):
                 return None
             privkey, pubkey, gen = self.keys.get_keypair(peer_uuid)
             if privkey is None:
@@ -770,10 +1072,11 @@ class PeersStore:
     def get_status(self):
         """Full status for web dashboard."""
         with self.lock:
-            uptime = time.time() - self.start_time
+            self._enforce_expiry_unlocked()
+            uptime = self.clock() - self.start_time
             peers = []
             for uid, info in self.peers.items():
-                time_since_hello = time.time() - info.get("last_hello", 0)
+                time_since_hello = self.clock() - info.get("last_hello", 0)
                 peers.append({
                     "name": info["name"],
                     "uuid": uid,
@@ -784,6 +1087,11 @@ class PeersStore:
                     "online": info["online"],
                     "revoked": self._is_revoked_unlocked(uid),
                     "legacy_escrow": bool(info.get("legacy_escrow")),
+                    # R2.5 key lifecycle
+                    "key_expired": bool(info.get("key_expired")),
+                    "key_expires_at": info.get("key_expires_at"),
+                    "expiry_disabled": bool(info.get("expiry_disabled")),
+                    "last_rotation": info.get("last_rotation", 0),
                     "last_hello": info.get("last_hello", 0),
                     "time_since_hello": round(time_since_hello, 1),
                     "registered_at": info.get("registered_at", 0),
@@ -799,23 +1107,34 @@ class PeersStore:
             "online": online_count,
             "offline": len(peers) - online_count,
             "revoked": sum(1 for p in peers if p["revoked"]),
+            "key_expired": sum(1 for p in peers if p["key_expired"]),
+            # Netmap/config epoch (S6 naming alias: netmap_seq).
+            "config_epoch": self.config_epoch,
+            "netmap_seq": self.config_epoch,
             "peers": peers,
         }
 
     def get_dns_records(self):
-        """Return {name_lower: ip} for DNS A records."""
+        """Return {name_lower: ip} for DNS A records.
+
+        Expired AND revoked peers stop resolving (revocation-by-expiry
+        reaches every discovery surface, not just the netmap)."""
         with self.lock:
+            self._enforce_expiry_unlocked()
             records = {}
             for uid, info in self.peers.items():
-                if info["online"] and not self._is_revoked_unlocked(uid):
+                if (info["online"] and not self._is_revoked_unlocked(uid)
+                        and not self._is_expired_unlocked(uid)):
                     records[info["name"].lower()] = info["internal_ip"]
                     records[uid[:8]] = info["internal_ip"]
         return records
 
     def timeout_check(self):
-        """Mark peers stale as offline."""
-        now = time.time()
+        """Mark peers stale as offline; enforce key expiry transitions so
+        an idle server still propagates revocation-by-expiry."""
+        now = self.clock()
         with self.lock:
+            self._enforce_expiry_unlocked()
             changed = False
             for info in self.peers.values():
                 if (
