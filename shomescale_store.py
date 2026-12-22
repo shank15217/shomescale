@@ -176,14 +176,13 @@ class PeersStore(RoutesStoreMixin):
             _, _, gen = self.keys.get_keypair(uid)
             if gen > 0:
                 data[uid]["key_generation"] = gen
-        tmp = self.peers_file + ".tmp"
-        with open(tmp, "w") as f:
-            json.dump(data, f, indent=2)
-            f.flush()
-            os.fsync(f.fileno())
-        # peers.json holds per-peer auth tokens (and privkeys): owner-only.
-        os.chmod(tmp, 0o600)
-        os.replace(tmp, self.peers_file)
+        # peers.json holds per-peer metadata (pubkey, endpoints, IPs) and
+        # key generations only — auth tokens are gone (possession proofs)
+        # and private keys live in keystore.json. Still owner-only:
+        # topology metadata + revocation flags are sensitive. Created
+        # owner-only from the first byte via O_EXCL 0600, never
+        # momentarily world-readable (P2-13).
+        shared.write_private_json(self.peers_file, data)
 
     def _name_taken(self, name):
         return name in self.name_index
@@ -262,7 +261,26 @@ class PeersStore(RoutesStoreMixin):
             }
 
     def unrevoke_peer(self, name_or_uuid):
-        """Lift a revocation. The peer re-registers via its next heartbeat."""
+        """Lift a revocation. Server-side only: there is NO automatic
+        client recovery.
+
+        Server-side effects: credentials for the existing keypair become
+        retrievable again (get_peer_keys), the entry returns to other
+        peers' peer lists, and DNS resolves it again.
+
+        What does NOT happen: the client never comes back by itself. A
+        daemon that was revoked wiped its private key and wg0.conf
+        (client_daemon.handle_revocation) and exits; on restart it refuses
+        to start without credentials and NEVER re-registers on its own.
+        Credentials for a revoked-then-unrevoked peer are never
+        auto-recreated; fresh enrollment still goes through the
+        enrollment gate like any new peer.
+
+        Recovery is a manual operator procedure — see README
+        'Recovering a revoked node': restore the escrowed keypair from the
+        server's keystore.json into the peer's config.json, or re-enroll
+        the node via a fresh register.
+        """
         with self.lock:
             uid = self._resolve_uid_unlocked(name_or_uuid)
             if uid is None:
@@ -276,6 +294,10 @@ class PeersStore(RoutesStoreMixin):
                 "uuid": uid,
                 "name": self.peers[uid].get("name"),
                 "revoked": False,
+                # Contract (see docstring): the client is NOT recovered by
+                # this call; the operator must restore credentials or
+                # re-enroll the node manually.
+                "recovery": "manual",
             }
     # -- public, lock-protected methods --
 
@@ -285,7 +307,21 @@ class PeersStore(RoutesStoreMixin):
         Args:
             endpoint: the public/NAT'd endpoint seen by the server.
             local_endpoint: the LAN endpoint reported by the client (optional).
+
+        Both endpoints are re-validated HERE (defense in depth behind the
+        server trust boundary): these strings are distributed to every peer
+        and rendered into wg0.conf, so a newline would be root code execution
+        via wg-quick PreUp/PreDown. Non-canonical values are refused.
         """
+        endpoint = shared.canonical_ipv4_endpoint(endpoint)
+        if endpoint is None:
+            return False, {"status": "error",
+                           "msg": "endpoint must be IPv4:port"}
+        if local_endpoint is not None:
+            local_endpoint = shared.canonical_ipv4_endpoint(local_endpoint)
+            if local_endpoint is None:
+                return False, {"status": "error",
+                               "msg": "local_endpoint must be IPv4:port"}
         with self.lock:
             existing_uid = self.name_index.get(name)
             if existing_uid is not None and self._is_revoked_unlocked(existing_uid):
@@ -374,7 +410,19 @@ class PeersStore(RoutesStoreMixin):
             nat_type: client's own STUN classification (S4, optional).
             observed_udp_endpoint: client's best guess of its tunnel tuple
                 (S4, informational; the observer's tuple wins on distribution).
+
+        Endpoint fields are refused unless strictly canonical IPv4:port
+        (see register() — same wg0.conf injection defence).
         """
+        endpoint = shared.canonical_ipv4_endpoint(endpoint)
+        if endpoint is None:
+            return False, {"status": "error",
+                           "msg": "endpoint must be IPv4:port"}
+        if local_endpoint is not None:
+            local_endpoint = shared.canonical_ipv4_endpoint(local_endpoint)
+            if local_endpoint is None:
+                return False, {"status": "error",
+                               "msg": "local_endpoint must be IPv4:port"}
         with self.lock:
             uid = self.peers.get(name_or_uuid, {}).get("uuid")
             if uid is None:

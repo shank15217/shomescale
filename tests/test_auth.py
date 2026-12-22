@@ -244,10 +244,40 @@ class TestBadProofs(AuthTestBase):
                              self.alice["uuid"], other_priv)
         self.assertEqual(resp.get("code"), "invalid_proof")
 
-    def test_unknown_uuid_rejected(self):
+    def test_unknown_uuid_fails_identically_to_wrong_proof(self):
+        # P2-9: no enumeration oracle. An unknown uuid now receives the
+        # challenge like anyone else and fails post-verify with the exact
+        # code a registered peer with a wrong key gets.
         resp = self.srv.peer({"action": "get_keys", "uuid": "nope"},
                              "nope", self.alice["privkey"])
-        self.assertEqual(resp.get("code"), "unknown_peer")
+        self.assertEqual(resp.get("status"), "error")
+        self.assertEqual(resp.get("code"), "invalid_proof")
+        self.assertNotIn("privkey", json.dumps(resp))
+        self.assertNotIn("unknown_peer", json.dumps(resp))
+
+    def test_unknown_uuid_gets_challenge_like_registered(self):
+        # P2-9: the FIRST message must be answered with a challenge for
+        # unknown and registered uuids alike - a distinguishable
+        # pre-challenge error would be an enumeration oracle.
+        def first_message(uid):
+            r = {"action": "get_keys", "uuid": uid,
+                 "auth": {"method": "wg-keyproof", "uuid": uid,
+                          "client_nonce": auth.new_nonce()}}
+            s = _connect(self.srv.port)
+            try:
+                send_json(s, r)
+                return recv_json(s)
+            finally:
+                s.close()
+
+        known = first_message(self.alice["uuid"])
+        unknown = first_message("no-such-uuid-at-all")
+        self.assertEqual(known.get("status"), "challenge")
+        self.assertEqual(unknown.get("status"), "challenge")
+        # Same response fields (server_nonce/server_pubkey values differ
+        # by construction; shape and code must be identical).
+        self.assertEqual(set(unknown), set(known))
+        self.assertNotIn("unknown_peer", json.dumps(unknown))
 
     def test_uuid_swap_in_second_message_rejected(self):
         resp = self.srv.peer({"action": "hello", "name": self.alice["uuid"],
@@ -305,6 +335,118 @@ class TestBadProofs(AuthTestBase):
         # New server nonce -> old proof is cryptographically invalid.
         self.assertEqual(replayed["status"], "error")
         self.assertEqual(replayed.get("code"), "invalid_proof")
+
+
+class TestServerNonceEquality(AuthTestBase):
+    """P0-A regression (t_0cb221ea): the server must verify proofs against
+    the nonce IT ISSUED and reject any response that does not echo that
+    exact value. The admin HMAC key is static (sha256(secret)) with no
+    ephemeral, so without this check a captured admin msg2 replays forever
+    on fresh connections (full admin auth)."""
+
+    def setUp(self):
+        super().setUp()
+        self.admin_id, self.secret = self.srv.admins.create(
+            "ops", [auth.SCOPE_STATUS_READ])
+
+    def _capture_admin_exchange(self):
+        """Full legit get_status session; returns (msg1, msg2) wire frames."""
+        client_nonce = auth.new_nonce()
+        msg1 = {"action": "get_status",
+                "auth": {"method": "admin-hmac", "admin_id": self.admin_id,
+                         "client_nonce": client_nonce}}
+        s = _connect(self.srv.port)
+        try:
+            send_json(s, msg1)
+            ch = recv_json(s)
+            self.assertEqual(ch.get("status"), "challenge")
+            msg2 = {"action": "get_status",
+                    "auth": {"method": "admin-hmac",
+                             "admin_id": self.admin_id,
+                             "client_nonce": client_nonce,
+                             "server_nonce": ch["server_nonce"],
+                             "proof": auth.admin_proof(
+                                 self.secret, client_nonce,
+                                 ch["server_nonce"], self.admin_id)}}
+            send_json(s, msg2)
+            ok = recv_json(s)
+            self.assertEqual(ok["status"], "ok")  # first use works
+            self.assertIn("data", ok)
+        finally:
+            s.close()
+        return msg1, msg2
+
+    def test_replay_of_captured_admin_exchange_rejected(self):
+        # Mirror of test_replay_of_captured_exchange_rejected for ADMIN.
+        # Attacker holds only frames captured from one plaintext session,
+        # zero knowledge of the secret.
+        msg1, msg2 = self._capture_admin_exchange()
+        s = _connect(self.srv.port)
+        try:
+            send_json(s, msg1)
+            recv_json(s)              # fresh challenge - attacker ignores it
+            send_json(s, msg2)        # captured proof bound to OLD nonce
+            resp = recv_json(s)
+        finally:
+            s.close()
+        self.assertEqual(resp["status"], "error")
+        self.assertEqual(resp.get("code"), "bad_challenge")
+        self.assertNotIn("data", resp)  # no status payload leaked
+
+    def test_admin_mismatched_echoed_server_nonce_rejected(self):
+        # A valid HMAC over a DIFFERENT server_nonce (fabricated or from
+        # another session) must be rejected: the echo is never accepted as
+        # verification input.
+        client_nonce = auth.new_nonce()
+        wrong = auth.new_nonce()
+        s = _connect(self.srv.port)
+        try:
+            send_json(s, {"action": "get_status", "auth": {
+                "method": "admin-hmac", "admin_id": self.admin_id,
+                "client_nonce": client_nonce}})
+            ch = recv_json(s)
+            self.assertEqual(ch.get("status"), "challenge")
+            send_json(s, {"action": "get_status", "auth": {
+                "method": "admin-hmac", "admin_id": self.admin_id,
+                "client_nonce": client_nonce, "server_nonce": wrong,
+                "proof": auth.admin_proof(self.secret, client_nonce, wrong,
+                                          self.admin_id)}})
+            resp = recv_json(s)
+        finally:
+            s.close()
+        self.assertEqual(resp["status"], "error")
+        self.assertEqual(resp.get("code"), "bad_challenge")
+        self.assertNotIn("data", resp)
+
+    def test_peer_mismatched_echoed_server_nonce_rejected(self):
+        # Defense in depth on the peer path (ephemeral already binds the
+        # proof per-connection): a valid proof over a wrong echoed nonce
+        # is rejected at the nonce-equality gate, before HMAC verification.
+        reg = self.srv.register("alice")
+        client_nonce = auth.new_nonce()
+        wrong = auth.new_nonce()
+        s = _connect(self.srv.port)
+        try:
+            send_json(s, {"action": "get_keys", "uuid": reg["uuid"],
+                          "auth": {"method": "wg-keyproof",
+                                   "uuid": reg["uuid"],
+                                   "client_nonce": client_nonce}})
+            ch = recv_json(s)
+            self.assertEqual(ch.get("status"), "challenge")
+            send_json(s, {"action": "get_keys", "uuid": reg["uuid"],
+                          "auth": {"method": "wg-keyproof",
+                                   "uuid": reg["uuid"],
+                                   "client_nonce": client_nonce,
+                                   "server_nonce": wrong,
+                                   "proof": auth.peer_proof(
+                                       reg["privkey"], ch["server_pubkey"],
+                                       client_nonce, wrong, reg["uuid"])}})
+            resp = recv_json(s)
+        finally:
+            s.close()
+        self.assertEqual(resp["status"], "error")
+        self.assertEqual(resp.get("code"), "bad_challenge")
+        self.assertNotIn("keys", resp)
 
 
 class TestLeastPrivilege(AuthTestBase):
@@ -480,6 +622,156 @@ class TestRateLimit(unittest.TestCase):
         self.assertEqual(codes[:3], ["auth_required"] * 3)
         self.assertIn("rate_limited", codes[3:],
                       f"expected rate_limited after 3 fails, got {codes}")
+
+
+class TestRateLimiterSemantics(unittest.TestCase):
+    """F-3 regressions: exactly-one-fail, no self-extension, no laundering.
+
+    Pre-fix bugs these guard against:
+      * every internal limiter.fail() ALSO hit handle_client's outer
+        limiter.fail() -> rejections counted TWICE;
+      * the rate_limited rejection itself appended a failure -> a locked-out
+        source extended its own lockout with every probe;
+      * limiter.clear() on success wiped the whole bucket -> one legit peer
+        behind the same NAT laundered an attacker's failures indefinitely.
+    """
+
+    def setUp(self):
+        patcher = unittest.mock.patch(
+            "shomescale_rotation.generate_keypair", fake_generate_keypair)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        env_patcher = unittest.mock.patch.dict(os.environ, {}, clear=False)
+        env_patcher.start()
+        self.addCleanup(env_patcher.stop)
+        os.environ.pop(auth.ENROLL_TOKEN_ENV, None)
+        self.srv = ServerHarness()
+        self.addCleanup(self.srv.stop)
+
+    def _bucket(self):
+        return list(self.srv.limiter.fails.get("127.0.0.1", []))
+
+    def test_rejection_counts_exactly_one_failure(self):
+        # Double-count regression. The harness reads self.limiter at accept
+        # time, so swapping it here governs all subsequent connections.
+        self.srv.limiter = auth.AuthRateLimiter(max_fails=1000, window=60)
+        alice = self.srv.register("alice")
+
+        # Path A: anonymous admin action -> auth_required (always was 1).
+        for _ in range(2):
+            resp = self.srv.raw({"action": "get_status"})
+            self.assertEqual(resp.get("code"), "auth_required")
+        # Path B: tampered peer proof -> invalid_proof (was counted 2x:
+        # internal fail() in _verify_peer_proof + outer fail()).
+        for _ in range(3):
+            resp = self.srv.peer({"action": "get_peers", "uuid": alice["uuid"]},
+                                 alice["uuid"], alice["privkey"],
+                                 tamper_proof=True)
+            self.assertEqual(resp.get("code"), "invalid_proof")
+
+        stamps = self._bucket()
+        self.assertEqual(
+            len(stamps), 5,
+            f"expected exactly 1 stamp per rejection (5 total), got {len(stamps)}"
+            " — double-count bug reintroduced")
+
+    def test_success_does_not_wipe_recent_failures(self):
+        # clear() laundering regression: a valid auth between failures must
+        # NOT reset the in-window failure history.
+        self.srv.limiter = auth.AuthRateLimiter(max_fails=3, window=60)
+        alice = self.srv.register("alice")
+
+        for _ in range(2):
+            resp = self.srv.peer({"action": "get_peers", "uuid": alice["uuid"]},
+                                 alice["uuid"], alice["privkey"],
+                                 tamper_proof=True)
+            self.assertEqual(resp.get("code"), "invalid_proof")
+        self.assertEqual(len(self._bucket()), 2)
+
+        # Legit auth succeeds...
+        resp = self.srv.peer({"action": "get_peers", "uuid": alice["uuid"]},
+                             alice["uuid"], alice["privkey"])
+        self.assertEqual(resp.get("status"), "ok")
+        # ...but the two recent failures SURVIVE it (old clear() -> 0).
+        self.assertEqual(
+            len(self._bucket()), 2,
+            "successful auth wiped recent failures (clear()-laundering bug)")
+
+        # One more failure reaches the threshold; next attempt is locked out.
+        resp = self.srv.peer({"action": "get_peers", "uuid": alice["uuid"]},
+                             alice["uuid"], alice["privkey"],
+                             tamper_proof=True)
+        self.assertEqual(resp.get("code"), "invalid_proof")
+        resp = self.srv.peer({"action": "get_peers", "uuid": alice["uuid"]},
+                             alice["uuid"], alice["privkey"])
+        self.assertEqual(
+            resp.get("code"), "rate_limited",
+            "success must not launder failures: lockout must still engage")
+
+    def test_rate_limited_response_does_not_extend_lockout(self):
+        import time as _time
+        store_tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(store_tmp.cleanup)
+        store = PeersStore(os.path.join(store_tmp.name, "peers.json"))
+        limiter = auth.AuthRateLimiter(max_fails=2, window=0.5)
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        s.bind(("127.0.0.1", 0))
+        s.listen(8)
+        s.settimeout(2)
+        port = s.getsockname()[1]
+        stop = threading.Event()
+
+        def loop():
+            while not stop.is_set():
+                try:
+                    conn, addr = s.accept()
+                except (socket.timeout, OSError):
+                    continue
+                threading.Thread(target=server_mod.handle_client,
+                                 args=(conn, addr, store, None, limiter),
+                                 daemon=True).start()
+        threading.Thread(target=loop, daemon=True).start()
+        self.addCleanup(lambda: (stop.set(), s.close()))
+
+        def anon_get_status():
+            c = socket.create_connection(("127.0.0.1", port), timeout=5)
+            try:
+                send_json(c, {"action": "get_status"})
+                return recv_json(c).get("code")
+            finally:
+                c.close()
+
+        self.assertEqual(anon_get_status(), "auth_required")
+        self.assertEqual(anon_get_status(), "auth_required")  # arms lockout
+        stamps_before = sorted(limiter.fails["127.0.0.1"])
+        self.assertEqual(len(stamps_before), 2)
+
+        # Hammer while locked out: responses are rate_limited and must NOT
+        # append new failures (old code self-extended the lockout).
+        for _ in range(3):
+            self.assertEqual(anon_get_status(), "rate_limited")
+        stamps_after = sorted(limiter.fails["127.0.0.1"])
+        self.assertEqual(
+            stamps_after, stamps_before,
+            "rate_limited rejections added new failures (self-extending "
+            "lockout bug)")
+
+        # Lockout expires window after the last REAL failure even though the
+        # source kept probing throughout the window.
+        _time.sleep(0.7)
+        self.assertEqual(anon_get_status(), "auth_required")
+
+    def test_decay_prunes_only_entries_older_than_window(self):
+        import time as _time
+        limiter = auth.AuthRateLimiter(max_fails=5, window=60)
+        now = _time.time()
+        limiter.fails["k"] = [now - 120, now - 10]
+        limiter.decay("k")
+        self.assertEqual(limiter.fails["k"], [now - 10])
+        limiter.fails["k"] = [now - 120]
+        limiter.decay("k")
+        self.assertNotIn("k", limiter.fails)  # all stale -> bucket dropped
 
 
 class TestRevocationAndGrace(AuthTestBase):

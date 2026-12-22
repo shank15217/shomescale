@@ -64,6 +64,19 @@ def cmd_register(server_host, server_port, name, listen_port, paths):
     ensure()
     config = _load_config(paths["config"])
     if config:
+        if not config.get("privkey"):
+            # Revocation wipe (client_daemon.handle_revocation): config keeps
+            # name/uuid but holds no credentials. Unrevoking server-side does
+            # NOT restore them; recovery is a manual operator step.
+            logger.error(
+                "config.json exists but holds no credentials (node was "
+                "revoked?). Unrevoking on the server does not restore them. "
+                "To RE-ENROLL (new identity): delete %s and %s, then run "
+                "register again (set SHOMESCALE_ENROLL_TOKEN if the server "
+                "requires one). To restore the SAME identity instead, follow "
+                "README 'Recovering a revoked node' (Path A).",
+                paths["config"], paths["wg_conf"])
+            return
         logger.warning("Already registered as %s (%s)", config["name"], config["internal_ip"])
         return
 
@@ -96,8 +109,6 @@ def cmd_register(server_host, server_port, name, listen_port, paths):
             "listen_port": listen_port,
             "server_host": server_host, "server_port": server_port,
         }
-        # Auth token issued at registration: proves our identity on later
-        # hello/get_keys/get_peers requests. Treat like a private key.
         if local_ip:
             config["local_ip"] = local_ip
         _save_config(paths["config"], config)

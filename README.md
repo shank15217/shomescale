@@ -139,6 +139,34 @@ All coordination actions require authentication (`shomescale-auth-v1`):
   rejected outright; after rotation an old key may only fetch its new keypair
   for a 10-minute grace window.
 
+### Recovering a revoked node
+
+A revoked client wipes its local WireGuard state (private key from
+`config.json`, plus `wg0.conf`) and exits. `server.py unrevoke <peer>`
+restores **server-side access only** — the daemon never re-registers by
+itself, and its credentials are never re-created automatically. Recovery
+is a one-time operator procedure:
+
+* **Path A — restore the same identity (recommended).** The server is a
+  key escrow: `keystore.json` (next to `peers.json` on the server) still
+  holds the node's current keypair.
+  1. `python3 server.py unrevoke <name> --admin-id <id> --admin-secret <secret>`
+  2. On the server, read the node's entry from `keystore.json`
+     (`privkey`, `pubkey`, `key_generation`).
+  3. On the peer, write those values back into `config.json` (keep its
+     existing `uuid`/`name`) and run `python3 client.py start`.
+* **Path B — fresh enrollment (new identity).** Credentials are only ever
+  re-created through the normal enrollment gate:
+  1. On the peer, delete the wiped state: `rm config.json wg0.conf`
+     (next to `client.py`).
+  2. `SHOMESCALE_ENROLL_TOKEN=<token> python3 client.py register --server
+     <SERVER_IP> --name <name> --listen-port 51820`. The revoked node's old
+     name stays occupied by its store entry, so either pick a new name (the
+     revoked entry remains excluded from the mesh) or have an operator
+     unrevoke first and remove the stale entry from `peers.json` +
+     `keystore.json` while the server is stopped.
+  3. `python3 client.py start --server <SERVER_IP> --bg`
+
 See `docs/THREAT_MODEL.md` for the full model and residual risks (no TLS yet).
 
 ## Testing
