@@ -164,7 +164,13 @@ class TestUnrevoke:
         ok, resp = store.unrevoke_peer("mallory")
         assert ok is True
         assert store.is_revoked(mallory) is False
-        assert store.get_peer_keys(mallory) is not None
+        # R2.2: revocation DELETES the quarantined private key for good
+        # (a revoked node's identity must never remain restorable from
+        # server disk). Unrevoking restores control-plane access — the
+        # registered PUBLIC key still authenticates possession proofs —
+        # but key handout never resumes: recovering a lost local key is
+        # re-enrollment or a client-driven rotation.
+        assert store.get_peer_keys(mallory) is None
         ok, resp = store.hello("mallory", "1.2.3.4:51820")
         assert ok is True
         assert "mallory" in {p["name"] for p in store.get_peers(source_name="alice")}

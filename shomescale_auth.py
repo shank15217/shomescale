@@ -89,7 +89,7 @@ ADMIN_ACTIONS = {
 }
 
 # Actions that REQUIRES an authenticated peer identity.
-PEER_ACTIONS = frozenset({"hello", "get_peers", "get_keys"})
+PEER_ACTIONS = frozenset({"hello", "get_peers", "get_keys", "rotate"})
 
 
 # Window during which a peer's PREVIOUS key may still authenticate, solely
@@ -456,11 +456,17 @@ def check_enroll_token(provided):
 # ---------------------------------------------------------------------------
 
 def authed_request(host, port, req, peer=None, admin=None,
-                   enroll_token=None, timeout=10, connect=None):
+                   enroll_token=None, timeout=10, connect=None,
+                   proof_fields=None):
     """Send `req`, transparently completing the auth challenge if asked.
 
     peer:  {"uuid": str, "privkey": b64}   (from client config.json)
     admin: {"admin_id": str, "secret": str}
+    proof_fields: extra top-level fields for the SECOND (post-challenge)
+        message — carries the v2 rotate payload (new_node_pub, device_sig…)
+        so it rides on the authenticated connection. May be a callable
+        taking the challenge's server_nonce (the v2 rotate signature is
+        bound to it, so the fields can only be built once known).
     Returns the final response dict.
     """
     import socket as _socket
@@ -503,7 +509,13 @@ def authed_request(host, port, req, peer=None, admin=None,
                                 "server issued a challenge we cannot answer")
             auth["server_nonce"] = server_nonce
             auth["proof"] = proof
-            send_json(sock, req)
+            msg2 = req
+            if proof_fields:
+                fields = (proof_fields(server_nonce)
+                          if callable(proof_fields) else proof_fields)
+                msg2 = dict(req)
+                msg2.update(fields)
+            send_json(sock, msg2)
             resp = recv_json(sock)
         return resp
     finally:
