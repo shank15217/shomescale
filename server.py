@@ -555,7 +555,13 @@ def _dispatch_admin(action, req, store):
         logger.info("Key rotation triggered: %d peers rotated", len(rotated))
         return {"status": "ok", "rotated_count": len(rotated)}
     if action == "reload_acls":
-        store.reload_acls()
+        applied = store.reload_acls()
+        if applied is False:
+            mgr = getattr(store, "policy_manager", None)
+            detail = getattr(mgr, "last_error", None) or "policy rejected"
+            return {"status": "error",
+                    "msg": "policy rejected; previous policy keeps serving",
+                    "detail": detail}
         return {"status": "ok", "msg": "ACLs reloaded"}
     if action == "get_status":
         return {"status": "ok", "data": store.get_status()}

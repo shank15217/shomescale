@@ -1,0 +1,42 @@
+{
+  "version": 3,
+  "groups": {
+    "isolated-a": ["pi-cluster01-wg"],
+    "isolated-b": ["pi-cluster02-wg"],
+    "others": [
+      "pi-cluster03-wg",
+      "pi-cluster04-wg",
+      "pi-cluster05-wg",
+      "pi-cluster06-wg",
+      "pi-cluster07-wg",
+      "pi-cluster08-wg",
+      "pi-cluster09-wg",
+      "pi-cluster10-wg",
+      "laptop-alice",
+      "laptop-bob"
+    ]
+  },
+  "grants": [
+    {
+      "src": ["group:isolated-a"],
+      "dst": ["group:isolated-a", "group:others"],
+      "ip": ["*"]
+    },
+    {
+      "src": ["group:isolated-b"],
+      "dst": ["group:isolated-b", "group:others"],
+      "ip": ["*"]
+    },
+    {
+      "src": ["group:others"],
+      "dst": ["group:isolated-a", "group:isolated-b", "group:others"],
+      "ip": ["*"]
+    }
+  ],
+  "tests": [
+    {"src": "pi-cluster01-wg", "dst": "pi-cluster02-wg", "allow": false},
+    {"src": "pi-cluster02-wg", "dst": "pi-cluster01-wg", "allow": false},
+    {"src": "pi-cluster01-wg", "dst": "laptop-alice", "allow": true},
+    {"src": "laptop-bob", "dst": "pi-cluster02-wg", "allow": true}
+  ]
+}

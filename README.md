@@ -44,8 +44,9 @@ See [shomescale-architecture.html](shomescale-architecture.html) for the full in
 | `client_wireguard.py` | WireGuard interface management |
 | `client_dns.py` | DNS forwarding setup (dnsmasq) |
 | `shomescale_protocol.py` | Length-prefixed JSON framing |
-| `shomescale_store.py` | Peer registry + get_peers with ACL filtering |
-| `shomescale_store_acls.py` | ACL engine (group isolation, revocation) |
+| `shomescale_store.py` | Peer registry + get_peers with ACL filtering + policy/audit surfaces |
+| `shomescale_store_acls.py` | Legacy ACL engine (group isolation, revocation) |
+| `shomescale_policy.py` | Policy file v3: HuJSON parse, fail-closed validation, grants compiler, `tests` evaluator, last-good `PolicyManager` |
 | `shomescale_rotation.py` | KeyEngine (keypair generation, rotation, revocation) |
 | `shomescale_dns.py` | DNS query parser + response builder |
 | `shomescale_web.py` | Dashboard HTML + API endpoints |
@@ -114,6 +115,88 @@ python3 client.py stop
 ```
 
 Isolated groups cannot see each other in peer lists or establish WireGuard tunnels.
+
+### Policy file v3 (recommended)
+
+The legacy format above still works. The `--acls` option also accepts a
+**policy file v3** (`shomescale_policy.py`), a single declarative document —
+HuJSON (with `//` and `/* */` comments, trailing commas) or plain JSON —
+that is **compiled server-side into per-node IP:port netmap filters**, so
+nodes never evaluate the policy language (Tailscale design, S1/S9/S10):
+
+```jsonc
+{
+  "version": 3,
+
+  "tagOwners": {                       // tags are service identities (S16);
+    "pi-cluster": ["group:ops"],       // owners may be users, groups,
+    "inference":  ["tag:pi-cluster"]   // autogroups or other tags
+  },
+  "groups": { "ops": ["alice@example.com"] },   // flat: no nested groups
+  "hosts":  { "nas": "100.64.0.9" },
+  "ipsets": { "lan": ["192.168.35.0/24"] },
+  "autoApprovers": { "routes": { "192.168.35.0/24": ["tag:pi-cluster"] } },
+  "nodeAttrs": [ { "target": ["tag:inference"], "attr": ["serve"] } ],
+
+  "grants": [                          // the ONLY verb: allow. Deny-by-default.
+    { "src": ["group:ops"],        "dst": ["tag:pi-cluster"], "ip": ["tcp:22", "udp:53"] },
+    { "src": ["tag:inference"],    "dst": ["tag:pi-cluster"], "ip": ["tcp:8080"] },
+    { "src": ["tag:pi-cluster"],   "dst": ["tag:pi-cluster"], "ip": ["*"] },
+    { "src": ["autogroup:member"], "dst": ["autogroup:self"], "ip": ["*"] }  // never matches tagged devices
+  ],
+
+  "ssh": [],                           // parsed; enforced from R2.6/R5 on
+
+  "tests": [                           // evaluated at compile time; ANY
+    { "src": "tag:inference", "proto": "tcp",   // failure rejects the whole file
+      "accept": ["tag:pi-cluster:8080"],
+      "deny":   ["tag:pi-cluster:22"] }
+  ]
+}
+```
+
+Key semantics:
+
+* **Deny-by-default, additive union.** A pair with no covering grant is
+  refused; grants only ever add capability. There is no `action` field and
+  no `deny` verb (`grants` and the compat `acls` flavor both reject it).
+* **Selectors:** `tag:`, `group:`, `autogroup:member|tagged|self|owner|admin`,
+  `user:*@domain`, `email`, `100.x.y.z`, CIDR, `host:<alias>`, `ipset:<name>`,
+  `*`. `ip` entries (`"*" | "tcp" | "udp" | "tcp:443" | "tcp:8000-8080" |
+  "443"`) are mandatory and explicit. `app` capabilities, `srcPosture` and
+  `via` are out of scope for v1 of this file (parsed fields are reserved).
+* **Fail-closed compile.** Bad syntax, unknown tags (`tagOwners`), nested or
+  empty groups, bad selectors, failing `tests`, >1 MiB files, >64 nesting or
+  >5 s compile time all raise a precise error path, e.g.
+  `grants[2].dst[0]: tag:prod not defined in tagOwners` — the previously
+  applied policy **keeps serving** and a `policy_rejected` audit event is
+  recorded (`store.get_audit_events()`).
+* **Typed refusal.** `engine.check(src, dst, port, proto)` returns a
+  machine-readable `CheckDecision` (`anonymous_source`, `no_matching_grant`,
+  `port_or_protocol_not_granted`, `dropped_by_rule`) — the surface the R2.8
+  Serve edge ACL and R5 SSH check-mode build on.
+* **Visibility is bidirectional** (P2-6): a one-direction grant shows no
+  peer, because the WireGuard tunnel could not carry return traffic.
+* **Legacy migration:** `compile_policy("acls.json", device_names=[...])`
+  translates `{groups, rules, isolate}` into complementary allow-only
+  grants plus generated `tests` proving both directions of every isolation
+  pair fail; the migration is verified byte-identical to the old engine's
+  per-node peer sets (`tests/test_policy_v3.py`, acceptance ACL-04).
+
+Validate/inspect a policy file without touching the running server:
+
+```bash
+python3 shomescale_policy.py policy.json          # ok -> prints hash + summary
+```
+
+```python
+from shomescale_policy import compile_policy
+engine = compile_policy("policy.json", devices=[{"name": "pi-01", "tags": ["pi-cluster"],
+                                                 "internal_ip": "100.64.0.11"}])
+engine.is_allowed("pi-01", "pi-02", port=22, proto="tcp")   # True (group ops)
+engine.netmap_filters("pi-01")   # [{proto, dst_cidr, port_from, port_to}, ...]
+engine.compile("pi-01", peers, config_epoch=store.current_epoch())  # per-node netmap
+```
 
 ## Security (coordination plane)
 

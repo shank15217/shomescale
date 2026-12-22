@@ -10,6 +10,7 @@ import uuid
 
 import shared
 from shomescale_store_acls import AclEngine
+from shomescale_policy import PolicyEngine, PolicyManager, PolicyRejected, parse_policy_file
 from shomescale_rotation import KeyEngine
 from shomescale_routes import RoutesStoreMixin
 import client_nat
@@ -51,7 +52,9 @@ class PeersStore(RoutesStoreMixin):
         self.ip_counter = 1
         self.epoch = 0
         self.start_time = time.time()
-        self.acls = AclEngine(acls_file)
+        self.audit_file = os.path.join(base_dir, "audit.jsonl")
+        self.policy_manager = None
+        self.acls = self._build_policy_engine(acls_file)
         self.keys = KeyEngine(base_dir)
 
         # Validated internal-IP pool derived from shared constants.
@@ -686,8 +689,83 @@ class PeersStore(RoutesStoreMixin):
         self.prune_route_requests(now=now)
 
     def reload_acls(self):
-        """Reload ACL configuration from disk."""
+        """Reload ACL configuration from disk.
+
+        R2.3 fail-closed rule: when the configured file is a policy-v3
+        document, an invalid file is *rejected* — the previously applied
+        policy keeps serving and a ``policy_rejected`` audit event names the
+        precise failing path. Legacy ``acls.json`` keeps the S1/F1 semantics
+        (corrupt file on disk -> deny-all inside AclEngine).
+        """
+        if self.policy_manager is not None:
+            try:
+                engine = self.policy_manager.apply()
+            except PolicyRejected:
+                logger.error("policy reload rejected; previous policy keeps serving")
+                return False
+            self.acls = engine
+            self.next_epoch()
+            return True
         self.acls.reload()
+        self.next_epoch()
+        return True
+
+    # -- policy / audit surfaces (R2.3; audit is upgraded by R2.7) -----------
+
+    def _build_policy_engine(self, acls_file):
+        """Route v3 policy files to the PolicyManager; legacy to AclEngine."""
+        if not acls_file:
+            return AclEngine(None)
+        try:
+            doc, _text, _c, _p = parse_policy_file(acls_file)
+            is_v3 = doc.get("version") == 3
+        except PolicyRejected:
+            is_v3 = False     # unparsable even as HuJSON -> legacy semantics (fail closed)
+        except Exception:
+            is_v3 = False
+        if not is_v3:
+            return AclEngine(acls_file)
+        self.policy_manager = PolicyManager(acls_file, audit=self._audit_event,
+                                            devices_fn=self._policy_devices)
+        try:
+            return self.policy_manager.apply()
+        except PolicyRejected:
+            logger.error("initial policy load rejected; failing closed (deny-all)")
+            return PolicyEngine.deny_all()
+
+    def _policy_devices(self):
+        """Device facts (name/tags/owner/IP) for policy compilation/tests."""
+        with self.lock:
+            return [dict(info) for info in self.peers.values()]
+
+    def append_audit_event(self, event, **details):
+        """Append one JSONL audit record. R2.7 upgrades this to the hash chain;
+        the event names (policy_applied / policy_rejected) are the contract."""
+        record = {"ts": time.time(), "event": event}
+        record.update(details)
+        try:
+            with open(self.audit_file, "a", encoding="utf-8") as f:
+                f.write(json.dumps(record, sort_keys=True) + "\n")
+        except OSError:
+            logger.exception("audit append failed for %s", event)
+
+    def _audit_event(self, event, details):
+        self.append_audit_event(event, **(details or {}))
+
+    def get_audit_events(self, limit=100):
+        """Return the last ``limit`` audit records (oldest first)."""
+        try:
+            with open(self.audit_file, "r", encoding="utf-8") as f:
+                lines = f.readlines()
+        except OSError:
+            return []
+        out = []
+        for line in lines[-max(0, int(limit)):]:
+            try:
+                out.append(json.loads(line))
+            except ValueError:
+                continue
+        return out
 
     def get_topology(self):
         """Return nodes + edges for the ACL topology graph.
