@@ -237,6 +237,25 @@ def cmd_diag(paths):
             value = "?"
         print("sysctl %s = %s" % (key, value))
 
+    # S4b: per-peer connection ladder (tier + evidence). Written by the
+    # daemon next to the config whenever the ladder ticks; a dashboard or a
+    # human can answer "why is this pair relayed?" from this alone.
+    ladder_file = os.path.join(os.path.dirname(paths["config"]),
+                               "path_state.json")
+    try:
+        import json
+        from client_path import render_ladder
+        with open(ladder_file) as f:
+            payload = json.load(f)
+        print(render_ladder(payload.get("peers") or {},
+                            payload.get("thresholds")))
+        print("  updated: %s" % payload.get("updated"))
+    except FileNotFoundError:
+        print("connection ladder: no path state yet "
+              "(nat_traversal off or daemon not started)")
+    except (OSError, ValueError) as e:
+        print("connection ladder: path state unreadable (%s)" % e)
+
     try:
         dump = subprocess.run(["wg", "show", "wg0"], capture_output=True,
                               text=True)

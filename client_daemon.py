@@ -19,7 +19,7 @@ from client_features import load_features, log_effective_features
 from client_routes import RouteManager
 from client_router import RouterApplier, enumerate_interfaces, \
     candidate_routes, filter_local_overlaps
-from client_path import PathManager
+from client_path import HYSTERESIS, PathManager
 import client_nat
 
 logger = logging.getLogger("shomescale-daemon")
@@ -106,6 +106,30 @@ def _persist_config(config, config_file):
     with open(config_file, "w") as f:
         json.dump(config, f, indent=2)
     os.chmod(config_file, 0o600)
+
+
+def _write_path_state(nat_mgr, config_file, force=False):
+    """Persist the ladder snapshot for ``shomescale diag`` (D12: surface the
+    per-peer tier + evidence locally, not just to the control plane).
+
+    Best-effort and throttled: diagnostics must never take the data plane
+    down. A temp-file-plus-rename keeps readers off half-written JSON.
+    """
+    now = time.time()
+    if not force and now - getattr(nat_mgr, "_s4b_last_write", 0.0) < 5.0:
+        return
+    nat_mgr._s4b_last_write = now
+    try:
+        payload = {"thresholds": dict(HYSTERESIS), "updated": now,
+                   "peers": nat_mgr.state_snapshot()}
+        dst = os.path.join(os.path.dirname(config_file), "path_state.json")
+        tmp = dst + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(payload, f, indent=1, sort_keys=True)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, dst)
+    except OSError as e:
+        logger.warning("path_state write failed: %s", e)
 
 
 def run(config, config_file, server_host=None, server_port=None):
@@ -388,7 +412,8 @@ def run(config, config_file, server_host=None, server_port=None):
                             contexts = nat_mgr.peer_contexts(
                                 peers, local_subnet=local_subnet,
                                 my_nat=nat_type, local_ip=local_ip,
-                                exclude_name=config["name"])
+                                exclude_name=config["name"],
+                                peer_relay=bool(features.get("relay")))
                             nat_mgr.sync(contexts)
                             nat = {"beacon_endpoint": beacon_endpoint,
                                    "aims": nat_mgr.aims()}
@@ -416,11 +441,13 @@ def run(config, config_file, server_host=None, server_port=None):
                 else:
                     logger.error("Peer fetch rejected: %s", peers_resp.get("msg"))
 
-            # S4: per-peer path state machine. Health evidence is read-only
+            # S4b: per-peer connection ladder. Health evidence is read-only
             # wg-show output; 10 s probe spacing is enforced inside tick().
             if nat_mgr:
                 try:
                     transitions = nat_mgr.tick()
+                    _write_path_state(nat_mgr, config_file,
+                                      force=bool(transitions))
                     if transitions:
                         for t in transitions:
                             logger.info("PATH %s: %s -> %s kind=%s evidence=%s",
