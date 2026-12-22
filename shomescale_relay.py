@@ -233,7 +233,7 @@ def _decode_id(payload):
     n = payload[0]
     if len(payload) < 1 + n:
         raise ValueError("truncated id frame")
-    return payload[1 + n:].decode("utf-8", "replace"), payload[1 + n:]
+    return payload[1:1 + n].decode("utf-8", "replace"), payload[1 + n:]
 
 
 def encode_data_frame(peer_id, payload):
@@ -374,6 +374,7 @@ class RelayServer:
         self._stop = threading.Event()
         self._terminating = False       # SIGTERM path: never re-listen
         self._restarting = False
+        self._accept_paused = False     # drain window: refuse new conns
         self._conns = {}                # id(_Conn) -> _Conn
         self._peers = {}                # peer_id -> _Peer
         self._paths = {}                # dst -> set(src): reverse-path table
@@ -414,7 +415,12 @@ class RelayServer:
     def _start_listener(self):
         srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        srv.bind((self._host or "127.0.0.1", self._port))
+        # Re-listen (Restarting drain) must land on the SAME address the
+        # clients were told to reconnect to — critical when the first bind
+        # used port 0 (ephemeral): rebinding to self._port would pick a NEW
+        # random port and every client would reconnect into ECONNREFUSED.
+        host, port = self._bound or (self._host or "127.0.0.1", self._port)
+        srv.bind((host, port))
         srv.listen(64)
         srv.settimeout(0.5)
         self._sock = srv
@@ -580,10 +586,12 @@ class RelayServer:
                           encode_data_frame(src_id, payload))
         if ok:
             with self._mu:
-                # Reverse-path table: after src->dst, dst holds a live route
-                # back to src (the relay learned src's location from this
-                # packet). PeerGone(src) must clear exactly these entries.
-                self._paths.setdefault(src_id, set()).add(dest_id)
+                # Reverse-path table: packet src->dst establishes dst's
+                # REPLY route back to src (the relay just learned src's
+                # location). Entry stored as paths[dst] owns the set of
+                # sources that can now be reached back; PeerGone(src|dst)
+                # must clear exactly the entries involving it.
+                self._paths.setdefault(dest_id, set()).add(src_id)
             self.stats["forwarded"] += 1
         else:
             self.stats["dropped_queue"] += 1
@@ -650,8 +658,9 @@ class RelayServer:
 
     # -- reverse paths / presence ------------------------------------------------
     def reverse_path_exists(self, pk_src, pk_dst):
-        """True when the relay can currently route pk_src -> pk_dst (a route
-        pk_src established by a past packet, or a pending queue)."""
+        """True when pk_src has a live reverse route to pk_dst — i.e. pk_dst
+        previously sent to pk_src, and that entry has not been cleared by a
+        PeerGone/disconnect of either side (D12)."""
         with self._mu:
             return pk_dst in self._paths.get(pk_src, set())
 
@@ -694,9 +703,17 @@ class RelayServer:
 
     def restart(self, delay_s=None, budget_s=None, re_listen=True):
         """Send ``Restarting`` (reconnect delay + total budget) to every
-        client, drop connections, and — unless terminating — re-listen on the
-        SAME port after ``delay_s``. Returns the advertised total budget so
-        callers can bound their reconnect deadline (D12 drain contract)."""
+        client and drop connections, refusing new connections for the
+        advertised reconnect-delay window, then resume. Returns the
+        advertised total budget so callers can bound their reconnect
+        deadline (D12 drain contract).
+
+        The LISTEN socket is deliberately never closed during a drain:
+        close() while another thread sits in accept() defers the kernel fd
+        release (CPython), and an immediate rebind then fails EADDRINUSE —
+        an ephemeral-port relay would restart into an unreachable socket.
+        Pausing accept keeps the address held continuously; clients are
+        told where/when to reconnect by the Restarting frame itself."""
         delay_s = self.restart_delay_s if delay_s is None else float(delay_s)
         budget_s = self.restart_budget_s if budget_s is None else float(budget_s)
         payload = json.dumps({
@@ -705,28 +722,20 @@ class RelayServer:
         }).encode()
         with self._mu:
             self._restarting = True
+            self._accept_paused = True
             conns = list(self._conns.values())
         for conn in conns:
             conn.send_frame(FrameType.RESTARTING, payload)
             conn.close()
         self.stats["restarts"] += 1
         if re_listen and not self._terminating:
-            try:
-                self._sock.close()
-            except OSError:
-                pass
-
-            def _relisten():
+            def _resume_accept():
                 time.sleep(delay_s)
                 if self._terminating or self._stop.is_set():
                     return
-                try:
-                    self._start_listener()
-                except OSError:
-                    self.stats["restart_relisten_failed"] += 1
-                    return
+                self._accept_paused = False
                 self._restarting = False
-            threading.Thread(target=_relisten, name="shr-relisten",
+            threading.Thread(target=_resume_accept, name="shr-resume",
                              daemon=True).start()
         return budget_s
 
@@ -744,6 +753,12 @@ class RelayServer:
                     continue
                 break
             conn = _Conn(raw, addr, self)
+            if self._accept_paused:
+                # Drain window (Restarting): the address stays bound but new
+                # sessions are refused — reconnect happens after the delay.
+                self.stats["conn_refused_draining"] += 1
+                conn.close()
+                continue
             with self._mu:
                 self._conns[id(conn)] = conn
                 self._source_conns[addr[0]] += 1
@@ -995,6 +1010,7 @@ class RelayClient:
         self.received_restarting = None   # last Restarting payload dict
         self.inbox = collections.deque()  # [(FrameType, payload)]
         self._send_lock = threading.Lock()
+        self._pong = threading.Event()   # PONG barrier (see send())
         self._mu = threading.Lock()
         self._reader = None
         self._last_server_info = None
@@ -1047,18 +1063,50 @@ class RelayClient:
         if not self.connected.is_set() or self.sock is None:
             raise ConnectionError("relay connection down")
         with self._send_lock:
-            write_frame(self.sock, ftype, payload)
+            self._write_locked(ftype, payload)
+
+    def _write_locked(self, ftype, payload=b""):
+        """Caller already holds _send_lock (_write() would self-deadlock)."""
+        if not self.connected.is_set() or self.sock is None:
+            raise ConnectionError("relay connection down")
+        write_frame(self.sock, ftype, payload)
 
     # -- application -----------------------------------------------------------
-    def send(self, dest_peer_id, payload=b""):
-        """Blind forward request. Payload is opaque to the relay."""
+    def send(self, dest_peer_id, payload=b"", barrier=True):
+        """Forward request. Payload is opaque to the relay.
+
+        ``barrier`` (default) makes this call synchronous with respect to
+        server-side PROCESSING of this frame: a PING follows the SEND_PACKET
+        on the same connection, the relay serves frames strictly in order,
+        so the returned PONG proves the packet was delivered and the
+        reverse path recorded before send() returns. The wire protocol
+        stays fire-and-forget (the PING is client-side pacing discipline);
+        pass ``barrier=False`` for raw throughput runs.
+        """
         if len(payload) > MAX_PACKET_SIZE:
             raise ValueError("payload exceeds relay MaxPacketSize")
-        self._write(FrameType.SEND_PACKET,
-                    encode_data_frame(dest_peer_id, payload))
-        return True
+        with self._send_lock:
+            if not barrier:
+                self._write_locked(FrameType.SEND_PACKET,
+                                   encode_data_frame(dest_peer_id, payload))
+                return True
+            self._pong.clear()
+            self._write_locked(FrameType.SEND_PACKET,
+                               encode_data_frame(dest_peer_id, payload))
+            self._write_locked(FrameType.PING, b"")
+            deadline = time.monotonic() + self.timeout
+            while True:
+                if self._pong.wait(0.05):
+                    return True
+                if not self.connected.is_set():
+                    raise ConnectionError(
+                        "relay connection down during send barrier")
+                if time.monotonic() > deadline:
+                    raise ConnectionError("relay send barrier timed out")
 
     def ping(self):
+        """Fire a Ping; the PONG sets the internal barrier event (consumed
+        by send())."""
         self._write(FrameType.PING, b"p")
 
     def watch_conns(self, watch=True):
@@ -1142,11 +1190,20 @@ class RelayClient:
                 break
             except _ConnClosed:
                 break
+            except (TimeoutError, OSError):
+                # socket timeout/reset: treat as dropped connection so the
+                # connected flag is cleared and auto-reconnect runs below.
+                break
             if ftype == FrameType.SERVER_INFO:
                 try:
                     self._last_server_info = json.loads(payload or b"{}")
                 except ValueError:
                     pass
+            elif ftype == FrameType.PONG:
+                # PONG is the send() write-barrier signal, not application
+                # data: consume it here so the inbox stays application-only.
+                self._pong.set()
+                continue
             elif ftype == FrameType.RESTARTING:
                 try:
                     self.received_restarting = json.loads(payload or b"{}")
