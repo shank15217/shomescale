@@ -95,12 +95,16 @@ class TestEnginesSave0600(unittest.TestCase):
         self.assertEqual(mode(os.path.join(self.dir, auth.ADMINS_FILE)), 0o600)
 
     def test_key_engine(self):
-        from shomescale_rotation import KeyEngine, KEYSTORE_FILE
+        # R2.2: the engine writes pubkeys.json (public material, still
+        # 0600 — it is topology) plus escrow.json ONLY while legacy
+        # private keys await migration. Both must be 0600.
+        from shomescale_rotation import KeyEngine, PUBKEYS_FILE, ESCROW_FILE
         with unittest.mock.patch("shomescale_rotation.generate_keypair",
                                  fake_generate_keypair):
             keys = KeyEngine(self.dir)
             keys.create_keypair("peer-1")
-        self.assertEqual(mode(os.path.join(self.dir, KEYSTORE_FILE)), 0o600)
+        self.assertEqual(mode(os.path.join(self.dir, PUBKEYS_FILE)), 0o600)
+        self.assertEqual(mode(os.path.join(self.dir, ESCROW_FILE)), 0o600)
 
     def test_peers_store(self):
         from shomescale_store import PeersStore

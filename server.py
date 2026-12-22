@@ -151,8 +151,8 @@ def handle_client(conn, addr, api_or_store, admins=None, limiter=None,
             return
 
         if action in auth.PEER_ACTIONS:
-            ident = _auth_peer(req, addr, store, limiter, conn)
-            response = _dispatch_peer(action, req, ident, addr, store)
+            ident, eff_req = _auth_peer(req, addr, store, limiter, conn)
+            response = _dispatch_peer(action, eff_req, ident, addr, store)
         elif action in auth.ADMIN_ACTIONS:
             _auth_admin(req, addr, store, limiter, conn, admins,
                         auth.ADMIN_ACTIONS[action])
@@ -169,22 +169,50 @@ def handle_client(conn, addr, api_or_store, admins=None, limiter=None,
             local_endpoint = req.get("local_endpoint")
             if local_endpoint is not None:
                 local_endpoint = auth.require_ipv4_endpoint(local_endpoint)
-            ok, response = store.register(
-                name,
-                req["pubkey"],
-                f"{addr[0]}:{port}",
-                local_endpoint=local_endpoint,
-            )
+            if req.get("device_pub") or req.get("node_pub"):
+                # KEY-HIERARCHY v2 (R2.2): client generated everything;
+                # the server receives PUBLIC halves plus a device-key
+                # signature and NEVER sees a private key.
+                ok, response = store.register_v2(
+                    name,
+                    req.get("device_pub", ""),
+                    req.get("node_pub", ""),
+                    f"{addr[0]}:{port}",
+                    local_endpoint=local_endpoint,
+                    enroll_msg=req.get("enroll"),
+                    device_sig=req.get("device_sig"),
+                )
+            else:
+                # LEGACY dual-accept window (pre-v2 clients, e.g. the
+                # un-upgraded Pis): server mints the keypair and hands
+                # the private half to the registering peer exactly once;
+                # it is quarantined in escrow.json until the peer
+                # migrates via a proven rotate, or is revoked.
+                ok, response = store.register(
+                    name,
+                    req["pubkey"],
+                    f"{addr[0]}:{port}",
+                    local_endpoint=local_endpoint,
+                )
+                if ok:
+                    # Private key goes ONLY to the registering peer itself.
+                    uid = response.get("uuid")
+                    if uid:
+                        privkey, _, gen = store.keys.get_keypair(uid) \
+                            if hasattr(store, "keys") else store.get_keypair(uid)
+                        if privkey:
+                            response["privkey"] = privkey
+                            response["legacy_escrow"] = True
             if ok:
-                # Private key goes ONLY to the registering peer itself.
-                uid = response.get("uuid")
-                if uid:
-                    privkey, _, gen = store.keys.get_keypair(uid) \
-                        if hasattr(store, "keys") else store.get_keypair(uid)
-                    if privkey:
-                        response["privkey"] = privkey
+                # R2.4: enrollment may be gated (auth key required and/or
+                # device approval on) -> the fresh device may come back
+                # pending_approval instead of active.
+                if response.get("status") == "pending_approval":
+                    logger.info("device %s (%s) awaiting approval",
+                                response.get("device_id"), name)
                 # S2: registration may carry first route advertisement.
                 adv = req.get("advertised_routes")
+                uid = response.get("uuid")
                 if uid and adv is not None and hasattr(store, "advertise"):
                     _, adv_resp = store.advertise(uid, adv)
                     response["routes"] = adv_resp
@@ -331,9 +359,15 @@ def _auth_peer(req, addr, store, limiter, conn):
             # F-3: auth helpers never count — handle_client is the single
             # fail() site (a bad/replayed server_nonce still fails once there).
             raise
-        return _verify_peer_proof(uid, registered_pub, eph_priv,
-                                  client_nonce, issued_nonce,
-                                  a2.get("proof"), addr, limiter, store)
+        ident = _verify_peer_proof(uid, registered_pub, eph_priv,
+                                   client_nonce, issued_nonce,
+                                   a2.get("proof"), addr, limiter, store)
+        # The issued nonce binds any second-message payload (e.g. the
+        # `rotate` device signature) to THIS authenticated connection.
+        ident["server_nonce"] = issued_nonce
+        # Dispatch acts on the AUTHENTICATED second message, which is
+        # where rotate payloads ride (first message carries only auth).
+        return ident, req2
 
     # Single-message path (proof supplied up front is only valid if the
     # client already knows server nonces - never happens; reject hard).
@@ -484,6 +518,32 @@ def _dispatch_peer(action, req, ident, addr, store):
                          or adv_resp.get("rejected")):
                 response["routes"] = adv_resp
         return response
+    if action == "rotate":
+        # Key-hierarchy v2 rotation (R2.2). Reaching this line already
+        # proves the CURRENT node key (wg-keyproof above). The store
+        # enforces the SECOND proof: an Ed25519 device signature over
+        # the canonical rotate message bound to this connection's
+        # server nonce. First rotate of a legacy peer doubles as
+        # migration: it must carry device_pub and deletes the escrow.
+        rotate_msg = req.get("rotate")
+        if isinstance(rotate_msg, dict):
+            rotate_msg = dict(rotate_msg)
+            if rotate_msg.get("server_nonce") != ident.get("server_nonce"):
+                raise auth.AuthError("bad_challenge",
+                                     "device signature is bound to a "
+                                     "different challenge")
+            rotate_msg["server_nonce"] = ident.get("server_nonce", "")
+        ok, response = store.rotate_node(
+            uid,
+            req.get("new_node_pub", ""),
+            rotate_msg=rotate_msg,
+            device_sig=req.get("device_sig"),
+            device_pub=req.get("device_pub"),
+        )
+        if ok:
+            logger.info("Node key rotated for %s (gen %s)", uid,
+                        response.get("key_generation"))
+        return response
     if action == "get_peers":
         # ACL filtering is bound to the AUTHENTICATED identity: the store
         # resolves uuid -> canonical name INTERNALLY (AclEngine matches on
@@ -538,13 +598,19 @@ def _dispatch_peer(action, req, ident, addr, store):
             # before dispatch; never answer with a bare error that could be
             # mistaken for a transient failure by a revoked daemon.
             raise auth.AuthError("revoked", "peer key material revoked")
-        # F2: migrated legacy peers have no server-side private key
-        # (privkey=None in keystore until the first rotation). Tell the
-        # daemon explicitly so it KEEPS its locally generated keypair
-        # instead of installing garbage; a generic error would read as a
-        # transient fetch failure and retry forever.
+        # F2: migrated legacy peers have no server-side private key;
+        # under key-hierarchy v2 NO peer has one. Tell the daemon
+        # explicitly (with the current generation so it can tell a
+        # forced rotation from its steady state) so it KEEPS its locally
+        # generated keypair instead of installing garbage; a generic
+        # error would read as a transient fetch failure and retry forever.
+        _pv, _pu, gen = store.keys.get_keypair(uid)
         return {"status": "error", "code": "rotation_required",
-                "msg": "legacy key not held by server; "
+                "key_generation": gen,
+                "msg": "key is client-generated; server holds no private "
+                       "material — drive a client-side `rotate` to migrate"
+                       if store.keys.provenance(uid) != "escrow" else
+                       "legacy key not held by server; "
                        "trigger key rotation to migrate"}
     return {"status": "error", "msg": f"Unknown action: {action}"}
 
