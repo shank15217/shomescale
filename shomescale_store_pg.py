@@ -620,6 +620,33 @@ class PgStore:
         row = cur.fetchone()
         return (str(row[0]), row[1]) if row else None
 
+    def _resolve_viewer(self, cur, source_name, source_uuid):
+        """Resolve a VIEWER identity to (uuid, canonical name, revoked).
+
+        Mirrors PeersStore._get_peers_impl resolution order exactly:
+        source_uuid first, then source_name (which may itself be a uuid
+        or a name); the first identifier that resolves wins. AclEngine
+        matches peer NAMES, so every ACL path must evaluate against the
+        canonical name, never the raw identifier — production dispatch
+        (server._dispatch_peer) passes ONLY the authenticated uuid.
+
+        Returns (None, None, False) for an unresolvable identity.
+        """
+        for ident in (source_uuid, source_name):
+            if not ident:
+                continue
+            cur.execute(
+                "SELECT p.peer_uuid::text, p.name, "
+                " COALESCE(k.revoked, FALSE) "
+                "FROM peers p "
+                "LEFT JOIN keys k ON k.peer_uuid = p.peer_uuid "
+                "WHERE p.peer_uuid::text = %s OR p.name = %s",
+                (ident, ident))
+            row = cur.fetchone()
+            if row:
+                return str(row[0]), row[1], bool(row[2])
+        return None, None, False
+
     def revoke_peer(self, name_or_uuid):
         """Revoke a peer by name or uuid. One transaction: flags the
         keyset revoked, marks the peer offline, bumps config_epoch."""
@@ -710,7 +737,25 @@ class PgStore:
     def get_peers(self, source_name=None, source_uuid=None,
                   include_self=False):
         with self.lock:
-            self._connect()
+            conn = self._connect()
+            cur = conn.cursor()
+            try:
+                viewer_uuid, viewer_name, viewer_revoked = \
+                    self._resolve_viewer(cur, source_name, source_uuid)
+            finally:
+                cur.close()
+            if viewer_revoked:
+                # Fail-closed defense-in-depth, JSON parity: a revoked
+                # identity never receives a peer list (unified contract:
+                # server turns None into the revoked AuthError).
+                logger.warning("get_peers from revoked peer %s; denied",
+                               viewer_name)
+                return None
+            if viewer_name is None:
+                logger.warning(
+                    "get_peers from unresolvable identity %r; "
+                    "returning no peers", source_uuid or source_name)
+                return []
             rows = self._peer_rows(online_only=True)
             candidates = []
             for (uid, name, pubkey, endpoint, local_endpoint, _online,
@@ -720,11 +765,8 @@ class PgStore:
                     # instant the flag lands (same as the JSON backend).
                     continue
                 uid = str(uid)
-                if not include_self:
-                    if source_name and name == source_name:
-                        continue
-                    if source_uuid and uid == str(source_uuid):
-                        continue
+                if not include_self and uid == viewer_uuid:
+                    continue
                 candidates.append({
                     "name": name,
                     "uuid": uid,
@@ -735,8 +777,9 @@ class PgStore:
                     "allowed_ips": (ip + "/32") if ip else None,
                     "key_generation": int(kgen) if kgen else 0,
                 })
-            return self.acls.filter_peers(source_name or source_uuid,
-                                          candidates)
+            # ACL rules match peer NAMES: filter against the resolved
+            # canonical name, never the raw identifier (F-1).
+            return self.acls.filter_peers(viewer_name, candidates)
 
     def get_peers_with_epoch(self, source_name=None, source_uuid=None,
                              include_self=False):
@@ -779,6 +822,22 @@ class PgStore:
     def _peer_rows_filtered(self, conn, source_name, source_uuid,
                             include_self):
         cur = conn.cursor()
+        try:
+            viewer_uuid, viewer_name, viewer_revoked = \
+                self._resolve_viewer(cur, source_name, source_uuid)
+        finally:
+            cur.close()
+        if viewer_revoked:
+            # Unified revoked contract (JSON parity): None, not [].
+            logger.warning("get_peers from revoked peer %s; denied",
+                           viewer_name)
+            return None
+        if viewer_name is None:
+            logger.warning(
+                "get_peers from unresolvable identity %r; returning no peers",
+                source_uuid or source_name)
+            return []
+        cur = conn.cursor()
         cur.execute(
             "SELECT p.peer_uuid, p.name, p.pubkey, p.endpoint, "
             " p.local_endpoint, l.internal_ip, k.pubkey, k.key_generation "
@@ -793,11 +852,8 @@ class PgStore:
         for (uid, name, pubkey, endpoint, local_endpoint, ip,
              kpub, kgen) in rows:
             uid = str(uid)
-            if not include_self:
-                if source_name and name == source_name:
-                    continue
-                if source_uuid and uid == str(source_uuid):
-                    continue
+            if not include_self and uid == viewer_uuid:
+                continue
             candidates.append({
                 "name": name, "uuid": uid, "pubkey": kpub or pubkey,
                 "endpoint": endpoint, "local_endpoint": local_endpoint,
@@ -805,7 +861,9 @@ class PgStore:
                 "allowed_ips": (ip + "/32") if ip else None,
                 "key_generation": int(kgen) if kgen else 0,
             })
-        return self.acls.filter_peers(source_name or source_uuid, candidates)
+        # ACL rules match peer NAMES: filter against the resolved
+        # canonical name, never the raw identifier (F-1).
+        return self.acls.filter_peers(viewer_name, candidates)
 
     def get_status(self):
         with self.lock:
