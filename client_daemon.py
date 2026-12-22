@@ -14,7 +14,8 @@ from shomescale_ha import (EpochGuard, FailoverManager, load_peer_cache,
 from client_wireguard import (ensure as ensure_wg, generate_conf, get_local_ip, is_up,
                                verify_listening_port, restart as wg_restart,
                                update as wg_update, wg_down)
-from client_dns import (setup_dns, clean_dns, materialize_peer_dns,
+from client_dns import (setup_dns, clean_dns, resync_dns,
+                        materialize_peer_dns,
                         apply_dns_policy, load_dns_policy, PEER_HOSTS)
 from client_features import load_features, log_effective_features
 from client_routes import RouteManager
@@ -26,6 +27,10 @@ import client_nat
 logger = logging.getLogger("shomescale-daemon")
 
 _stop_requested = False
+
+# P3: how often the applied resolver state is re-asserted (DHCP-renew /
+# manager-restart drift recovery).
+DNS_RESYNC_INTERVAL = 60
 
 
 class PeerRevokedError(RuntimeError):
@@ -210,10 +215,62 @@ def run(config, config_file, server_host=None, server_port=None):
         except OSError as e:
             logger.warning("Could not persist epoch: %s", e)
 
-    # Set up DNS forwarding (dnsmasq + resolv.conf). Materialised records
-    # answer first; the directory server is the fallback only.
-    active_host, active_port = _server()
-    setup_dns(active_host, server_dns_port=53)
+    # P3 (t_58bbde0e): DNS is applied ONLY once the session is proven:
+    # tunnel up AND at least one guard-accepted server payload. A daemon
+    # start against an unreachable directory server therefore leaves the
+    # host resolver state byte-unchanged and never starts dnsmasq
+    # (QA-L DNS-14). resync re-asserts the resolver after network
+    # changes (DHCP renew) via the active adapter.
+    payload_proven = {"ok": False}
+    dns_gate = {"applied": None, "resync_at": 0.0}
+
+    def _dns_apply_once():
+        if dns_gate["applied"] is not None:
+            return
+        if not config.get("accept_dns", True):
+            dns_gate["applied"] = False
+            logger.info("accept_dns=false: device opted out of DNS "
+                        "management; nothing applied (rollback-only)")
+            try:
+                clean_dns()
+            except Exception as e:
+                logger.warning("declined-DNS cleanup pass failed: %s", e)
+            return
+        if not payload_proven["ok"]:
+            return
+        try:
+            up = is_up()
+        except Exception:
+            up = False
+        if not up:
+            logger.info("DNS apply deferred: tunnel not up yet")
+            return
+        try:
+            st = setup_dns(_server()[0], server_dns_port=53,
+                           accept_dns=True)
+        except Exception as e:
+            logger.error("DNS setup failed: %s", e)
+            return
+        dns_gate["applied"] = bool(st.get("applied"))
+        if st.get("applied"):
+            logger.info("DNS applied via %s adapter", st.get("adapter"))
+        else:
+            logger.warning("DNS not applied: %s", st.get("reason"))
+
+    def _dns_resync():
+        now = time.time()
+        if dns_gate["applied"] and now >= dns_gate["resync_at"]:
+            dns_gate["resync_at"] = now + DNS_RESYNC_INTERVAL
+            try:
+                resync_dns(_server()[0])
+            except Exception as e:
+                logger.warning("dns resync failed: %s", e)
+
+    # A device that DECLINED DNS management runs its rollback-only pass at
+    # boot even if the server is never reached (cleanup never needs the
+    # control plane; application does).
+    if not config.get("accept_dns", True):
+        _dns_apply_once()
 
     # Fetch current keypair from server (handles key rotation recovery).
     # A PeerRevokedError here is fatal-by-design: it propagates.
@@ -449,6 +506,12 @@ def run(config, config_file, server_host=None, server_port=None):
                                                    ref["cidr"], ref["reason"])
                             except Exception as e:
                                 logger.error("router apply failed: %s", e)
+
+                        # P3: a guard-ACCEPTED payload is the connectivity
+                        # proof. DNS may now be applied (if the tunnel is
+                        # up too). Rejected epochs never reach this line.
+                        payload_proven["ok"] = True
+                        _dns_apply_once()
                     last_peer_check = now
                 else:
                     logger.error("Peer fetch rejected: %s", peers_resp.get("msg"))
@@ -499,6 +562,7 @@ def run(config, config_file, server_host=None, server_port=None):
             logger.exception("Unexpected daemon error: %s", e)
             consecutive_failures += 1
 
+        _dns_resync()
         time.sleep(shared.HEARTBEAT_INTERVAL)
 
     logger.info("Daemon loop exited.")

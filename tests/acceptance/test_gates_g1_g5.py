@@ -28,11 +28,9 @@ def test_g5_no_process_name_killing():
                                r.stdout)
 
 
-test_g5_no_process_name_killing = pytest.mark.xfail(
-    strict=True, reason="G5 RED on main @de20b84 — client_dns.py:152 kills "
-    "dnsmasq by process name (harness caught this live 2026-12-21); P-series DNS "
-    "card owns replacing it with PID-tracked shutdown")(
-    test_g5_no_process_name_killing)
+# G5 LANDED in P3 (t_58bbde0e): the process-name sweep was deleted;
+# resolver lifecycle is adapter + pidfile scoped. This row flipped from
+# strict-xfail to a passing regression guard (the designed flip).
 
 
 def _walk_keys(node, path="root"):

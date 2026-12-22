@@ -1,19 +1,26 @@
 #!/usr/bin/env python3
-"""shomescale client DNS setup - dnsmasq forwarding for *.shomescale
+"""shomescale client DNS setup - dnsmasq forwarding + resolver adapters.
 
 Configures a local dnsmasq that:
 - Forwards *.shomescale queries to the directory server DNS (port 53)
 - Forwards all other queries to upstream gateway
 
-Ownership-safe lifecycle:
+Ownership-safe lifecycle (P3, t_58bbde0e):
 - We only ever stop the dnsmasq WE started (verified via PID file +
-  /proc/<pid>/cmdline), never a global `pkill dnsmasq`.
-- /etc/resolv.conf is only modified when we hold a backup of its
-  original contents (or take one right now), and modifications are
-  always marked so a third-party edit is detected and respected.
-- If resolv.conf is a symlink (systemd-resolved etc.) we replace the
-  link itself (never write through it) and restore the exact link on
-  cleanup, using a metadata sidecar file.
+  /proc/<pid>/cmdline) — never a name-based process sweep that would
+  take down an unrelated Pi-hole (G5).
+- How the SYSTEM resolver is pointed at us is decided by the adapter
+  layer in client_resolvers: systemd-resolved (per-link resolvectl),
+  NetworkManager (per-profile nmcli), openresolv (resolvconf interface
+  registration), plain /etc/resolv.conf (last resort, managed marker +
+  baseline backup + preserve rule). No supported adapter detected means
+  we REFUSE to touch DNS rather than half-manage it.
+- setup_dns() is a no-op when the device declined DNS management
+  (accept_dns=false in config.json), and it APPLIES NOTHING (not even
+  its dnsmasq config) in that case.
+- The daemon calls setup_dns only after the tunnel is up and an
+  accepted server payload proved connectivity (client_daemon gate);
+  resync_dns() re-asserts after network changes (DHCP renew).
 """
 
 import json
@@ -22,10 +29,11 @@ import os
 import shutil
 import signal
 import subprocess
-import sys
+
 import time
 
 import shared
+import client_resolvers
 from shomescale_dns_policy import (DnsPolicy, PolicyError,
                                    render_resolver_config)
 
@@ -38,6 +46,14 @@ RESOLV_CONF_BACKUP = "/etc/resolv.conf.shomescale.bak"
 RESOLV_META = RESOLV_CONF_BACKUP + ".meta"
 MANAGED_MARKER = "# Managed by shomescale client"
 PEER_HOSTS = "/var/lib/shomescale/peer-hosts"
+# The address our dnsmasq answers on (P4 will add the reserved Quad100
+# address alongside it).
+LISTEN_ADDRESS = "127.0.0.1"
+# Adapter lifecycle state (see client_resolvers / docs/DNS-RESOLVERS.md).
+ADAPTER_STATE = client_resolvers.ADAPTER_STATE
+# Prefix for manager-world probes (/run/systemd/resolve etc.). "" in
+# production; tests build fake worlds under a tmp root.
+ADAPTER_ROOT = ""
 
 # --- P2 policy surface -----------------------------------------------------
 # The RENDERED policy file (dnsmasq flavour) is a new, separate artefact:
@@ -228,74 +244,204 @@ def materialize_peer_dns(peers, hosts_path=None):
 # Public API
 # ---------------------------------------------------------------------------
 
-def setup_dns(server_ip, server_dns_port=53):
-    """Configure dnsmasq to forward *.shomescale to the directory server DNS."""
+# Default places to look for the client config when accept_dns is not
+# passed explicitly (QA-L DNS-11 contract: config.json decides).
+CONFIG_CANDIDATES = ("/etc/shomescale/config.json",
+                     os.path.join(os.path.dirname(os.path.realpath(__file__)),
+                                  "config.json"))
+
+TUNNEL_LINK = "wg0"
+
+
+def _config_accept_dns(config_path=None):
+    """accept_dns from config.json (default True), never raises."""
+    paths = [config_path] if config_path else list(CONFIG_CANDIDATES)
+    for p in paths:
+        if not p:
+            continue
+        try:
+            with open(p) as f:
+                cfg = json.load(f)
+            return bool(cfg.get("accept_dns", True))
+        except (OSError, ValueError):
+            continue
+    return True
+
+
+def _adapter_paths():
+    """Build AdapterPaths from the CURRENT module globals so tests (and
+    packaging with a different root) can retarget every path."""
+    return client_resolvers.AdapterPaths(
+        root=ADAPTER_ROOT,
+        resolv_conf=RESOLV_CONF,
+        resolv_backup=RESOLV_CONF_BACKUP,
+        resolv_meta=RESOLV_META,
+        dnsmasq_conf=DNSMASQ_CONF,
+        state_file=ADAPTER_STATE)
+
+
+def _plain_factory():
+    """Factory for the last-resort file adapter, bound to our marker and
+    the currently captured upstreams."""
+    def factory(marker):
+        return client_resolvers.ResolvConfAdapter(
+            marker or MANAGED_MARKER,
+            upstream_ns=list(_upstream_ns),
+            listen_address=LISTEN_ADDRESS)
+    return factory
+
+
+def _detect_adapter(paths):
+    """Selection point (patchable in tests)."""
+    return client_resolvers.detect_adapter(paths,
+                                           plain_factory=_plain_factory())
+
+
+def _resolver_spec(server_ip, server_dns_port):
+    search = list(_search_domains)
+    if shared.DNS_DOMAIN not in search:
+        search.append(shared.DNS_DOMAIN)
+    return client_resolvers.ResolverSpec(
+        listen_address=LISTEN_ADDRESS,
+        zone=shared.DNS_DOMAIN,
+        search_domains=search,
+        link=TUNNEL_LINK,
+        server_ip=server_ip,
+        server_dns_port=server_dns_port)
+
+
+def setup_dns(server_ip, server_dns_port=53, accept_dns=None):
+    """Point the host's resolver at our dnsmasq via the detected adapter.
+
+    Returns a status dict {applied, adapter?, reason?}. NEVER raises for
+    a refusal: every "no" is a loud warning and zero mutations (QA-L
+    DNS-11/DNS-14: a declined device or an unproven session must leave
+    host resolver state byte-identical, dnsmasq unstarted, and no
+    shomescale dnsmasq conf written).
+    """
     global _upstream_ns
-    ensure_dnsmasq()
+    if accept_dns is None:
+        accept_dns = _config_accept_dns()
+    if not accept_dns:
+        rb = clean_dns()
+        return {"applied": False, "changed": rb.get("changed", False),
+                "reason": "accept_dns=false: nothing applied; "
+                          "pre-shomescale state restored"}
+
+    paths = _adapter_paths()
+
+    if not ensure_dnsmasq():
+        logger.warning("dnsmasq not installed; refusing to touch DNS "
+                       "(install dnsmasq or let packaging do it)")
+        return {"applied": False,
+                "reason": "dnsmasq not installed (refusing)"}
 
     # Determine upstream nameservers from the ORIGINAL resolv.conf:
-    # our backup if one exists, otherwise the live file (minus our own
-    # localhost entry, which would make dnsmasq query itself).
+    # our baseline backup if one exists, otherwise the live file (minus
+    # our own addresses, which would make dnsmasq query itself).
     if os.path.exists(RESOLV_CONF_BACKUP):
         _read_resolv_conf(RESOLV_CONF_BACKUP)
     else:
         _read_resolv_conf()
-        _upstream_ns = [ns for ns in _upstream_ns if ns not in ("127.0.0.1", "::1", "localhost")]
+        _upstream_ns = [ns for ns in _upstream_ns
+                        if ns not in ("127.0.0.1", "::1", "127.0.0.53",
+                                      LISTEN_ADDRESS)]
     if not _upstream_ns:
-        _upstream_ns = ["192.168.35.1"]
+        _upstream_ns = list(client_resolvers.FALLBACK_UPSTREAM)
 
-    # --- resolv.conf ownership decision ---
-    # We may only rewrite resolv.conf if:
-    #   (a) we back it up right now (first run), or
-    #   (b) our backup exists AND the current file is ours (marker) or
-    #       untouched since the backup.
-    # If someone else edited resolv.conf while our backup existed, we
-    # refuse to clobber their changes.
-    may_write_resolv = False
-    if not os.path.exists(RESOLV_CONF_BACKUP):
-        _write_backup()
-        may_write_resolv = True
-        logger.info("Backed up %s to %s", RESOLV_CONF, RESOLV_CONF_BACKUP)
-    elif _resolv_is_ours() or _resolv_matches_backup():
-        may_write_resolv = True
-    else:
+    adapter = _detect_adapter(paths)
+    if adapter is None:
         logger.warning(
-            "%s was modified by someone else while a shomescale backup exists; "
-            "leaving it alone (dnsmasq is still configured, but system resolution "
-            "is not pointed at 127.0.0.1)", RESOLV_CONF,
-        )
+            "No supported resolver adapter detected (no systemd-resolved, "
+            "no NetworkManager, no openresolv, no plain writable "
+            "resolv.conf); REFUSING to manage DNS rather than half-manage "
+            "it. The mesh itself is unaffected; *.shomescale resolution "
+            "via the system resolver is not available.")
+        return {"applied": False,
+                "reason": "no supported resolver adapter detected"}
 
-    # Write dnsmasq config
+    # Write our dnsmasq config and (re)start OUR instance only.
     _write_dnsmasq_conf(server_ip, server_dns_port)
-
-    # Update /etc/resolv.conf to point to localhost first
-    if may_write_resolv:
-        _write_resolv_conf()
-
-    # Restart OUR dnsmasq instance (never a foreign one)
     _stop_own_dnsmasq()
     _start_dnsmasq()
-    logger.info("DNS setup complete. *.shomescale -> %s (port %d)", server_ip, server_dns_port)
+
+    spec = _resolver_spec(server_ip, server_dns_port)
+    ok, detail = adapter.apply(paths, spec)
+    if not ok:
+        logger.warning("resolver adapter %s failed to apply: %s — rolling "
+                       "back, host DNS left exactly as found", adapter.name,
+                       detail)
+        adapter.rollback(paths)
+        _stop_own_dnsmasq()
+        if os.path.exists(DNSMASQ_CONF):
+            os.remove(DNSMASQ_CONF)
+        client_resolvers.clear_state(paths)
+        return {"applied": False, "adapter": adapter.name,
+                "reason": f"apply failed: {detail}"}
+    if not adapter.verify(paths, spec):
+        logger.warning("resolver adapter %s verify failed after apply — "
+                       "rolling back", adapter.name)
+        adapter.rollback(paths)
+        _stop_own_dnsmasq()
+        if os.path.exists(DNSMASQ_CONF):
+            os.remove(DNSMASQ_CONF)
+        client_resolvers.clear_state(paths)
+        return {"applied": False, "adapter": adapter.name,
+                "reason": "verify failed after apply"}
+
+    logger.info("DNS setup complete via %s adapter. *.shomescale -> %s "
+                "(port %d)", adapter.name, server_ip, server_dns_port)
+    return {"applied": True, "adapter": adapter.name}
 
 
 def clean_dns():
-    """Stop our dnsmasq, remove our config, restore the original resolv.conf."""
-    _stop_own_dnsmasq()
+    """Stop our dnsmasq, undo the adapter installation, preserve foreign
+    resolver state. Safe to call when nothing was ever applied."""
+    paths = _adapter_paths()
+    state = client_resolvers.load_state(paths) or {}
+    adapter = client_resolvers.adapter_by_name(
+        state.get("adapter"), plain_factory=_plain_factory())
+    if adapter is None:
+        adapter = _plain_factory()("")
 
-    if os.path.exists(RESOLV_CONF_BACKUP):
-        _restore_backup()
-        logger.info("Restored %s from backup", RESOLV_CONF)
-    elif _resolv_is_ours():
-        logger.warning(
-            "%s carries the shomescale marker but no backup exists; not touching it",
-            RESOLV_CONF,
-        )
+    _stop_own_dnsmasq()
+    ok, detail = adapter.rollback(paths)
+    if not ok:
+        logger.warning("resolver adapter %s rollback incomplete: %s",
+                       adapter.name, detail)
 
     if os.path.exists(DNSMASQ_CONF):
         os.remove(DNSMASQ_CONF)
         logger.info("Removed dnsmasq config %s", DNSMASQ_CONF)
 
-    logger.info("DNS cleanup complete")
+    changed = bool(state) or os.path.exists(RESOLV_CONF_BACKUP)
+    client_resolvers.clear_state(paths)
+    logger.info("DNS cleanup complete (adapter %s, preserved-rule aware)",
+                adapter.name)
+    return {"changed": changed, "adapter": adapter.name}
+
+
+def resync_dns(server_ip=None, server_dns_port=53):
+    """Re-assert resolver state after a network change (DHCP renew).
+
+    The plain file adapter re-baselines from the CURRENT (freshly DHCP'd)
+    content before re-applying, so a later rollback restores the NEW
+    upstream state, never a stale one. Manager adapters only re-apply if
+    their mechanical verify failed. No-op when nothing is applied.
+    """
+    paths = _adapter_paths()
+    state = client_resolvers.load_state(paths)
+    if not state:
+        return {"resynced": False, "reason": "no adapter state: nothing "
+                                             "was applied"}
+    adapter = client_resolvers.adapter_by_name(
+        state.get("adapter"), plain_factory=_plain_factory())
+    if adapter is None:
+        return {"resynced": False, "reason": "unknown adapter in state"}
+    spec = _resolver_spec(server_ip or state.get("server_ip") or "",
+                          server_dns_port)
+    ok = adapter.resync(paths, spec)
+    return {"resynced": bool(ok), "adapter": adapter.name}
 
 
 # ---------------------------------------------------------------------------
@@ -321,50 +467,8 @@ def _read_resolv_conf(path=None):
                 _upstream_ns.append(parts[1])
             if parts and parts[0] == "search":
                 _search_domains.extend(parts[1:])
-    except FileNotFoundError:
+    except OSError:
         pass
-
-
-def _resolv_is_ours():
-    """True if resolv.conf currently carries our managed marker."""
-    try:
-        with open(RESOLV_CONF) as f:
-            return MANAGED_MARKER in f.read()
-    except OSError:
-        return False
-
-
-def _resolv_matches_backup():
-    """True if resolv.conf content is unchanged since our backup."""
-    try:
-        with open(RESOLV_CONF) as f:
-            current = f.read()
-        with open(RESOLV_CONF_BACKUP) as f:
-            backup = f.read()
-        return current == backup
-    except OSError:
-        return False
-
-
-def _write_backup():
-    """Snapshot resolv.conf (following symlinks) plus link metadata.
-
-    The metadata lets _restore_backup recreate a symlink exactly instead
-    of having written through it.
-    """
-    meta = {"is_symlink": os.path.islink(RESOLV_CONF)}
-    if meta["is_symlink"]:
-        meta["link_target"] = os.readlink(RESOLV_CONF)
-    try:
-        with open(RESOLV_CONF) as f:
-            content = f.read()
-        with open(RESOLV_CONF_BACKUP, "w") as f:
-            f.write(content)
-        with open(RESOLV_META, "w") as f:
-            json.dump(meta, f)
-    except OSError as e:
-        logger.error("Failed to back up %s: %s", RESOLV_CONF, e)
-        raise
 
 
 def _atomic_write(path, content):
@@ -377,34 +481,6 @@ def _atomic_write(path, content):
     with open(tmp, "w") as f:
         f.write(content)
     os.replace(tmp, path)
-
-
-def _restore_backup():
-    """Restore resolv.conf (regular file content or exact symlink) and drop sidecars."""
-    meta = {}
-    if os.path.exists(RESOLV_META):
-        try:
-            with open(RESOLV_META) as f:
-                meta = json.load(f)
-        except (OSError, ValueError):
-            meta = {}
-
-    if meta.get("is_symlink") and meta.get("link_target"):
-        # We only ever replaced the link, never its target, so recreating
-        # the link restores the original state exactly.
-        if os.path.lexists(RESOLV_CONF):
-            os.remove(RESOLV_CONF)
-        os.symlink(meta["link_target"], RESOLV_CONF)
-    else:
-        with open(RESOLV_CONF_BACKUP) as f:
-            original = f.read()
-        _atomic_write(RESOLV_CONF, original)
-
-    for sidecar in (RESOLV_CONF_BACKUP, RESOLV_META):
-        try:
-            os.remove(sidecar)
-        except OSError:
-            pass
 
 
 def _write_dnsmasq_conf(server_ip, server_dns_port, hosts_file=None):
@@ -434,18 +510,6 @@ expand-hosts
     with open(DNSMASQ_CONF, "w") as f:
         f.write(content)
     logger.info("Wrote dnsmasq config to %s", DNSMASQ_CONF)
-
-
-def _write_resolv_conf():
-    """Update /etc/resolv.conf: point to localhost first, then upstream."""
-    content = f"{MANAGED_MARKER}\nnameserver 127.0.0.1\n"
-    for ns in _upstream_ns:
-        content += f"nameserver {ns}\n"
-    if _search_domains and "shomescale" not in _search_domains:
-        _search_domains.append("shomescale")
-    content += f"search {' '.join(_search_domains)}\n"
-    _atomic_write(RESOLV_CONF, content)
-    logger.info("Updated %s to use dnsmasq (127.0.0.1)", RESOLV_CONF)
 
 
 # ---------------------------------------------------------------------------
@@ -511,37 +575,21 @@ def _start_dnsmasq():
 
 
 # ---------------------------------------------------------------------------
-# dnsmasq install check
+# dnsmasq availability check
 # ---------------------------------------------------------------------------
 
 def ensure_dnsmasq():
-    """Install dnsmasq if not already present."""
+    """True if dnsmasq is present. We do NOT install packages from the
+    runtime path — package management belongs to P9 packaging; a client
+    that cannot find dnsmasq must REFUSE to touch DNS (setup_dns does),
+    never install software or exit the daemon behind the operator's back.
+    """
     try:
         subprocess.check_call(
             ["dnsmasq", "--version"],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
-        return
+        return True
     except (subprocess.CalledProcessError, FileNotFoundError):
-        pass
-
-    logger.info("dnsmasq not found. Installing...")
-    info = {}
-    if os.path.exists("/etc/os-release"):
-        with open("/etc/os-release") as f:
-            for line in f:
-                k, _, v = line.partition("=")
-                if v:
-                    info[k] = v.strip('"')
-    distro_id = info.get("ID", "").lower()
-    id_like = info.get("ID_LIKE", "").lower()
-
-    if distro_id in ("ubuntu", "debian") or "debian" in id_like:
-        subprocess.check_call(["apt-get", "update"], stdout=subprocess.DEVNULL)
-        subprocess.check_call(["apt-get", "install", "-y", "dnsmasq"])
-    elif distro_id in ("rhel", "rocky", "centos", "almalinux", "redhat") or "rhel" in id_like:
-        subprocess.check_call(["dnf", "install", "-y", "dnsmasq"])
-    else:
-        logger.error("Unsupported distro. Install dnsmasq manually.")
-        sys.exit(1)
+        return False
