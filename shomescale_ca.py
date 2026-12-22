@@ -326,6 +326,7 @@ class CertAuthority:
         """Create the CA (idempotent). Returns the CA cert PEM."""
         if self.initialized:
             return self.ca_cert_pem()
+        os.makedirs(os.path.dirname(self.key_file) or ".", exist_ok=True)
         seed = secrets.token_bytes(32)
         seed_b64 = base64.b64encode(seed).decode()
         pub = ed25519_pub_from_seed(seed)
@@ -362,7 +363,7 @@ class CertAuthority:
         standard base64) — the node generated the private half itself; the
         CA never sees it.
         """
-        if not self.initialized:
+        if not self.initialized or self._seed is None:
             raise RuntimeError("CA not initialized; run ca init")
         pub = base64.b64decode(tls_pub_b64)
         if len(pub) != 32:

@@ -33,6 +33,10 @@ ALLOWLIST = {
     "test_netns_s2.py": "bind() appears inside a quoted python -c script "
         "string executed INSIDE an isolated netns testbed (never a host "
         "listener); added on network-train stage D merge of S2",
+    "test_serve.py": "R2.8 Serve: ONE deliberate wildcard-address listen "
+        "in test_check_backend_refuses_wildcard_listener — it EXISTS to "
+        "assert check_backend REFUSES wildcard backends; the ephemeral "
+        "listener is closed in the same test (fixture-scoped, no daemon)",
 }
 
 LOOPBACK_TOKENS = ("127.0.0.1", "localhost", "LOOPBACK", "::1")
@@ -64,6 +68,8 @@ def _violations():
             for lineno, line in enumerate(text.splitlines(), 1):
                 if not BIND_RE.search(line):
                     continue
+                if line.lstrip().startswith("#"):
+                    continue  # comment-only line: no live bind can hide here
                 if any(tok in line for tok in LOOPBACK_TOKENS):
                     continue
                 if "connect_ex" in line or "connect(" in line:
