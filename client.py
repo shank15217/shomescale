@@ -227,6 +227,24 @@ def cmd_diag(paths):
     print("  missing: %s" % (d["missing"] or "none"))
     print("  extra:   %s" % (d["extra"] or "none"))
 
+    # S2b: route-HA snapshot written by the daemon (hairpin guard state +
+    # per-prefix primary visibility). Read-only; absent = no HA state yet.
+    ha_file = os.path.join(os.path.dirname(paths["config"]), "route_ha.json")
+    try:
+        with open(ha_file) as f:
+            ha = json.load(f)
+        print(ha.get("line", "route-ha-hairpin: clear"))
+        print("route-ha: policy=%s failover_s=%s prefixes=%s blackholes=%s"
+              % (ha.get("policy"), ha.get("failover_s"),
+                 ", ".join("%s@%s" % (p.get("cidr"), p.get("primary"))
+                           for p in ha.get("prefixes") or []) or "none",
+                 ", ".join(ha.get("blackholes") or []) or "none"))
+    except FileNotFoundError:
+        print("route-ha-hairpin: no route-HA state (manager/router role off, "
+              "or no HA netmap received yet)")
+    except (OSError, ValueError) as e:
+        print("route-ha-hairpin: state unreadable (%s)" % e)
+
     for key in ("net.ipv4.ip_forward", "net.ipv4.conf.all.rp_filter",
                 "net.ipv4.conf.wg0.rp_filter",
                 "net.ipv4.conf.all.src_valid_mark"):
