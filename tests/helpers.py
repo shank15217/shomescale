@@ -33,6 +33,10 @@ CHILD_BOOT = (
     "store = None\n"
     "if not cfg.get('read_only'):\n"
     "    store = PgStore(cfg['dsn'])\n"
+    "admins = None\n"
+    "if cfg.get('admins_file'):\n"
+    "    from shomescale_auth import AdminEngine\n"
+    "    admins = AdminEngine(cfg['admins_file'])\n"
     "api = ApiFront(store=store)\n"
     "ls = socket.socket(); ls.setsockopt(socket.SOL_SOCKET, "
     "socket.SO_REUSEADDR, 1)\n"
@@ -40,21 +44,27 @@ CHILD_BOOT = (
     "print('READY', flush=True)\n"
     "while True:\n"
     "    c, a = ls.accept()\n"
-    "    threading.Thread(target=handle_client, args=(c, a, api), "
+    "    threading.Thread(target=handle_client, args=(c, a, api, admins), "
     "daemon=True).start()\n"
 )
 
 
 class ApiServer:
-    """A coordination-API front process on 127.0.0.1:<port>."""
+    """A coordination-API front process on 127.0.0.1:<port>.
 
-    def __init__(self, dsn, read_only=False):
+    admins_file: optional path to an AdminEngine JSON (created by the
+    test with AdminEngine). Without it no admin credential is configured
+    and admin actions fail closed with `no_admins`.
+    """
+
+    def __init__(self, dsn, read_only=False, admins_file=None):
         import json
         s = socket.socket()
         s.bind(("127.0.0.1", 0))
         self.port = s.getsockname()[1]
         s.close()
-        cfg = {"dsn": dsn, "port": self.port, "read_only": read_only}
+        cfg = {"dsn": dsn, "port": self.port, "read_only": read_only,
+               "admins_file": admins_file}
         self.proc = subprocess.Popen(
             [sys.executable, "-u", "-c", CHILD_BOOT, json.dumps(cfg)],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
@@ -116,4 +126,15 @@ def wire_authed(host, port, req, peer, timeout=5):
     """
     import shomescale_auth
     return shomescale_auth.authed_request(host, port, req, peer=peer,
+                                          timeout=timeout)
+
+
+def wire_admin(host, port, req, admin, timeout=10):
+    """One admin-scoped request/response (admin-hmac envelope).
+
+    admin: {"admin_id": ..., "secret": ...} as returned by
+    shomescale_auth.AdminEngine.create.
+    """
+    import shomescale_auth
+    return shomescale_auth.authed_request(host, port, req, admin=admin,
                                           timeout=timeout)

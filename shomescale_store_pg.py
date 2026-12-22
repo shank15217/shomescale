@@ -599,16 +599,105 @@ class PgStore:
             finally:
                 cur.close()
 
+    # -- admin revocation management (F-2) ---------------------------------
+    #
+    # Same effects contract as PeersStore.revoke_peer/unrevoke_peer:
+    # credentials denied (get_peer_keys + the auth gate via keys.revoked),
+    # the peer disappears from every other peer's peer list AND from DNS
+    # (revoked filter in the peer views + online=FALSE), and heartbeats /
+    # re-registration are rejected by the auth gate. The auth gate checks
+    # is_revoked BEFORE dispatch, so online stays FALSE until the peer's
+    # next successful hello, which a revoked peer cannot send.
+
+    def _resolve_peer(self, cur, name_or_uuid):
+        """Resolve a name or uuid to (peer_uuid, name) inside a txn."""
+        if not name_or_uuid:
+            return None
+        cur.execute(
+            "SELECT peer_uuid, name FROM peers "
+            "WHERE peer_uuid::text = %s OR name = %s",
+            (name_or_uuid, name_or_uuid))
+        row = cur.fetchone()
+        return (str(row[0]), row[1]) if row else None
+
+    def revoke_peer(self, name_or_uuid):
+        """Revoke a peer by name or uuid. One transaction: flags the
+        keyset revoked, marks the peer offline, bumps config_epoch."""
+        with self.lock:
+            self._connect()
+            try:
+                with self._begin() as cur:
+                    resolved = self._resolve_peer(cur, name_or_uuid)
+                    if resolved is None:
+                        return False, {"status": "error",
+                                       "msg": "Unknown name or uuid"}
+                    uid, name = resolved
+                    cur.execute("UPDATE keys SET revoked = TRUE "
+                                "WHERE peer_uuid = %s", (uid,))
+                    cur.execute("UPDATE peers SET online = FALSE "
+                                "WHERE peer_uuid = %s", (uid,))
+                    self.next_epoch(cur)
+            except self._drv.errors.OperationalError as e:
+                self._reset_conn()
+                raise StoreUnavailable(f"store unreachable: {e}") from e
+        logger.info("Peer revoked: %s (%s)", name, uid)
+        return True, {
+            "status": "ok",
+            "uuid": uid,
+            "name": name,
+            "revoked": True,
+        }
+
+    def unrevoke_peer(self, name_or_uuid):
+        """Lift a revocation. Server-side only: there is NO automatic
+        client recovery (same contract as PeersStore.unrevoke_peer — the
+        revoked daemon wiped its keypair and never re-registers on its
+        own; see README 'Recovering a revoked node').
+
+        online deliberately stays FALSE: the entry returns to other
+        peers' views only when the peer itself checks in again, mirroring
+        the JSON backend."""
+        with self.lock:
+            self._connect()
+            try:
+                with self._begin() as cur:
+                    resolved = self._resolve_peer(cur, name_or_uuid)
+                    if resolved is None:
+                        return False, {"status": "error",
+                                       "msg": "Unknown name or uuid"}
+                    uid, name = resolved
+                    cur.execute("UPDATE keys SET revoked = FALSE "
+                                "WHERE peer_uuid = %s", (uid,))
+                    self.next_epoch(cur)
+            except self._drv.errors.OperationalError as e:
+                self._reset_conn()
+                raise StoreUnavailable(f"store unreachable: {e}") from e
+        logger.info("Revocation lifted: %s (%s)", name, uid)
+        return True, {
+            "status": "ok",
+            "uuid": uid,
+            "name": name,
+            "revoked": False,
+            # Contract (see docstring): the client is NOT recovered by
+            # this call; the operator must restore credentials or
+            # re-enroll the node manually.
+            "recovery": "manual",
+        }
+
     # -- reads ---------------------------------------------------------------
 
     def _peer_rows(self, online_only=False):
         conn = self._connect()
         cur = conn.cursor()
         try:
+            # k.revoked (13th column): peer VIEWS must exclude revoked
+            # entries (JSON backend drops them from all lists immediately);
+            # get_status keeps showing them, flagged, for the dashboard.
             cur.execute(
                 "SELECT p.peer_uuid, p.name, p.pubkey, p.endpoint, "
                 " p.local_endpoint, p.online, p.last_hello, p.registered_at, "
-                " p.meta, l.internal_ip, k.pubkey, k.key_generation "
+                " p.meta, l.internal_ip, k.pubkey, k.key_generation, "
+                " COALESCE(k.revoked, FALSE) "
                 "FROM peers p "
                 "LEFT JOIN ip_leases l ON l.peer_uuid = p.peer_uuid "
                 "LEFT JOIN keys k ON k.peer_uuid = p.peer_uuid"
@@ -625,7 +714,11 @@ class PgStore:
             rows = self._peer_rows(online_only=True)
             candidates = []
             for (uid, name, pubkey, endpoint, local_endpoint, _online,
-                 _lh, _ra, _meta, ip, kpub, kgen) in rows:
+                 _lh, _ra, _meta, ip, kpub, kgen, revoked) in rows:
+                if revoked:
+                    # Revoked peers are dropped from every peer list the
+                    # instant the flag lands (same as the JSON backend).
+                    continue
                 uid = str(uid)
                 if not include_self:
                     if source_name and name == source_name:
@@ -692,7 +785,8 @@ class PgStore:
             "FROM peers p "
             "LEFT JOIN ip_leases l ON l.peer_uuid = p.peer_uuid "
             "LEFT JOIN keys k ON k.peer_uuid = p.peer_uuid "
-            "WHERE p.online = TRUE ORDER BY p.name")
+            "WHERE p.online = TRUE AND k.revoked IS NOT TRUE "
+            "ORDER BY p.name")
         rows = cur.fetchall()
         cur.close()
         candidates = []
@@ -721,11 +815,14 @@ class PgStore:
         peers = []
         now = time.time()
         for (uid, name, pubkey, endpoint, _le, online, last_hello,
-             registered_at, meta, ip, _kp, _kg) in rows:
+             registered_at, meta, ip, _kp, _kg, revoked) in rows:
             peers.append({
                 "name": name, "uuid": str(uid), "internal_ip": ip,
                 "pubkey": pubkey, "endpoint": endpoint,
                 "online": bool(online),
+                # Dashboard surface (F-2): revoked peers stay VISIBLE in
+                # status, flagged; only the peer VIEWS drop them.
+                "revoked": bool(revoked),
                 "last_hello": last_hello or 0,
                 "time_since_hello": round(now - (last_hello or 0), 1),
                 "registered_at": registered_at or 0,
@@ -749,6 +846,8 @@ class PgStore:
             rows = self._peer_rows(online_only=True)
         records = {}
         for (uid, name, *_rest) in rows:
+            if _rest[10]:  # revoked column (row position 12 => _rest[10])
+                continue   # DNS stops resolving revoked peers (JSON parity)
             ip = _rest[5]  # internal_ip column position in _peer_rows
             if ip:
                 records[name.lower()] = ip
