@@ -24,7 +24,6 @@ runner only; both endpoints of every exchange are local).
 """
 
 import inspect
-import random
 import socket
 import struct
 import threading

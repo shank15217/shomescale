@@ -264,7 +264,7 @@ class TestIdentityStableRecords:
         store.register("sleeper", "pub", "1.2.3.4:51820")
         store.register("awake", "pub", "1.2.3.5:51820")
         # Force 'sleeper' offline via the normal timeout path.
-        for uid, info in store.peers.items():
+        for _uid, info in store.peers.items():
             if info["name"] == "sleeper":
                 info["last_hello"] = time.time() - shared.HEARTBEAT_TIMEOUT - 1
         store.timeout_check()
@@ -394,7 +394,7 @@ class TestTtlAndSizing:
                 server.udp_address[1],
                 raw_query("node-a.shomescale", udp_size=4096),
             )
-            msg = dns.message.from_wire(resp)
+            dns.message.from_wire(resp)  # must at least parse
             # OPT records are lifted into msg.options by dnspython; read the
             # additional RRs from the wire instead.
             opt = _parse_opt(resp)

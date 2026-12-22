@@ -27,9 +27,11 @@ import shomescale_auth as auth
 import server as server_mod
 from tests.test_auth import ServerHarness, fake_generate_keypair
 
-PEER_ONLY = ("hello", "get_peers", "get_keys", "report_path")
+PEER_ONLY = ("hello", "get_peers", "get_keys", "report_path",
+             "set_device_prefs")
 ADMIN_ONLY = ("rotate_keys", "reload_acls", "get_status", "revoke", "unrevoke",
-              "approve_route", "revoke_route", "list_routes")
+              "approve_route", "revoke_route", "list_routes",
+              "get_dns_policy", "set_dns_policy", "get_dns_audit")
 ALL_PRIVILEGED = PEER_ONLY + ADMIN_ONLY
 
 
@@ -41,6 +43,10 @@ def _extra(action, uuid):
         return {"uuid": uuid}
     if action in ("revoke", "unrevoke"):
         return {"peer": "someone"}
+    if action == "set_device_prefs":
+        return {"prefs": {"accept_dns": True}}
+    if action == "get_dns_audit":
+        return {"limit": 5}
     return {}
 
 
@@ -68,7 +74,7 @@ class SweepTestBase(unittest.TestCase):
 
 class TestActionEnumeration(SweepTestBase):
     def test_every_privileged_action_has_exactly_one_gate(self):
-        """PEER_ACTIONS ∪ ADMIN_ACTIONS covers exactly the 8 gated actions.
+        """PEER_ACTIONS ∪ ADMIN_ACTIONS covers exactly the gated actions.
 
         register is the ONLY unauthenticated action (bootstrap trust
         anchor, optional enroll token). Any new action must be added to
@@ -88,7 +94,7 @@ class TestActionEnumeration(SweepTestBase):
 
 
 class TestAnonymousSweep(SweepTestBase):
-    def test_all_eight_actions_denied_anonymously(self):
+    def test_all_privileged_actions_denied_anonymously(self):
         for action in ALL_PRIVILEGED:
             resp = self.srv.raw({"action": action,
                                  **_extra(action, self.alice_uid)})
@@ -152,7 +158,9 @@ class TestWrongScopeAdminSweep(SweepTestBase):
         for action, extra in (("get_status", {}), ("rotate_keys", {}),
                               ("reload_acls", {}),
                               ("revoke", {"peer": "ghost"}),
-                              ("unrevoke", {"peer": "ghost"})):
+                              ("unrevoke", {"peer": "ghost"}),
+                              ("get_dns_policy", {}),
+                              ("get_dns_audit", {"limit": 5})):
             resp = self.srv.admin({"action": action, **extra},
                                   self.ops_id, self.ops_secret)
             # revoke/unrevoke of an unknown peer legitimately error as

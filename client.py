@@ -246,6 +246,207 @@ def cmd_diag(paths):
 
 
 # ---------------------------------------------------------------------------
+# DNS policy CLI (P2): per-device opt-out + policy-aware status/query
+# ---------------------------------------------------------------------------
+
+def _tristate(value):
+    """Parse --accept-dns=true/false. Strict: garbage is an error, not False."""
+    v = str(value).strip().lower()
+    if v in ("true", "yes", "on", "1"):
+        return True
+    if v in ("false", "no", "off", "0"):
+        return False
+    raise argparse.ArgumentTypeError(
+        f"--accept-dns expects true/false, got {value!r}")
+
+
+def _hosts_from_peers_cache(cache_file, zone):
+    """name -> ip map for materialised peer records (FQDN + uuid8 form)."""
+    hosts = {}
+    try:
+        with open(cache_file) as f:
+            doc = json.load(f)
+    except (OSError, ValueError):
+        return hosts
+    for p in doc.get("peers", []):
+        ip = p.get("internal_ip")
+        name = (p.get("name") or "").lower()
+        uid = (p.get("uuid") or "")[:8]
+        if not ip or not name:
+            continue
+        hosts[f"{name}.{zone}"] = ip
+        if uid:
+            hosts[f"{uid}.{zone}"] = ip
+    return hosts
+
+
+def cmd_set(args, paths):
+    """`shomescale set --accept-dns=...` — PARTIAL update semantics.
+
+    Only the flags actually present are sent and changed; unspecified
+    prefs are untouched. The server-side store is the source of truth;
+    the local config + applied resolver state follow immediately (an
+    opt-out takes effect without waiting for the next peer poll).
+    """
+    cfg = _load_config(paths["config"])
+    if cfg is None:
+        print("Not registered: config.json not found.")
+        return 1
+    if args.accept_dns is None:
+        print("Nothing to do: pass at least one preference "
+              "(--accept-dns=true|false).")
+        return 2
+    prefs = {}
+    if args.accept_dns is not None:
+        prefs["accept_dns"] = args.accept_dns
+
+    from client_daemon import send_request
+    host = args.server
+    port = args.server_port or 0
+    if not host:
+        from shomescale_ha import servers_from_config
+        servers = servers_from_config(cfg)
+        if not servers:
+            print("No server configured (config.json has no server/servers).")
+            return 2
+        host = servers[0]["host"]
+        port = port or int(servers[0].get("port", shared.DEFAULT_PORT))
+    peer_auth = None
+    if cfg.get("uuid") and cfg.get("privkey"):
+        peer_auth = {"uuid": cfg["uuid"], "privkey": cfg["privkey"]}
+    if peer_auth is None:
+        print("config.json lacks uuid/privkey; set_prefs requires an "
+              "authenticated identity.")
+        return 1
+    try:
+        resp = send_request(host, port,
+                            {"action": "set_device_prefs", "prefs": prefs},
+                            peer_auth=peer_auth)
+    except OSError as e:
+        print(f"Server unreachable: {e}")
+        return 1
+    if resp.get("status") != "ok":
+        print(f"Rejected: {resp.get('msg') or resp}")
+        return 1
+
+    if "accept_dns" in prefs:
+        cfg["accept_dns"] = prefs["accept_dns"]
+        _save_config(paths["config"], cfg)
+        # Apply locally NOW from the cached policy (file-level only;
+        # never restarts a resolver).
+        import client_dns
+        policy_doc = client_dns.load_dns_policy()
+        accept = prefs["accept_dns"]
+        if policy_doc is not None or not accept:
+            status = client_dns.apply_dns_policy(
+                policy_doc or {}, accept_dns=accept,
+                zone_server=host)
+            print(f"accept_dns={accept}: " +
+                  ("applied (rendered " + str(status.get('path')) + ")"
+                   if status.get("applied") else
+                   f"nothing applied ({status.get('reason')})"))
+        else:
+            print(f"accept_dns={accept} recorded (no cached policy yet; "
+                  "the daemon will render on the next accepted payload).")
+    return 0
+
+
+def cmd_dns(args, paths):
+    """`shomescale dns status|query` — renders strictly from local state:
+    the cached policy document + local prefs. No control-plane read."""
+    import client_dns
+    from shomescale_dns_policy import DnsPolicy, PolicyError, PolicyResolver
+
+    cfg = _load_config(paths["config"]) or {}
+    policy_doc = client_dns.load_dns_policy()
+    accept_dns = bool(cfg.get("accept_dns", True))
+
+    if args.dns_command == "status":
+        out = {
+            "accept_dns": accept_dns,
+            "policy_cache": client_dns.DNS_POLICY_CACHE,
+            "policy": policy_doc,
+            "rendered_conf": client_dns.RENDERED_POLICY_CONF,
+            "rendered_present": os.path.exists(
+                client_dns.RENDERED_POLICY_CONF),
+        }
+        if policy_doc:
+            out["policy_epoch"] = policy_doc.get("epoch")
+            out["nameservers"] = policy_doc.get("nameservers", [])
+            out["search_domains"] = policy_doc.get("search_domains", [])
+            out["magicdns"] = policy_doc.get("magicdns")
+            out["zone"] = policy_doc.get("zone")
+            out["upstreams_kept"] = not any(
+                ns.get("override") and not ns.get("domains")
+                for ns in policy_doc.get("nameservers", []))
+        if args.json:
+            print(json.dumps(out, indent=2, sort_keys=True))
+        else:
+            print(f"accept_dns:    {accept_dns}")
+            if policy_doc:
+                print(f"policy epoch:  {policy_doc.get('epoch')} "
+                      f"(zone={policy_doc.get('zone')}, "
+                      f"magicdns={'on' if policy_doc.get('magicdns') else 'off'})")
+                for ns in policy_doc.get("nameservers", []):
+                    scope = ",".join(ns["domains"]) or "ALL (global)"
+                    print(f"  nameserver {ns['addr']:24s} for {scope}"
+                          + ("  [override]" if ns.get("override") else ""))
+                    if ns.get("use_with_exit_node"):
+                        print("    [unverified: exit-node behaviour lands "
+                              "with S3]")
+                if policy_doc.get("search_domains"):
+                    print("search:        " +
+                          " ".join(policy_doc["search_domains"]))
+                print(f"upstreams:     "
+                      f"{'preserved' if out['upstreams_kept'] else 'OVERRIDDEN'}")
+            else:
+                print("policy:        none cached (daemon has not "
+                      "received a netmap dns payload yet)")
+            print(f"rendered conf: {client_dns.RENDERED_POLICY_CONF} "
+                  f"({'present' if out['rendered_present'] else 'absent'})")
+        return 0
+
+    if args.dns_command == "query":
+        if policy_doc is None:
+            print("No cached dns policy; start the daemon and let it "
+                  "accept a netmap payload first.")
+            return 1
+            # (deny-by-default: we do NOT silently fall back to the
+            # system resolver.)
+        try:
+            policy = DnsPolicy.from_dict(policy_doc)
+        except PolicyError as e:
+            print(f"Cached policy invalid: {e}")
+            return 1
+        zone = policy.zone
+        cache_dir = os.path.dirname(paths["config"]) or "."
+        hosts = _hosts_from_peers_cache(
+            os.path.join(cache_dir, "peers_cache.json"), zone)
+        resolver = PolicyResolver(
+            policy, upstream_ns=client_dns.get_upstream_ns(),
+            hosts=hosts if policy.magicdns else {})
+        if not accept_dns:
+            # Opted-out device: do NOT touch the wire at all.
+            result = {"name": args.name, "qtype": args.type, "via": None,
+                      "rcode": None, "answers": [],
+                      "error": "accept_dns=false (device opted out)"}
+        else:
+            result = resolver.resolve(args.name, qtype=args.type)
+        if args.json:
+            print(json.dumps(result, indent=2, sort_keys=True))
+        else:
+            if result.get("error"):
+                print(f"{args.name}: {result['error']} "
+                      f"(via={result.get('via')})")
+                return 1
+            print(f"{args.name} rcode={result['rcode']} via={result['via']}")
+            for a in result["answers"]:
+                print(f"  {a['type']:5s} {a['data']}")
+        return 0
+    return 2
+
+
+# ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
 
@@ -274,6 +475,25 @@ def main():
 
     subparsers.add_parser("diag", help="read-only dataplane diagnostics")
 
+    p_set = subparsers.add_parser(
+        "set", help="update device preferences (partial: only given "
+                    "flags change)")
+    p_set.add_argument("--server")
+    p_set.add_argument("--server-port", type=int, default=0)
+    p_set.add_argument("--accept-dns", type=_tristate, default=None,
+                       metavar="true|false",
+                       help="apply the network DNS policy on this device")
+
+    p_dns = subparsers.add_parser(
+        "dns", help="DNS policy status / policy-aware queries")
+    dns_sub = p_dns.add_subparsers(dest="dns_command", required=True)
+    p_dns_status = dns_sub.add_parser("status")
+    p_dns_status.add_argument("--json", action="store_true")
+    p_dns_query = dns_sub.add_parser("query")
+    p_dns_query.add_argument("name")
+    p_dns_query.add_argument("--type", default="A", choices=("A", "AAAA"))
+    p_dns_query.add_argument("--json", action="store_true")
+
     args = parser.parse_args()
     paths = _resolve_paths()
 
@@ -293,6 +513,10 @@ def main():
         cmd_status(args.server, args.server_port, paths)
     elif args.command == "diag":
         cmd_diag(paths)
+    elif args.command == "set":
+        sys.exit(cmd_set(args, paths))
+    elif args.command == "dns":
+        sys.exit(cmd_dns(args, paths))
 
 
 if __name__ == "__main__":

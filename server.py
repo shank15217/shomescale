@@ -497,6 +497,13 @@ def _dispatch_peer(action, req, ident, addr, store):
             # teardown trigger fires on the boolean field.
             raise auth.AuthError("revoked", "peer key material revoked")
         resp = {"status": "ok", "peers": peers, "epoch": epoch}
+        # P2: the DNS policy document rides the netmap (design decision:
+        # DNS is state delivered in the peer payload; the client renders
+        # and materialises it locally, so a later directory outage cannot
+        # strand a connected device). JSON stores carry it; the Postgres
+        # backend does not yet (S2 precedent) and serves policy-less.
+        if hasattr(store, "get_dns_policy"):
+            resp["dns"] = store.get_dns_policy()
         # Router-role payload (S2 design §4.2.4, T4): own route state +
         # server-rendered per-prefix source sets so the router enforces the
         # SAME ACL the control plane advertises. S2 routes live in the
@@ -546,6 +553,16 @@ def _dispatch_peer(action, req, ident, addr, store):
         return {"status": "error", "code": "rotation_required",
                 "msg": "legacy key not held by server; "
                        "trigger key rotation to migrate"}
+    if action == "set_device_prefs":
+        # P2: per-device DNS opt-out. PARTIAL update semantics — only the
+        # fields present in req["prefs"] change. Identity is the
+        # AUTHENTICATED uuid; a peer can never edit another device's
+        # prefs, and the store allow-list bounds what this verb touches.
+        if not hasattr(store, "set_device_prefs"):
+            return {"status": "error",
+                    "msg": "device prefs not supported by this backend"}
+        ok, resp = store.set_device_prefs(uid, req.get("prefs") or {})
+        return resp
     return {"status": "error", "msg": f"Unknown action: {action}"}
 
 
@@ -567,6 +584,34 @@ def _dispatch_admin(action, req, store):
         if ok:
             logger.info("%s by admin: %s", action, resp.get("name"))
         return resp
+    if action == "get_dns_policy":
+        if not hasattr(store, "get_dns_policy"):
+            return {"status": "error",
+                    "msg": "dns policy not supported by this backend"}
+        return {"status": "ok", "policy": store.get_dns_policy()}
+    if action == "set_dns_policy":
+        if not hasattr(store, "set_dns_policy"):
+            return {"status": "error",
+                    "msg": "dns policy not supported by this backend"}
+        ok, resp = store.set_dns_policy(
+            req.get("policy") or {},
+            actor=f"admin:{req.get('admin_id', 'unknown')}")
+        if ok and resp.get("changed"):
+            # The netmap changed (it carries the policy document): bump
+            # the config epoch so epoch-tracking surfaces notice. The DNS
+            # policy's OWN monotonic epoch is the authoritative ordering
+            # for resolver convergence; this bump is certification only.
+            resp["netmap_epoch"] = store.next_epoch()
+        return resp
+    if action == "get_dns_audit":
+        if not hasattr(store, "dns_audit"):
+            return {"status": "error",
+                    "msg": "dns policy not supported by this backend"}
+        limit = req.get("limit") or 50
+        if not isinstance(limit, int) or isinstance(limit, bool) \
+                or not (1 <= limit <= 200):
+            return {"status": "error", "msg": "limit must be int 1..200"}
+        return {"status": "ok", "audit": store.dns_audit(limit)}
     return {"status": "error", "msg": f"Unknown action: {action}"}
 
 

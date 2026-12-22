@@ -12,6 +12,7 @@ import shared
 from shomescale_store_acls import AclEngine
 from shomescale_rotation import KeyEngine
 from shomescale_routes import RoutesStoreMixin
+from shomescale_store_dns import DnsPolicyStoreMixin
 import client_nat
 
 logger = logging.getLogger("shomescale-store")
@@ -19,7 +20,7 @@ logger = logging.getLogger("shomescale-store")
 EPOCH_FILE_SUFFIX = ".epoch.json"
 
 
-class PeersStore(RoutesStoreMixin):
+class PeersStore(RoutesStoreMixin, DnsPolicyStoreMixin):
     """Thread-safe peers registry backed by a JSON file.
 
     Keys are uuid4 strings. Human names are display names only.
@@ -69,6 +70,7 @@ class PeersStore(RoutesStoreMixin):
         # by shomescale_migrate as a floor when importing into PgStore.
         self.epoch_file = peers_file + EPOCH_FILE_SUFFIX
         self._load_epoch()
+        self._dns_init(peers_file)
         self._load()
 
     # -- epoch ------------------------------------------------------------
@@ -355,6 +357,7 @@ class PeersStore(RoutesStoreMixin):
                 "bytes_rx": 0,
                 "bytes_tx": 0,
                 "revoked": False,
+                "accept_dns": True,
             }
             self.name_index[name] = node_uuid
             self._save_unlocked()

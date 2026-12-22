@@ -14,7 +14,8 @@ from shomescale_ha import (EpochGuard, FailoverManager, load_peer_cache,
 from client_wireguard import (ensure as ensure_wg, generate_conf, get_local_ip, is_up,
                                verify_listening_port, restart as wg_restart,
                                update as wg_update, wg_down)
-from client_dns import setup_dns, clean_dns, materialize_peer_dns
+from client_dns import (setup_dns, clean_dns, materialize_peer_dns,
+                        apply_dns_policy, load_dns_policy, PEER_HOSTS)
 from client_features import load_features, log_effective_features
 from client_routes import RouteManager
 from client_router import RouterApplier, enumerate_interfaces, \
@@ -186,6 +187,17 @@ def run(config, config_file, server_host=None, server_port=None):
         materialize_peer_dns(cached_peers)
         logger.info("HA: restored %d cached peers (epoch %s) from disk",
                     len(cached_peers), cached.get("epoch"))
+    # P2: re-apply the CACHED dns policy at boot. DNS state lives in the
+    # netmap, but the rendered config and the policy cache are local —
+    # so a directory-server outage costs neither resolution nor policy
+    # (client-side materialisation decision, design §4.6.5).
+    cached_dns_policy = load_dns_policy()
+    if cached_dns_policy is not None:
+        apply_dns_policy(cached_dns_policy,
+                         accept_dns=config.get("accept_dns", True),
+                         hosts_file=PEER_HOSTS,
+                         zone_server=(servers_from_config(config) or
+                                      [{"host": None}])[0]["host"])
 
     def _server():
         s = failover.active_server
@@ -394,6 +406,31 @@ def run(config, config_file, server_host=None, server_port=None):
                                    "aims": nat_mgr.aims()}
 
                         _apply_peers(peers, nat=nat)
+
+                        # P2: the DNS policy document rides the SAME
+                        # accepted payload as the peers (DNS is state, not
+                        # config files). A rejected epoch never moves DNS
+                        # either — this sits inside the guard-approved
+                        # branch. apply_dns_policy materialises the doc to
+                        # the local cache itself, so everything after this
+                        # point (rendering, `dns status`, `dns query`)
+                        # reads local state; a directory-server outage
+                        # strands nothing. Idempotent: identical bytes are
+                        # not rewritten, so sequential updates never flap
+                        # the resolver and nothing is ever restarted.
+                        dns_doc = peers_resp.get("dns")
+                        if dns_doc is not None:
+                            try:
+                                st = apply_dns_policy(
+                                    dns_doc,
+                                    accept_dns=config.get("accept_dns", True),
+                                    hosts_file=PEER_HOSTS,
+                                    zone_server=active_host)
+                                if not st.get("applied"):
+                                    logger.warning("dns policy not applied: %s",
+                                                   st.get("reason"))
+                            except Exception as e:
+                                logger.error("dns policy apply failed: %s", e)
 
                         # Router-role reconcile runs EVERY peer check: a
                         # revocation changes routes_self without necessarily

@@ -112,7 +112,7 @@ class LiveDNS:
         self.srv = None
         self.thread = None
         self.port = None
-        for attempt in range(10):
+        for _attempt in range(10):
             port = random.randint(20000, 60000)
             srv = DNSServer(self.store, port=port)
             t = threading.Thread(target=srv.run, daemon=True)
@@ -380,7 +380,8 @@ class TestProtocolFraming:
         a, b = socket.socketpair()
         send_json(a, {"action": "get_status", "x": [1, 2, 3]})
         assert recv_json(b) == {"action": "get_status", "x": [1, 2, 3]}
-        a.close(); b.close()
+        a.close()
+        b.close()
 
     def test_size_limit_just_over_10mb_rejected(self):
         resp, exc, alive = drive_handler(
