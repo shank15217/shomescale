@@ -746,6 +746,22 @@ def daemonize(log_file, pid_file):
 # Server commands
 # ---------------------------------------------------------------------------
 
+class _LiveDnsStore:
+    """DNS-facing store view that follows HA reconnect/failover per query.
+
+    The DNS thread is started once; ``api.get_store()`` may be None while
+    degraded and may swap on reconnect, so the resolver must not pin the
+    construction-time store.
+    """
+
+    def __init__(self, api):
+        self._api = api
+
+    def get_dns_records(self):
+        store = self._api.get_store()
+        return store.get_dns_records() if store is not None else {}
+
+
 def run_stun_responder(port, host="0.0.0.0"):
     """Tiny RFC 5389 binding responder (classification helper, S4).
 
@@ -814,7 +830,8 @@ def start_server(host, port, bg, log_file, pid_file, peers_file, web_port, dns_p
                  web_allow_public=False, web_token=None,
                  observe_port=0, observer_token=None, stun_port=0,
                  backend="json", dsn=None,
-                 read_only=False):
+                 read_only=False,
+                 dns_bind="127.0.0.1", dns_allow=""):
     if backend == "pg":
         if not dsn:
             print("--pg requires --dsn")
@@ -891,7 +908,8 @@ def start_server(host, port, bg, log_file, pid_file, peers_file, web_port, dns_p
                          daemon=True).start()
 
     if dns_port > 0:
-        dns = DNSServer(api.get_store(), port=dns_port)
+        dns = DNSServer(_LiveDnsStore(api), port=dns_port,
+                        bind=dns_bind, allow_clients=dns_allow)
         threading.Thread(target=dns.run, daemon=True).start()
 
     if web_port > 0:
@@ -982,6 +1000,10 @@ def main():
                     help=f"Dashboard access token (or set ${shared.WEB_TOKEN_ENV_VAR}; "
                          "mandatory for public binds)")
     sp.add_argument("--dns-port", type=int, default=0, help="DNS server port (0=disabled)")
+    sp.add_argument("--dns-bind", default="127.0.0.1",
+                    help="DNS listen address (loopback default; wildcard refused)")
+    sp.add_argument("--dns-allow", default="",
+                    help="Comma-separated client sources allowed to query DNS (hosts/CIDRs)")
     sp.add_argument("--acls", default=None, help="Path to acls.json")
     sp.add_argument("--observe-port", type=int, default=0,
                     help="Passive NAT tuple recorder (UDP, 0=disabled; use 3478)")
@@ -1062,6 +1084,8 @@ def main():
             backend="pg" if getattr(args, "pg", False) else "json",
             dsn=getattr(args, "dsn", None),
             read_only=getattr(args, "read_only", False),
+            dns_bind=getattr(args, "dns_bind", "127.0.0.1"),
+            dns_allow=getattr(args, "dns_allow", ""),
         )
     elif args.command == "status":
         show_status(pid_file, peers_file)
