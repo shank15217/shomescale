@@ -561,10 +561,20 @@ class RigError(RuntimeError):
     """The netns rig could not reach a state the test asserts on."""
 
 
+_IP_SUBCMDS = ("netns", "link", "addr", "route", "-j", "rule")
+
+
 def _sh(argv, ns=None, timeout=30):
-    """Run argv (optionally inside a netns); (rc, out+err) — never raises."""
-    cmd = ["ip", "netns", "exec", ns] + [str(a) for a in argv] if ns \
-        else [str(a) for a in argv]
+    """Run argv (optionally inside a netns); (rc, out+err) — never raises.
+
+    Without a namespace, bare ip-subcommand argv (["netns", "add", ...]) is
+    normalised to ["ip", ...] — host-side iproute2 calls, same contract as
+    tests/test_netns_s2.py run().
+    """
+    argv = [str(a) for a in argv]
+    if argv and argv[0] in _IP_SUBCMDS:
+        argv = ["ip"] + argv
+    cmd = ["ip", "netns", "exec", ns] + argv if ns else argv
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True,
                               timeout=timeout)
@@ -587,9 +597,14 @@ class _Fabric:
 
     # ---------------------------------------------------------- underlay
     def ensure_client(self):
-        rc, _ = _sh(["netns", "list"])
-        if self.client_ns not in rc.split("\n") and rc == 127:
+        rc, out = _sh(["netns", "list"])
+        if rc == 127:
             raise RigError("no iproute2 netns support on this runner")
+        names = [ln.split()[0] for ln in out.splitlines() if ln.strip()]
+        if self.client_ns not in names:
+            raise RigError("namespace %s missing — run inside the QA netns "
+                           "testbed (qah-client/qah-mid/qah-srv)"
+                           % self.client_ns)
 
     def create_router(self, name, subnet_idx, lan_prefix=None):
         """(Re)create the router namespace qah-rtr-<name> with a fresh
@@ -1022,8 +1037,16 @@ class RoutingTable:
                     placed = True
         if not placed:
             logger.info("rig probe %s: no serving router covers it", ip)
-        rc, _ = _sh(["ping", "-c", "1", "-W", "2", ip], ns=self.client_ns)
-        return rc == 0
+        # First packet pays the WireGuard handshake (keepalive-style cost);
+        # a single ping would make every cold probe a false negative. A
+        # BLACKHOLED destination fails every try, so retrying cannot mask
+        # the fallback violation RT-04 asserts on.
+        deadline = time.monotonic() + 10
+        while True:
+            rc, _ = _sh(["ping", "-c", "1", "-W", "2", ip], ns=self.client_ns)
+            if rc == 0 or time.monotonic() > deadline:
+                return rc == 0
+            time.sleep(0.5)
 
 
 class RouterSide:
