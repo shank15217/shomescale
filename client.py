@@ -60,7 +60,7 @@ def _send_request(host, port, req, timeout=10):
 # ---------------------------------------------------------------------------
 
 def cmd_register(server_host, server_port, name, listen_port, paths,
-                 legacy=False):
+                 legacy=False, auth_key=None):
     from client_wireguard import ensure, get_local_ip
     ensure()
     state_dir = os.path.dirname(paths["config"]) or "."
@@ -100,6 +100,9 @@ def cmd_register(server_host, server_port, name, listen_port, paths,
     from shomescale_auth import ENROLL_TOKEN_ENV
     enroll = os.environ.get(ENROLL_TOKEN_ENV)
 
+    if legacy and auth_key:
+        logger.error("--auth-key requires key-hierarchy v2: drop --legacy")
+        return
     if legacy:
         # LEGACY path (pre-R2.2 coordinator): the server generates the
         # keypair and hands back the private half. Only needed when the
@@ -152,7 +155,11 @@ def cmd_register(server_host, server_port, name, listen_port, paths,
         "device_pub": device_pub, "node_pub": node_pub,
         "enroll": enroll_msg, "device_sig": device_sig,
     }
-    if enroll:
+    if auth_key:
+        # R2.4: the auth key REPLACES the shared enrollment token and is
+        # NEVER persisted — it lives only inside this one request.
+        req["auth_key"] = auth_key
+    elif enroll:
         req["enroll_token"] = enroll
     if local_endpoint:
         req["local_endpoint"] = local_endpoint
@@ -181,6 +188,28 @@ def cmd_register(server_host, server_port, name, listen_port, paths,
                         local_ip, local_endpoint)
         logger.info("DNS names: %s.shomescale, %s.shomescale",
                      name, config["uuid"][:8])
+    elif resp["status"] == "pending_approval":
+        # R2.4 device approval: identity + credentials are provisioned,
+        # but the server refuses netmaps until an operator approves.
+        config = {
+            "name": name,
+            "uuid": resp.get("uuid", ""),
+            "device_id": resp.get("device_id", ""),
+            "key_schema": 2,
+            "pubkey": node_pub,
+            "key_generation": resp.get("key_generation", 1),
+            "internal_ip": resp.get("internal_ip", ""),
+            "listen_port": listen_port,
+            "server_host": server_host, "server_port": server_port,
+            "pending_approval": True,
+        }
+        if local_ip:
+            config["local_ip"] = local_ip
+        _save_config(paths["config"], config)
+        logger.warning("Enrolled as %s but AWAITING APPROVAL: the server "
+                       "refuses netmaps until an operator runs "
+                       "`shomescale server approve %s`",
+                       name, config["device_id"] or config["uuid"])
     else:
         logger.error("Registration failed: %s", resp.get("msg", "Unknown error"))
 
@@ -331,12 +360,26 @@ def main():
     p_reg.add_argument("--server-port", type=int, default=shared.DEFAULT_PORT)
     p_reg.add_argument("--name", required=True)
     p_reg.add_argument("--listen-port", type=int, default=51820)
+    p_reg.add_argument("--auth-key", default=None,
+                       help="enrollment auth key (skey-...) minted with "
+                            "`server keys create` (R2.4; replaces "
+                            "$SHOMESCALE_ENROLL_TOKEN)")
     p_reg.add_argument("--legacy", action="store_true",
                        help="use the pre-R2.2 protocol where the SERVER "
                             "mints the WireGuard keypair and hands back the "
                             "private half (only for coordinators that "
                             "predate key-hierarchy v2; the node will sit in "
                             "the escrow quarantine until it migrates)")
+
+    p_up = subparsers.add_parser(
+        "up", help="register (if needed) with an auth key, then start")
+    p_up.add_argument("--server", required=True)
+    p_up.add_argument("--server-port", type=int, default=shared.DEFAULT_PORT)
+    p_up.add_argument("--name", required=True)
+    p_up.add_argument("--listen-port", type=int, default=51820)
+    p_up.add_argument("--auth-key", default=None,
+                      help="enrollment auth key (skey-...)")
+    p_up.add_argument("--bg", action="store_true", help="Background daemon mode")
 
     p_start = subparsers.add_parser("start")
     p_start.add_argument("--server", required=True)
@@ -358,7 +401,17 @@ def main():
 
     if args.command == "register":
         cmd_register(args.server, args.server_port, args.name,
-                     args.listen_port, paths, legacy=args.legacy)
+                     args.listen_port, paths, legacy=args.legacy,
+                     auth_key=args.auth_key)
+    elif args.command == "up":
+        cmd_register(args.server, args.server_port, args.name,
+                     args.listen_port, paths, auth_key=args.auth_key)
+        cfg = _load_config(paths["config"])
+        if not cfg or not cfg.get("pubkey"):
+            logger.error("up: not registered (see errors above); not "
+                         "starting")
+            return
+        cmd_start(args.server, args.server_port, args.bg, paths)
     elif args.command == "start":
         if args.safe_mode:
             cfg = _load_config(paths["config"])

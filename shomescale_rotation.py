@@ -156,7 +156,12 @@ class KeyEngine:
 
     def _save(self):
         # pubkeys.json is public material but still 0600 (topology).
-        shared.write_private_json(self.store_file, self.keystore)
+        # R2.4/S6: ephemeral peers are MEMORY-ONLY — their keystore
+        # entries never reach disk (a restart forgets them entirely).
+        shared.write_private_json(
+            self.store_file,
+            {k: v for k, v in self.keystore.items()
+             if not v.get("ephemeral")})
         if self.escrow:
             shared.write_private_json(self.escrow_file, self.escrow)
         elif os.path.exists(self.escrow_file):
@@ -167,23 +172,41 @@ class KeyEngine:
 
     # -- registration paths --
 
-    def add_client_pubkey(self, peer_uuid, pubkey, revoked=False):
+    def add_client_pubkey(self, peer_uuid, pubkey, revoked=False,
+                          ephemeral=False):
         """Record a CLIENT-generated node public key (v2 path).
 
         No private material is created or accepted here - by design the
         server cannot add a client private key to its own store.
+
+        ephemeral=True (R2.4/S6): the entry lives only in memory and is
+        filtered out of every persist; the node is forgotten on restart.
         """
         with self.lock:
-            self.keystore[peer_uuid] = {
+            entry = {
                 "pubkey": pubkey,
                 "key_generation": 1,
                 "last_rotated_at": time.time(),
                 "revoked": revoked,
                 "provenance": PROV_CLIENT,
             }
+            if ephemeral:
+                entry["ephemeral"] = True
+            self.keystore[peer_uuid] = entry
             self.escrow.pop(peer_uuid, None)
-            self._save()
+            if not ephemeral:
+                self._save()
             return pubkey
+
+    def remove(self, peer_uuid):
+        """Drop every trace of a peer from the key store (ephemeral
+        expiry / logout). Idempotent."""
+        with self.lock:
+            existed = self.keystore.pop(peer_uuid, None) is not None
+            self.escrow.pop(peer_uuid, None)
+            if existed:
+                self._save()
+            return existed
 
     def create_keypair(self, peer_uuid):
         """LEGACY register only: mint a keypair and quarantine its priv.

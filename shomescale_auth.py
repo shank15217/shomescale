@@ -76,8 +76,10 @@ SCOPE_KEYS_ROTATE = "keys:rotate"
 SCOPE_ACLS_RELOAD = "acls:reload"
 SCOPE_KEYS_REVOKE = "keys:revoke"
 SCOPE_ROUTES_ADMIN = "routes:admin"
+# R2.4 enrollment administration: auth keys, device approval, tag minting.
+SCOPE_ENROLL_MANAGE = "enroll:manage"
 ALL_SCOPES = (SCOPE_STATUS_READ, SCOPE_KEYS_ROTATE, SCOPE_ACLS_RELOAD,
-              SCOPE_KEYS_REVOKE, SCOPE_ROUTES_ADMIN)
+              SCOPE_KEYS_REVOKE, SCOPE_ROUTES_ADMIN, SCOPE_ENROLL_MANAGE)
 
 # Action -> required admin scope. Anything here REQUIRES an authenticated
 # scoped admin credential.
@@ -90,11 +92,24 @@ ADMIN_ACTIONS = {
     "approve_route": SCOPE_ROUTES_ADMIN,
     "revoke_route": SCOPE_ROUTES_ADMIN,
     "list_routes": SCOPE_ROUTES_ADMIN,
+    # R2.4 enrollment plane (auth keys + device approval). Kept in ONE
+    # scope: minting an enrollment credential and approving its devices
+    # are the same authority (tagOwners further gates WHAT a key may
+    # carry, independent of WHO may mint).
+    "keys_create": SCOPE_ENROLL_MANAGE,
+    "keys_list": SCOPE_ENROLL_MANAGE,
+    "keys_revoke": SCOPE_ENROLL_MANAGE,
+    "approve": SCOPE_ENROLL_MANAGE,
+    "unapprove": SCOPE_ENROLL_MANAGE,
+    "pending_list": SCOPE_ENROLL_MANAGE,
+    "set_approval": SCOPE_ENROLL_MANAGE,
 }
 
 # Actions that REQUIRES an authenticated peer identity.
+# `logout` (R2.4): an ephemeral node removes itself immediately (S6);
+# a persistent node is merely marked offline.
 PEER_ACTIONS = frozenset({"hello", "get_peers", "get_keys", "rotate",
-                          "report_path"})
+                          "report_path", "logout"})
 
 
 # Window during which a peer's PREVIOUS key may still authenticate, solely

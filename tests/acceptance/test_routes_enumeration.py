@@ -37,6 +37,10 @@ ALLOWLIST = {
 
 LOOPBACK_TOKENS = ("127.0.0.1", "localhost", "LOOPBACK", "::1")
 BIND_RE = re.compile(r"\.bind\(")
+# DeviceEngine bind records bind an IDENTITY RECORD (R2.2 device key ->
+# key), never a socket. Without this exclusion the G4 scan flags the
+# devices.bind() calls in shomescale_store.py as phantom listeners.
+SOCKET_EXCLUDE_RE = re.compile(r"devices\.bind\(|\.bind\(device_id")
 
 
 def _violations():
@@ -60,6 +64,8 @@ def _violations():
             allowed = fn in ALLOWLIST
             for lineno, line in enumerate(text.splitlines(), 1):
                 if not BIND_RE.search(line):
+                    continue
+                if SOCKET_EXCLUDE_RE.search(line):
                     continue
                 if any(tok in line for tok in LOOPBACK_TOKENS):
                     continue

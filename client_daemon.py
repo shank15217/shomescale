@@ -504,6 +504,14 @@ def run(config, config_file, server_host=None, server_port=None):
                 if peers_resp.get("code") == 503:
                     logger.warning("Active server is store-unavailable; "
                                    "keeping cached peer set")
+                elif peers_resp.get("status") == "pending_approval":
+                    # R2.4: enrolled but awaiting operator approval — the
+                    # server refuses every netmap until `server approve`.
+                    logger.warning(
+                        "Device %s awaits approval (operator: shomescale "
+                        "server approve %s); no peers served yet.",
+                        config.get("name"),
+                        config.get("device_id") or config.get("uuid", "?"))
                 elif peers_resp.get("status") == "ok":
                     accept, reason = guard.consider(peers_resp)
                     if not accept:

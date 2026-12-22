@@ -533,11 +533,26 @@ class PolicyEngine:
         return eng
 
     def _device(self, name: str, hint: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-        if hint is not None:
-            return _as_device(hint)
         dev = self._static_devices.get(name)
         if dev is not None:
-            return dev
+            if hint is None:
+                return dev
+            # Registry WINS for identity (tags/owner/role); the candidate
+            # hint only fills gaps the registry does not know (R2.4 fix:
+            # netmap candidates carry no tags field, so a hint-only read
+            # silently stripped TAG identity from tagged devices).
+            merged = dict(dev)
+            h = _as_device(hint)
+            for f in ("ip", "owner", "role"):
+                if not merged[f] and h[f]:
+                    merged[f] = h[f]
+            if not merged["tags"] and h["tags"]:
+                merged["tags"] = h["tags"]
+            if merged["raw"] is None:
+                merged["raw"] = hint
+            return merged
+        if hint is not None:
+            return _as_device(hint)
         return {"name": name, "tags": [], "owner": "", "role": "", "ip": "", "raw": None}
 
     def set_devices(self, devices: Sequence[Any]) -> None:
@@ -547,6 +562,72 @@ class PolicyEngine:
             dev = _as_device(d)
             if dev["name"]:
                 self._static_devices[dev["name"]] = dev
+
+    # -- tagOwners minting gate (R2.4) --------------------------------------
+
+    def can_mint_tag(self, principal: str, tag: str) -> Tuple[bool, str]:
+        """May `principal` create an auth key carrying `tag`? Fail-closed.
+
+        Tailscale rule (S16): "a key may only carry tags its creator
+        owns". Ownership is defined EXCLUSIVELY by the policy's tagOwners
+        map; anything the map does not grant is refused:
+
+          * `tag` not defined in tagOwners        -> refuse (no orphan tags)
+          * owners entry == principal             -> allow (email/principal)
+          * owners entry "tag:P"                  -> allow iff the SAME
+            principal transitively owns P (ownership hierarchy; cycles
+            terminate as deny)
+          * owners entry "group:G"                -> allow iff principal
+            equals/matches a group member pattern
+          * "autogroup:member"                    -> allow for any
+            authenticated creator (this tailnet has one operator; every
+            credential holder is a member — OIDC-ready per design 7.4.6)
+          * "autogroup:owner"/"autogroup:admin"   -> allow iff principal
+            asserts that literal; only reachable behind the enroll:manage
+            admin gate, i.e. a full-scope operator credential
+
+        A deny-all engine (policy rejected) therefore refuses ALL tagged
+        minting — the correct fail-closed behavior.
+        """
+        tag = (tag or "").removeprefix("tag:").strip().lower()
+        if not tag:
+            return False, "empty tag"
+        if not principal or not principal.strip():
+            return False, "creator principal required for tag minting"
+        principal = principal.strip().lower()
+        return self._owns_tag(principal, tag, set())
+
+    def _owns_tag(self, principal: str, tag: str,
+                  seen: set) -> Tuple[bool, str]:
+        if tag in seen:                      # ownership cycle -> deny
+            return False, "tag ownership cycle at %r" % tag
+        seen = seen | {tag}
+        owners = self.tag_owners.get(tag)
+        if owners is None:
+            return False, ("tag %r not defined in tagOwners"
+                           " (fail-closed: undeclared tags cannot be minted)"
+                           % tag)
+        for owner in owners:
+            o = owner.strip().lower()
+            if o == principal:
+                return True, ""
+            if o.startswith("tag:"):
+                ok, _why = self._owns_tag(principal, o[4:], seen)
+                if ok:
+                    return True, ""
+            elif o.startswith("group:"):
+                for member in self.groups.get(o[len("group:"):], []):
+                    m = member.strip().lower()
+                    if m == principal or ("@" not in m
+                                          and fnmatch.fnmatchcase(principal, m)):
+                        return True, ""
+            elif o == "autogroup:member":
+                return True, ""
+            elif o in ("autogroup:owner", "autogroup:admin"):
+                if principal == o:
+                    return True, ""
+        return False, ("principal %r does not own tag %r per tagOwners %r"
+                       % (principal, tag, owners))
 
     # -- selector evaluation ------------------------------------------------
 
@@ -1010,9 +1091,14 @@ def _validate_and_compile(dl: _Deadline, doc: Dict[str, Any], raw_text: str,
             op = "%s[%d]" % (path, i)
             if not isinstance(owner, str) or not owner:
                 raise PolicyRejected(op, "owner must be a non-empty string")
-            if owner.startswith("group:") and owner[len("group:"):] not in groups:
-                raise PolicyRejected(op, "%s not defined in groups" % owner)
-            if owner.startswith("tag:"):
+            if owner.startswith("group:"):
+                # valid ONLY if the group is defined; a defined group must
+                # not fall through to the email branch (R2.4 fix: minting
+                # gate needs group: owners to parse at all)
+                if owner[len("group:"):] not in groups:
+                    raise PolicyRejected(op, "%s not defined in groups"
+                                         % owner)
+            elif owner.startswith("tag:"):
                 _tag_key(owner, op)      # ownership hierarchy allowed (S16)
             elif owner.startswith("autogroup:"):
                 if owner[len("autogroup:"):] not in ("member", "owner", "admin"):

@@ -225,6 +225,9 @@ All coordination actions require authentication (`shomescale-auth-v1`):
   ```
 
 * Optional enrollment gate: set `SHOMESCALE_ENROLL_TOKEN` in the server
+  environment (shared token). For per-device credentials use
+  **auth keys** instead — see *Enrollment: auth keys, tag identity,
+  device approval (R2.4)* below.
   environment to require a token for `register` (never put it in source).
 * Failed authentications are rate-limited per source; revoked peers are
   rejected outright; after rotation an old key may only fetch its new keypair
@@ -293,6 +296,83 @@ The device record schema is FROZEN as-is — the SSH certificate path
 one canonical format (`SCHEMA_TAG|type|sorted-JSON`); an `sshcert`
 statement will be its own signed type keyed by the same `device_id`.
 R5.1 can therefore ship without any device-record migration.
+
+### Enrollment: auth keys, tag identity, device approval (R2.4)
+
+Beyond the shared `SHOMESCALE_ENROLL_TOKEN`, the server supports
+**per-purpose auth keys** (`skey-<id8>-<secret>`), **tag identity**, an
+opt-in **device-approval gate**, and **ephemeral nodes** — modeled on
+Tailscale's auth keys / tags / device approval / ephemeral nodes.
+
+**Mint a key** (admin scope `enroll:manage`; the secret is shown ONCE,
+the server stores only its sha256):
+
+```console
+$ python3 server.py keys create --name ci-pod --ephemeral --tag pi-cluster \
+      --expiry-days 30 [--reusable --max-uses 5] [--preapproved]
+$ python3 server.py keys list          # capabilities, never secrets
+$ python3 server.py keys revoke <id>   # kills FUTURE use only
+```
+
+**Enroll with it**:
+
+```console
+$ python3 client.py up --server host --name pi01 --auth-key <secret>
+# or: client.py register --auth-key <secret>  then  client.py start
+```
+
+Semantics (Tailscale parity):
+
+* **ONE-OFF by default**; `--reusable --max-uses N` (0 = unlimited).
+  Expiry 1..90 days (default 90). Redeem is atomic: a one-off key
+  presented by N concurrent enrollments has exactly ONE winner.
+* **Revoking a key does NOT deauthorize already-enrolled nodes** — it
+  only refuses future enrollments. Removing a device is `revoke`
+  (device revocation), a different operation.
+* **Tag identity**: tags ride on the KEY, never on the client request
+  (a client-claimed `tags` field is ignored). A device enrolled with
+  `tag:pi-cluster` is addressed in policy v3 by `tag:pi-cluster` — and
+  by nothing that targets `autogroup:member` (tagged devices are not
+  members; `autogroup:tagged` covers them).
+* **tagOwners gates minting, fail-closed**: a key may only carry tags
+  its CREATOR owns, where the creator is the authenticated admin
+  credential name and ownership is defined solely by the policy file's
+  `tagOwners` map (exact principal, `group:`, `tag:` hierarchy,
+  `autogroup:*`). No policy file (or a legacy `acls.json`) → tagged
+  keys cannot be minted at all.
+* **Device approval** (opt-in): `server approval on` (or env
+  `SHOMESCALE_REQUIRE_DEVICE_APPROVAL=1` at first start, persisted to
+  `settings.json`, 0600). Devices enrolling WITHOUT a `--preapproved`
+  key come back `pending_approval`: they hold credentials and may
+  heartbeat, but receive NO netmap (`get_peers` →
+  `{"status":"pending_approval","peers":[]}`) and are invisible to
+  every other device until approved.
+  ```console
+  $ python3 server.py pending
+  $ python3 server.py approve <device_id>
+  $ python3 server.py unapprove <device_id>   # re-lock
+  ```
+  Both transitions are audit events (`device_approved` /
+  `device_unapproved`). **Tailscale incompatibility (documented, S4):
+  Tailnet Lock and device approval are mutually exclusive products.**
+  When shomescale-lock (R2.6) lands, enabling the lock must refuse
+  this setting and vice versa; until then the two features must not be
+  combined.
+* **Ephemeral nodes** (`--ephemeral` key): state is MEMORY-ONLY (never
+  written to `peers.json`, `pubkeys.json`, or `devices.json`), the
+  node is auto-removed 45 min after its last hello (band 30–60 min),
+  `client.py`-side `logout` removes it immediately, and a re-created
+  node is a NEW enrollment with a NEW IP. Like Tailscale: an ephemeral
+  node that vanishes cannot come back on the old identity.
+* Auth keys require **key-hierarchy v2** (client-generated device/node
+  keys); a legacy `register` carrying `auth_key` is refused
+  (`auth_key_requires_v2`).
+* **Secrets hygiene**: `grep -rn skey- <state dir>` must find nothing —
+  `keys.json` holds sha256 hashes only (0600, atomic replace).
+
+OIDC/SSO enrollment is deliberately deferred (design §7.4.6): its
+trigger is the day shomescale grows a real multi-user store; auth keys
+cover every headless flow in the meantime.
 
 ### Recovering a revoked node
 

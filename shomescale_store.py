@@ -13,6 +13,7 @@ import shomescale_identity as ident
 from shomescale_store_acls import AclEngine
 from shomescale_policy import PolicyEngine, PolicyManager, PolicyRejected, parse_policy_file
 from shomescale_rotation import KeyEngine, PROV_ESCROW
+import shomescale_keys
 from shomescale_routes import RoutesStoreMixin
 import client_nat
 
@@ -70,6 +71,14 @@ class PeersStore(RoutesStoreMixin):
             os.path.join(base_dir, ident.SERVER_IDENTITY_FILE))
         self.devices = ident.DeviceEngine(
             os.path.join(base_dir, ident.DEVICES_FILE), self.signer)
+
+        # R2.4 enrollment plane: auth keys (sha256 hashes only on disk)
+        # and the device-approval setting.
+        self.auth_keys = shomescale_keys.AuthKeyEngine(
+            os.path.join(base_dir, shomescale_keys.KEYS_FILE))
+        self.settings_file = os.path.join(base_dir,
+                                          shomescale_keys.SETTINGS_FILE)
+        self.require_device_approval = self._load_approval_setting()
 
         # Validated internal-IP pool derived from shared constants.
         self._net = ipaddress.ip_network(
@@ -195,6 +204,9 @@ class PeersStore(RoutesStoreMixin):
         # Save peers + key generation info together
         data = {}
         for uid, info in self.peers.items():
+            if info.get("ephemeral"):
+                # R2.4/S6: ephemeral state is memory-only by contract.
+                continue
             data[uid] = dict(info)
             _, _, gen = self.keys.get_keypair(uid)
             if gen > 0:
@@ -398,7 +410,7 @@ class PeersStore(RoutesStoreMixin):
 
     def register_v2(self, name, device_pub, node_pub, endpoint,
                     local_endpoint=None, enroll_msg=None, device_sig=None,
-                    tags=None, owner=""):
+                    tags=None, owner="", auth_caps=None):
         """Enroll a v2 device. PUBLIC halves only - never a private key.
 
         The client proves possession of its device key with an Ed25519
@@ -434,6 +446,19 @@ class PeersStore(RoutesStoreMixin):
             return False, {"status": "error", "code": "invalid_proof",
                            "msg": "device signature does not verify"}
 
+        # R2.4: a redeemed auth key OVERWRITES the enrollment intent.
+        # Tags/ephemeral/pre-approval come ONLY from the key — the client
+        # request is never consulted (client-claimed tags would be a
+        # self-granted identity).
+        if auth_caps is not None:
+            tags = list(auth_caps.get("tags") or [])
+            key_ephemeral = bool(auth_caps.get("ephemeral"))
+            key_preapproved = bool(auth_caps.get("preapproved"))
+            key_id = str(auth_caps.get("id", ""))
+        else:
+            key_ephemeral = key_preapproved = False
+            key_id = ""
+
         device_id = ident.device_id_for_pub(device_pub)
         with self.lock:
             existing = self.peers.get(device_id)
@@ -450,7 +475,10 @@ class PeersStore(RoutesStoreMixin):
                     # Idempotent replay of the original enroll.
                     rec = self.devices.get(device_id) or {}
                     return True, {
-                        "status": "ok", "internal_ip": existing["internal_ip"],
+                        "status": ("pending_approval"
+                                   if existing.get("pending_approval")
+                                   else "ok"),
+                        "internal_ip": existing["internal_ip"],
                         "uuid": device_id, "device_id": device_id,
                         "name": name,
                         "key_generation": self.keys.get_pubkey(device_id)[1],
@@ -495,7 +523,10 @@ class PeersStore(RoutesStoreMixin):
                 return False, {"status": "error",
                                "msg": "Internal IP pool exhausted"}
             now = time.time()
-            self.keys.add_client_pubkey(device_id, node_pub)
+            pending = (bool(self.require_device_approval)
+                       and not key_preapproved)
+            self.keys.add_client_pubkey(device_id, node_pub,
+                                        ephemeral=key_ephemeral)
             self.peers[device_id] = {
                 "name": name,
                 "uuid": device_id,          # alias of device_id (compat)
@@ -512,12 +543,45 @@ class PeersStore(RoutesStoreMixin):
                 "bytes_rx": 0,
                 "bytes_tx": 0,
                 "revoked": False,
+                "tags": list(tags or []),
+                "pending_approval": pending,
+                "approved": not pending,
+                "ephemeral": key_ephemeral,
+                "enrolled_by_key": key_id,
             }
             self.name_index[name] = device_id
-            rec = self.devices.bind(device_id, device_id, device_pub,
-                                    node_pub, name, tags=tags, owner=owner)
+            if key_ephemeral:
+                # S6: the signed device record is a DURABLE artifact;
+                # ephemeral nodes never get one (and never touch
+                # devices.json).
+                rec = {}
+            else:
+                rec = self.devices.bind(device_id, device_id, device_pub,
+                                        node_pub, name, tags=tags,
+                                        owner=owner)
             self._save_unlocked()
+            self._audit_event("device_enrolled", {
+                "device_id": device_id, "name": name, "key_id": key_id,
+                "tags": list(tags or []), "ephemeral": key_ephemeral,
+                "pending_approval": pending,
+            })
+            if pending:
+                self._audit_event("device_pending_approval",
+                                  {"device_id": device_id, "name": name})
 
+        if pending:
+            return True, {
+                "status": "pending_approval",
+                "internal_ip": internal_ip,
+                "uuid": device_id,
+                "device_id": device_id,
+                "name": name,
+                "key_generation": 1,
+                "server_pub": self.signer.public,
+                "record_sig": "",
+                "msg": "device enrolled; awaiting administrator approval "
+                       "(shomescale server approve %s)" % device_id,
+            }
         return True, {
             "status": "ok",
             "internal_ip": internal_ip,
@@ -841,6 +905,10 @@ class PeersStore(RoutesStoreMixin):
             for uid, info in self.peers.items():
                 if not info["online"]:
                     continue
+                if info.get("pending_approval"):
+                    # R2.4: a pending device is invisible to everyone
+                    # until an operator approves it.
+                    continue
                 if not include_self and uid == resolved_uuid:
                     continue
                 # Per-VIEWER prefix closure (S2 design §4.2.3): /32 plus
@@ -920,6 +988,9 @@ class PeersStore(RoutesStoreMixin):
                     "online": info["online"],
                     "revoked": self._is_revoked_unlocked(uid),
                     "legacy_escrow": bool(info.get("legacy_escrow")),
+                    "pending_approval": bool(info.get("pending_approval")),
+                    "ephemeral": bool(info.get("ephemeral")),
+                    "tags": list(info.get("tags") or []),
                     "last_hello": info.get("last_hello", 0),
                     "time_since_hello": round(time_since_hello, 1),
                     "registered_at": info.get("registered_at", 0),
@@ -943,10 +1014,154 @@ class PeersStore(RoutesStoreMixin):
         with self.lock:
             records = {}
             for uid, info in self.peers.items():
-                if info["online"] and not self._is_revoked_unlocked(uid):
+                if (info["online"] and not info.get("pending_approval")
+                        and not self._is_revoked_unlocked(uid)):
                     records[info["name"].lower()] = info["internal_ip"]
                     records[uid[:8]] = info["internal_ip"]
         return records
+
+    # -- R2.4 enrollment: settings, approval gate, ephemeral, logout ------
+
+    def _load_approval_setting(self):
+        """require_device_approval: settings.json wins; env seeds once.
+
+        A CORRUPT settings file defaults the gate ON (fail closed: we do
+        not silently open the tailnet to unapproved devices)."""
+        try:
+            with open(self.settings_file, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict) and "require_device_approval" in data:
+                return bool(data["require_device_approval"])
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError):
+            logger.exception("settings unreadable at %s; approval gate "
+                             "forced ON (fail closed)", self.settings_file)
+            return True
+        env = os.environ.get(shomescale_keys.APPROVAL_ENV, "")
+        enabled = env.strip().lower() in ("1", "true", "yes", "on")
+        shared.write_private_json(
+            self.settings_file, {"require_device_approval": enabled})
+        return enabled
+
+    def set_require_approval(self, enabled, actor=""):
+        with self.lock:
+            self.require_device_approval = bool(enabled)
+            shared.write_private_json(
+                self.settings_file,
+                {"require_device_approval": self.require_device_approval})
+        self._audit_event("approval_mode_changed",
+                          {"enabled": bool(enabled), "actor": actor})
+        logger.info("device approval gate %s (actor %r)",
+                    "ON" if enabled else "OFF", actor)
+        return {"status": "ok",
+                "require_device_approval": bool(enabled)}
+
+    def is_pending(self, name_or_uuid):
+        with self.lock:
+            uid = self._resolve_uid_unlocked(name_or_uuid)
+            return bool(uid and self.peers.get(uid, {})
+                        .get("pending_approval"))
+
+    def pending_devices(self):
+        with self.lock:
+            return [{"device_id": uid,
+                     "uuid": uid,
+                     "name": info.get("name"),
+                     "internal_ip": info.get("internal_ip"),
+                     "tags": list(info.get("tags") or []),
+                     "ephemeral": bool(info.get("ephemeral")),
+                     "registered_at": info.get("registered_at", 0)}
+                    for uid, info in self.peers.items()
+                    if info.get("pending_approval")]
+
+    def _set_approval_state(self, name_or_uuid, approved, actor, event):
+        with self.lock:
+            uid = self._resolve_uid_unlocked(name_or_uuid)
+            if uid is None or uid not in self.peers:
+                return False, {"status": "error",
+                               "msg": "Unknown name or uuid"}
+            info = self.peers[uid]
+            info["approved"] = bool(approved)
+            info["pending_approval"] = not approved
+            self._save_unlocked()
+            self._bump_unlocked()
+        self._audit_event(event, {"device_id": uid,
+                                  "name": info.get("name"), "actor": actor})
+        logger.info("device %s -> %s (actor %r)", uid, event, actor)
+        return True, {"status": "ok", "device_id": uid,
+                      "name": info.get("name"),
+                      "pending_approval": not approved}
+
+    def approve_device(self, name_or_uuid, actor=""):
+        return self._set_approval_state(name_or_uuid, True, actor,
+                                        "device_approved")
+
+    def unapprove_device(self, name_or_uuid, actor=""):
+        """Re-lock an approved device.
+
+        Tailscale incompatibility note (S4): Tailnet Lock and device
+        approval are MUTUALLY EXCLUSIVE products. When R2.6 lands, the
+        lock being enabled must refuse this setting (and vice versa)."""
+        return self._set_approval_state(name_or_uuid, False, actor,
+                                        "device_unapproved")
+
+    def _remove_peer_unlocked(self, uid, persist=True):
+        """Drop a peer record entirely (ephemeral expiry / logout)."""
+        info = self.peers.pop(uid, None)
+        if info is None:
+            return None
+        if self.name_index.get(info.get("name")) == uid:
+            self.name_index.pop(info.get("name"), None)
+        self.keys.remove(uid)
+        if persist:
+            self._save_unlocked()
+        return info
+
+    def logout(self, uid):
+        """Peer-initiated departure (S6). Ephemeral nodes are REMOVED
+        from the tailnet immediately; persistent ones merely go
+        offline."""
+        with self.lock:
+            info = self.peers.get(uid)
+            if info is None:
+                return {"status": "error", "msg": "Unknown peer"}
+            if info.get("ephemeral"):
+                self._remove_peer_unlocked(uid, persist=False)
+                self._bump_unlocked()
+                self._audit_event("ephemeral_logout",
+                                  {"device_id": uid,
+                                   "name": info.get("name")})
+                logger.info("ephemeral node %s logged out; removed",
+                            info.get("name"))
+                return {"status": "ok", "removed": True}
+            info["online"] = False
+            self._save_unlocked()
+            return {"status": "ok", "removed": False}
+
+    def sweep_ephemeral(self, now=None):
+        """Auto-remove ephemeral peers idle past EPHEMERAL_TTL_SECONDS.
+
+        Full removal (peers + keystore + name index): a re-enrolled node
+        is a NEW enrollment and gets a fresh IP, matching Tailscale
+        ephemeral nodes (S6)."""
+        now = time.time() if now is None else now
+        cutoff = now - shared.EPHEMERAL_TTL_SECONDS
+        removed = []
+        with self.lock:
+            for uid, info in list(self.peers.items()):
+                if (info.get("ephemeral")
+                        and float(info.get("last_hello", 0)) < cutoff):
+                    self._remove_peer_unlocked(uid, persist=False)
+                    removed.append(info.get("name") or uid)
+            if removed:
+                self._bump_unlocked()
+                self._save_unlocked()
+        for name in removed:
+            self._audit_event("ephemeral_expired", {"name": name})
+        if removed:
+            logger.info("ephemeral sweep removed %d node(s)", len(removed))
+        return len(removed)
 
     def timeout_check(self):
         """Mark peers stale as offline; prune dead route requests."""
@@ -962,6 +1177,7 @@ class PeersStore(RoutesStoreMixin):
                     changed = True
             if changed:
                 self._save_unlocked()
+        self.sweep_ephemeral(now=now)
         self.prune_route_requests(now=now)
 
     def reload_acls(self):

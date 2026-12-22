@@ -154,12 +154,36 @@ def handle_client(conn, addr, api_or_store, admins=None, limiter=None,
             ident, eff_req = _auth_peer(req, addr, store, limiter, conn)
             response = _dispatch_peer(action, eff_req, ident, addr, store)
         elif action in auth.ADMIN_ACTIONS:
-            _auth_admin(req, addr, store, limiter, conn, admins,
-                        auth.ADMIN_ACTIONS[action])
-            response = _dispatch_admin(action, req, store)
+            admin_rec = _auth_admin(req, addr, store, limiter, conn,
+                                    admins, auth.ADMIN_ACTIONS[action])
+            response = _dispatch_admin(action, req, store, admin_rec)
         elif action == "register":
-            # Bootstrap trust anchor. Optional enrollment token gate.
-            auth.check_enroll_token(req.get("enroll_token"))
+            # Bootstrap trust anchor. Enrollment gate (R2.4): a per-purpose
+            # auth key REPLACES the shared enrollment token; a request
+            # without one keeps the legacy SHOMESCALE_ENROLL_TOKEN path.
+            auth_key = req.get("auth_key")
+            auth_caps = None
+            if auth_key is not None:
+                if not (req.get("device_pub") or req.get("node_pub")):
+                    send_json(conn, {
+                        "status": "error", "code": "auth_key_requires_v2",
+                        "msg": "auth keys require key-hierarchy v2 "
+                               "(client-generated device/node keys)"})
+                    return
+                if not hasattr(store, "auth_keys"):
+                    send_json(conn, {
+                        "status": "error", "code": "not_supported",
+                        "msg": "auth keys unsupported by this store"})
+                    return
+                ok_key, caps = store.auth_keys.redeem(str(auth_key))
+                if not ok_key:
+                    logger.warning("auth key rejected from %s: %s",
+                                   addr[0], caps.get("code"))
+                    send_json(conn, {"status": "error", **caps})
+                    return
+                auth_caps = caps
+            else:
+                auth.check_enroll_token(req.get("enroll_token"))
             # P0-B: every field below is attacker-controlled and flows into
             # EVERY peer's wg0.conf. Validate at the trust boundary; a
             # newline in name/port/local_endpoint would forge wg-quick
@@ -181,6 +205,7 @@ def handle_client(conn, addr, api_or_store, admins=None, limiter=None,
                     local_endpoint=local_endpoint,
                     enroll_msg=req.get("enroll"),
                     device_sig=req.get("device_sig"),
+                    auth_caps=auth_caps,
                 )
             else:
                 # LEGACY dual-accept window (pre-v2 clients, e.g. the
@@ -545,6 +570,11 @@ def _dispatch_peer(action, req, ident, addr, store):
                         response.get("key_generation"))
         return response
     if action == "get_peers":
+        if getattr(store, "is_pending", None) and store.is_pending(uid):
+            # R2.4: a pending device gets NO netmap, whatever its ACL
+            # position would otherwise be (S8 device approval).
+            return {"status": "pending_approval", "peers": [],
+                    "epoch": store.current_epoch()}
         # ACL filtering is bound to the AUTHENTICATED identity: the store
         # resolves uuid -> canonical name INTERNALLY (AclEngine matches on
         # names), so a client-claimed name is not an input here. The epoch
@@ -584,6 +614,13 @@ def _dispatch_peer(action, req, ident, addr, store):
         if store.record_path(uid, req.get("paths") or {}):
             return {"status": "ok"}
         return {"status": "error", "msg": "Unknown node"}
+    if action == "logout":
+        # R2.4 (S6): an EPHEMERAL node removes itself from the tailnet
+        # immediately; a persistent node merely goes offline.
+        if not hasattr(store, "logout"):
+            return {"status": "error",
+                    "msg": "logout unsupported by this store backend"}
+        return store.logout(uid)
     if action == "get_keys":
         # Least privilege: a peer may retrieve ONLY its own keypair.
         requested = req.get("uuid", "")
@@ -615,7 +652,7 @@ def _dispatch_peer(action, req, ident, addr, store):
     return {"status": "error", "msg": f"Unknown action: {action}"}
 
 
-def _dispatch_admin(action, req, store):
+def _dispatch_admin(action, req, store, admin_rec=None):
     if action == "rotate_keys":
         rotated = store.rotate_keys()
         logger.info("Key rotation triggered: %d peers rotated", len(rotated))
@@ -639,6 +676,80 @@ def _dispatch_admin(action, req, store):
         if ok:
             logger.info("%s by admin: %s", action, resp.get("name"))
         return resp
+    if action in ("keys_create", "keys_list", "keys_revoke", "approve",
+                  "unapprove", "pending_list", "set_approval"):
+        return _handle_enrollment_admin(store, action, req, admin_rec)
+    return {"status": "error", "msg": f"Unknown action: {action}"}
+
+
+def _handle_enrollment_admin(store, action, req, admin_rec):
+    """R2.4 admin surface: auth keys + device approval (scope
+    enroll:manage).
+
+    Auth-key SECRETS appear exactly ONCE, in the keys_create response;
+    every persisted artifact (keys.json, audit.jsonl, logs) carries ids
+    and capabilities only. The minting PRINCIPAL is the authenticated
+    admin credential name — a client-claimed created_by is never
+    consulted."""
+    if not hasattr(store, "auth_keys"):
+        return {"status": "error", "code": "not_supported",
+                "msg": "enrollment admin unsupported by this backend"}
+    actor = str((admin_rec or {}).get("name", "")).strip() or "admin"
+    if action == "keys_create":
+        tags = [str(t) for t in (req.get("tags") or [])]
+        # tagOwners gate (S16), fail-closed: no policy engine (or a
+        # legacy acls.json without tagOwners) cannot mint tagged keys.
+        if tags:
+            can_mint = getattr(store.acls, "can_mint_tag", None)
+            if can_mint is None:
+                return {"status": "error", "code": "policy_required",
+                        "msg": "tagged auth keys require a policy-v3 "
+                               "file with tagOwners (fail-closed)"}
+            for t in tags:
+                ok_tag, why = can_mint(actor, t)
+                if not ok_tag:
+                    logger.warning("tag minting refused: %s (%s)", actor, why)
+                    return {"status": "error", "code": "forbidden_tag",
+                            "msg": "may not mint tag %r: %s" % (t, why)}
+        try:
+            key_id, secret = store.auth_keys.create(
+                name=req.get("name", ""), reusable=bool(req.get("reusable")),
+                max_uses=req.get("max_uses", 1),
+                expiry_days=req.get("expiry_days"),
+                ephemeral=bool(req.get("ephemeral")),
+                preapproved=bool(req.get("preapproved")),
+                tags=tags, created_by="admin:" + actor)
+        except ValueError as e:
+            return {"status": "error", "code": "bad_caps", "msg": str(e)}
+        store.append_audit_event(
+            "auth_key_created", id=key_id, name=req.get("name", ""),
+            style="reusable" if req.get("reusable") else "one_off",
+            tags=tags, ephemeral=bool(req.get("ephemeral")),
+            preapproved=bool(req.get("preapproved")), actor=actor)
+        logger.info("auth key %s created by %r (tags=%s)", key_id, actor,
+                    tags)
+        return {"status": "ok", "id": key_id, "secret": secret,
+                "msg": "SECRET IS SHOWN ONCE — store it now; the server "
+                       "keeps only its sha256."}
+    if action == "keys_list":
+        return {"status": "ok", "keys": store.auth_keys.list()}
+    if action == "keys_revoke":
+        key_id = str(req.get("key_id", ""))
+        if not store.auth_keys.revoke(key_id):
+            return {"status": "error", "msg": "Unknown key id"}
+        store.append_audit_event("auth_key_revoked", id=key_id, actor=actor)
+        return {"status": "ok", "id": key_id,
+                "msg": "future enrollment refused; already-enrolled "
+                       "devices stay enrolled (S5)"}
+    if action == "approve":
+        return store.approve_device(req.get("device", ""), actor=actor)[1]
+    if action == "unapprove":
+        return store.unapprove_device(req.get("device", ""), actor=actor)[1]
+    if action == "pending_list":
+        return {"status": "ok", "devices": store.pending_devices()}
+    if action == "set_approval":
+        return store.set_require_approval(bool(req.get("enabled")),
+                                          actor=actor)
     return {"status": "error", "msg": f"Unknown action: {action}"}
 
 
@@ -1085,6 +1196,57 @@ def main():
                         help=f"Admin secret (or ${shared.ADMIN_SECRET_ENV}); "
                              "needs the keys:revoke scope")
 
+    def _admin_cli_args(sp_):
+        sp_.add_argument("--host", default="127.0.0.1")
+        sp_.add_argument("--port", type=int, default=shared.DEFAULT_PORT)
+        sp_.add_argument("--admin-id",
+                         default=os.environ.get(shared.ADMIN_ID_ENV),
+                         help=f"Admin credential id (or ${shared.ADMIN_ID_ENV})")
+        sp_.add_argument("--admin-secret",
+                         default=os.environ.get(shared.ADMIN_SECRET_ENV),
+                         help=f"Admin secret (or ${shared.ADMIN_SECRET_ENV}); "
+                              "needs the enroll:manage scope")
+
+    kp = subparsers.add_parser(
+        "keys", help="Manage enrollment auth keys (R2.4; scope enroll:manage)")
+    ksub = kp.add_subparsers(dest="keys_command", required=True)
+    kc = ksub.add_parser("create", help="Mint an auth key (secret shown ONCE)")
+    kc.add_argument("--name", default="", help="purpose label")
+    kc.add_argument("--reusable", action="store_true",
+                    help="reusable key (default: ONE-OFF)")
+    kc.add_argument("--max-uses", type=int, default=1,
+                    help="usage cap for a reusable key (0 = unlimited)")
+    kc.add_argument("--expiry-days", type=int, default=90,
+                    help="validity in days, 1..90 (default 90)")
+    kc.add_argument("--ephemeral", action="store_true",
+                    help="enrolled node is memory-only and expires (S6)")
+    kc.add_argument("--preapproved", action="store_true",
+                    help="enrolled device skips the approval gate")
+    kc.add_argument("--tag", action="append", dest="tags", default=[],
+                    help="tag identity the enrolled device assumes "
+                         "(repeatable; gated by policy tagOwners)")
+    _admin_cli_args(kc)
+    kl = ksub.add_parser("list",
+                         help="List auth keys (capabilities, never secrets)")
+    _admin_cli_args(kl)
+    kr = ksub.add_parser("revoke",
+                         help="Revoke a key (kills FUTURE use only, S5)")
+    kr.add_argument("key_id", help="key id from keys create/list")
+    _admin_cli_args(kr)
+
+    for cmd, hlp in (("approve", "Approve a pending device"),
+                     ("unapprove", "Revoke a device's approval")):
+        cp = subparsers.add_parser(cmd, help=hlp)
+        cp.add_argument("device", help="device_id (or name) from `pending`")
+        _admin_cli_args(cp)
+    pn = subparsers.add_parser("pending",
+                               help="List devices awaiting approval")
+    _admin_cli_args(pn)
+    am = subparsers.add_parser("approval",
+                               help="Toggle the device-approval gate")
+    am.add_argument("state", choices=("on", "off"))
+    _admin_cli_args(am)
+
     ap = subparsers.add_parser(
         "admin", help="Manage scoped admin credentials (server-side hashes only)")
     admin_sub = ap.add_subparsers(dest="admin_command", required=True)
@@ -1151,6 +1313,40 @@ def main():
             {"action": args.command, "peer": args.peer},
             admin={"admin_id": args.admin_id, "secret": args.admin_secret})
         print(json.dumps(resp, indent=2))
+        sys.exit(0 if resp.get("status") == "ok" else 1)
+    elif args.command in ("keys", "approve", "unapprove", "pending",
+                          "approval"):
+        if not args.admin_id or not args.admin_secret:
+            print(f"Admin credentials required: pass --admin-id/"
+                  f"--admin-secret or set ${shared.ADMIN_ID_ENV}/"
+                  f"${shared.ADMIN_SECRET_ENV} (scope: "
+                  f"{auth.SCOPE_ENROLL_MANAGE})")
+            sys.exit(2)
+        cred = {"admin_id": args.admin_id, "secret": args.admin_secret}
+        if args.command == "keys":
+            if args.keys_command == "create":
+                req = {"action": "keys_create", "name": args.name,
+                       "reusable": args.reusable, "max_uses": args.max_uses,
+                       "expiry_days": args.expiry_days,
+                       "ephemeral": args.ephemeral,
+                       "preapproved": args.preapproved,
+                       "tags": args.tags}
+            elif args.keys_command == "list":
+                req = {"action": "keys_list"}
+            else:
+                req = {"action": "keys_revoke", "key_id": args.key_id}
+        elif args.command in ("approve", "unapprove"):
+            req = {"action": args.command, "device": args.device}
+        elif args.command == "pending":
+            req = {"action": "pending_list"}
+        else:
+            req = {"action": "set_approval", "enabled": args.state == "on"}
+        resp = auth.authed_request(args.host, args.port, req, admin=cred)
+        print(json.dumps({k: v for k, v in resp.items()
+                          if k != "secret"}, indent=2))
+        if resp.get("secret"):
+            print("\nAUTH KEY (shown ONCE — not recoverable):\n  %s"
+                  % resp["secret"])
         sys.exit(0 if resp.get("status") == "ok" else 1)
 
 
