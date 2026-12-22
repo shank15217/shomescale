@@ -113,7 +113,17 @@ def migrate(peers_file, dsn, keystore_file=None, acls_file=None,
         return report
 
     store = PgStore(dsn, acls_file=acls_file)
+    try:
+        return _run_migration(store, entries, keystore, report, epoch_floor)
+    finally:
+        # S6b single writer: a one-shot migration tool must hand the
+        # tailnet write lease back at exit — otherwise the production
+        # front is pinned STANDBY until the takeover window elapses.
+        store.release_writer_lease()
 
+
+def _run_migration(store, entries, keystore, report, epoch_floor):
+    """Apply normalized legacy entries through the store's writer lease."""
     for uid, info in entries:
         name = info.get("name")
         ip = info.get("internal_ip")

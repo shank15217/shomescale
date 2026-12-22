@@ -1,16 +1,15 @@
 """shomescale S6 — Postgres HA integration over real API fronts.
 
 Acceptance criteria exercised here (design §4.6):
-  * two stateless fronts + one shared store => concurrent registration
-    batches produce ZERO duplicate internal_ips;
+  * two fronts + one shared store => single writer per tailnet (S6b D8):
+    the standby refuses mutations (503) and client failover across fronts
+    lands registration batches with ZERO duplicate internal_ips;
   * leader killed mid-batch => no duplicates, unavailability < 30 s,
     clients resume with no manual intervention;
   * pool exhaustion surfaces as the explicit wire-level error;
   * degraded (store-less) replica serves reads only, refuses mutations,
     withholds the epoch so clients stay on their cached peer set.
 """
-
-import concurrent.futures
 
 import pytest
 
@@ -53,16 +52,30 @@ def as_peer(resp):
 # -- concurrent batches across two fronts ------------------------------------
 
 def test_two_fronts_no_duplicate_ips(clean_pg_dsn):
-    a = ApiServer(clean_pg_dsn)
-    b = ApiServer(clean_pg_dsn)
+    # S6b single writer per tailnet (D8): exactly one front holds the
+    # write lease; the standby refuses mutations with 503. The client
+    # failover model (retry across fronts) must still land every
+    # registration with ZERO duplicate internal_ips — the single-writer
+    # rule is what makes that structurally true.
+    a = ApiServer(clean_pg_dsn)   # first front up = lease holder
+    b = ApiServer(clean_pg_dsn)   # standby: refuses writes with 503
     try:
-        def batch(server, tag):
-            return register_n(server, [f"{tag}-{i:03d}" for i in range(25)])
+        ips_a = register_n(a, [f"aa-{i:03d}" for i in range(25)])
 
-        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
-            fa = ex.submit(batch, a, "aa")
-            fb = ex.submit(batch, b, "bb")
-            ips_a, ips_b = fa.result(), fb.result()
+        def failover_batch(names):
+            ips = []
+            for n in names:
+                resp, attempts, _el = wire_resilient(
+                    [(b.host, b.port), (a.host, a.port)],
+                    {"action": "register", "name": n, "pubkey": f"pub-{n}",
+                     "port": 51820})
+                assert resp["status"] == "ok", (n, resp)
+                assert attempts > 1, \
+                    f"standby served a write (split-brain): {n} {resp}"
+                ips.append(resp["internal_ip"])
+            return ips
+
+        ips_b = failover_batch([f"bb-{i:03d}" for i in range(25)])
         all_ips = ips_a + ips_b
         assert len(all_ips) == 50
         assert len(set(all_ips)) == 50, "duplicate internal_ip across fronts"

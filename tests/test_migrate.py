@@ -136,7 +136,12 @@ def test_migration_idempotent_second_run(tmp_path, clean_pg_dsn):
         store = PgStore(clean_pg_dsn)
         priv1, _, gen1 = store.get_keypair(
             "bbbbbbbb-0000-0000-0000-000000000002")
+        # S6b single writer: a reader store must hand the lease back so
+        # the migration tool can serve its run, then reacquire to read.
+        store.release_writer_lease()
         r2 = migrate(str(tmp_path / "peers.json"), clean_pg_dsn)
+        ok, _why = store.acquire_writer_lease()
+        assert ok, "reader could not reacquire the lease after migrate"
         priv2, _, gen2 = store.get_keypair(
             "bbbbbbbb-0000-0000-0000-000000000002")
     # second run must NOT re-rotate a now-healthy key entry
@@ -157,7 +162,12 @@ def test_migration_duplicate_ip_guard(tmp_path, clean_pg_dsn):
         peers["bbbbbbbb-0000-0000-0000-000000000002"]["internal_ip"] = \
             squatter_ip
         _write_json(tmp_path / "peers.json", peers)
+        # S6b single writer: release before handing the store to migrate,
+        # reacquire afterwards to verify the lease table.
+        store.release_writer_lease()
         report = migrate(str(tmp_path / "peers.json"), clean_pg_dsn)
+        ok, _why = store.acquire_writer_lease()
+        assert ok, "reader could not reacquire the lease after migrate"
     assert any("already leased" in e["error"] for e in report["errors"])
     # squatter's lease untouched
     leases = dict(store.list_leases())

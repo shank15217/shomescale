@@ -166,6 +166,10 @@ def clean_pg_dsn(pg_dsn):
     conn = store._connect()
     cur = conn.cursor()
     cur.execute("TRUNCATE keys, approvals, ip_leases, peers CASCADE")
+    # S6b single-writer: the ephemeral cluster is shared for the session;
+    # reset the writer lease too, else the first test's PgStore instance
+    # (holder, still-live pid, fresh TTL) pins every later test STANDBY.
+    cur.execute("DELETE FROM writer_lease")
     cur.execute("UPDATE meta SET policy_epoch = 0, netmap_seq = 0 WHERE id = 1")
     conn.commit()
     cur.close()

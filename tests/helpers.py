@@ -101,10 +101,20 @@ def wire_resilient(servers, req, deadline_s=25.0, retry_s=0.1):
         for s in servers:
             attempts += 1
             try:
-                return wire(s[0], s[1], req), attempts, time.time() - t0
+                resp = wire(s[0], s[1], req)
             except (ConnectionError, OSError) as e:
                 last_err = e
                 time.sleep(retry_s)
+                continue
+            # S6b single writer: a standby front answers 503 while the
+            # write lease is held elsewhere or the takeover window is
+            # still open. A client treats that as "not serving yet" and
+            # keeps trying (takeover fires once the lease lapses).
+            if resp.get("status") == "error" and resp.get("code") == 503:
+                last_err = RuntimeError("503 store_unavailable")
+                time.sleep(retry_s)
+                continue
+            return resp, attempts, time.time() - t0
     raise TimeoutError(f"no server served {req.get('action')} in "
                        f"{deadline_s}s: {last_err}")
 

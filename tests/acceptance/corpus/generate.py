@@ -112,7 +112,13 @@ def json_payloads():
     """
     payloads = {
         "json-depth-bomb-100k": "[" * 100000 + "]" * 100000,
-        "json-depth-bomb-1k-list": json.dumps(_nest(1000)),
+        # Depth bomb is generated programmatically so it stays deterministic
+        # and hash-lockable without a 100 KB literal in git. The 1k-list is
+        # built as the literal bracket string: json.dumps(_nest(1000))
+        # overflows the CPython recursion limit on a pytest-deep stack,
+        # and the two forms are byte-identical, so the corpus hash lock
+        # does not drift.
+        "json-depth-bomb-1k-list": "[" * 1000 + '"leaf"' + "]" * 1000,
         "json-key-huge": json.dumps({"k" * 100000: 1}),
         "json-ctrl-chars": '{"name": "a\x00b\x1bc\t"}',
         "json-name-traversal": json.dumps({"name": "../../etc/passwd"}),
