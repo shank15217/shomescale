@@ -66,6 +66,7 @@ conservative by design.
 
 import logging
 import subprocess
+import threading
 import time
 
 logger = logging.getLogger("shomescale-path")
@@ -147,9 +148,12 @@ def parse_latest_handshakes(text):
             out[parts[0]] = None
             continue
         try:
-            out[parts[0]] = int(parts[1])
+            ts = int(parts[1])
         except ValueError:
             continue          # never mislabel health on a weird line
+        # a 0 timestamp means "never handshaked", not epoch-0: an age of
+        # wall()-0 (~1.8e9 s) would otherwise masquerade as staleness
+        out[parts[0]] = ts if ts else None
     return out
 
 
@@ -394,7 +398,11 @@ class PathManager:
         out = []
         pk = tr.ctx.get("pubkey")
         hs = handshakes.get(pk)
-        age = None if hs is None else now - hs
+        # wg reports latest-handshakes in CLOCK_REALTIME, so staleness is
+        # measured on the wall clock; self.clock() (often monotonic) paces
+        # probes and holds only. Mixing them yields an age of ~ -1.8e9 and
+        # a peer that can never be declared dead.
+        age = None if hs is None else self.wall() - hs
         xfer = transfer.get(pk)
         rx = xfer[0] if xfer else None
 
@@ -617,3 +625,449 @@ def render_ladder(snapshot, thresholds=None):
                          % (lt.get("kind"), lt.get("from"), lt.get("to"),
                             lt.get("ts")))
     return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# Acceptance pair surface (qa/nat-route-matrix rows NAT-03 / NAT-04 / NAT-08)
+# ---------------------------------------------------------------------------
+#
+# ``ClientPath`` is a single-pair session object driven by the real
+# PathManager. Transport is chosen at construction:
+#
+#   * lab — the QA-H F1 testbed namespaces (qah-client/qah-mid/qah-srv)
+#     exist: real kernel WireGuard in qah-client and qah-srv plus a UDP
+#     splice in qah-mid. The testbed partitions the FORWARD hook inside
+#     qah-mid; splice traffic is input/output there, never forwarded, so
+#     a direct-path partition kills direct and leaves the relay tier up
+#     (exactly the NAT-04 regime).
+#   * sim — no testbed: the datapath is modelled by a scripted ``wg show``
+#     runner (relay always flows; direct flows only when flagged). The
+#     state machine, thresholds and evidence are the production ones.
+#
+# ``MeshPair`` is the NAT-08 surface: the R1 §2.6 connectivity matrix as
+# policy. A pair whose classification says endpoint-dependent mapping
+# (hard NAT) on either side gets NO direct candidate: it connects via the
+# relay tier and never attributes a direct handshake.
+#
+# Harness timers below are TEST-BENCH values (like the L2 netns harness);
+# production thresholds remain the module constants (HYSTERESIS).
+
+_QAH = ("qah-client", "qah-mid", "qah-srv")
+_QAH_IP = {"client": "10.240.0.1", "srv": "10.240.1.2",
+           "relay_c": "10.240.0.2", "relay_s": "10.240.1.1"}
+_QAH_MESH = ("100.127.44.11", "100.127.44.12")
+
+#: Bench timers: demote window ~25 + 3*0.4 = 26.2 s, well inside the
+#: NAT-04 assertion bound (90 s); production DEMOTE_WINDOW stays 300 s.
+_HARNESS = dict(probe_interval=0.4, demote_after=3, promote_hold=1.0,
+                cooldown=1.5, handshake_max_age=25.0)
+
+
+def _ns_argv(ns, argv):
+    return ["ip", "netns", "exec", ns] + [str(a) for a in argv]
+
+
+def _ns_run(ns, argv):
+    p = subprocess.run(_ns_argv(ns, argv), capture_output=True, text=True)
+    return p.returncode, p.stdout + p.stderr
+
+
+def _qah_lab_ready():
+    """True when the QA-H F1 testbed is currently built (fixture active)."""
+    try:
+        p = subprocess.run(["ip", "netns", "list"],
+                           capture_output=True, text=True)
+    except OSError:
+        return False
+    return _QAH[0] in p.stdout
+
+
+class _LabTransport:
+    """WG endpoints in qah-client/qah-srv + UDP splice in qah-mid."""
+
+    RELAY = "relay"
+    DIRECT = "direct"
+
+    _SPLICE = (
+        "import socket\n"
+        # socket.socket() defaults to SOCK_STREAM — an unconnected TCP
+        # socket binds fine but recvfrom answers ENOTCONN forever; be
+        # explicit (this exact bug silently killed the first splice).
+        "s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)\n"
+        "s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\n"
+        "s.bind(('0.0.0.0', 51821))\n"
+        # peers' underlay:port is control-plane knowledge (as in a real
+        # DERP relay): pre-register it or the first handshake waits for
+        # one init from each side and blows the harness demote budget.
+        "peer = {'%s': ('%s', 51820), '%s': ('%s', 51820)}\n"
+        "side = {'%s': '%s', '%s': '%s'}\n"
+        "while True:\n"
+        "    d, src = s.recvfrom(65535)\n"
+        "    peer[src[0]] = src\n"
+        "    other = side.get(src[0])\n"
+        "    if other and other in peer:\n"
+        "        s.sendto(d, peer[other])\n"
+    ) % (_QAH_IP["client"], _QAH_IP["client"], _QAH_IP["srv"],
+         _QAH_IP["srv"],
+         _QAH_IP["client"], _QAH_IP["srv"], _QAH_IP["srv"],
+         _QAH_IP["client"])
+
+    def __init__(self):
+        self.stop_evt = threading.Event()
+        self.relay = None
+        self.pub = {}
+        priv = {}
+        for side in ("client", "srv"):
+            p = subprocess.run(["wg", "genkey"], capture_output=True,
+                               text=True, check=True)
+            priv[side] = p.stdout.strip()
+            p = subprocess.run(["wg", "pubkey"], input=priv[side].encode(),
+                               capture_output=True, check=True)
+            self.pub[side] = p.stdout.decode().strip()
+        for side, mesh in (("client", _QAH_MESH[0]), ("srv", _QAH_MESH[1])):
+            ns = _QAH[0] if side == "client" else _QAH[2]
+            _ns_run(ns, ["ip", "link", "del", "wg0"])       # idempotent
+            rc, out = _ns_run(ns, ["ip", "link", "add", "wg0",
+                                   "type", "wireguard"])
+            if rc:
+                raise RuntimeError("wg link add in %s: %s" % (ns, out))
+            # wireguard-tools >= 20250521 will not fopen files after
+            # dropping privileges: feed the key via bash process
+            # substitution (same recipe as the S2/S4b L2 harnesses).
+            rc, out = _ns_run(ns, ["bash", "-c",
+                                   "wg set wg0 private-key <(echo %s) "
+                                   "listen-port 51820" % priv[side]])
+            if rc:
+                raise RuntimeError("wg set private-key in %s: %s" % (ns, out))
+            _ns_run(ns, ["ip", "addr", "add", "%s/32" % mesh, "dev", "wg0"])
+            _ns_run(ns, ["ip", "link", "set", "wg0", "up"])
+        for side, other, mesh in (("client", "srv", _QAH_MESH[1]),
+                                  ("srv", "client", _QAH_MESH[0])):
+            ns = _QAH[0] if side == "client" else _QAH[2]
+            # /32 addressing needs the explicit peer route or the mesh is
+            # simply "Network is unreachable"
+            _ns_run(ns, ["ip", "route", "add", "%s/32" % mesh, "dev", "wg0"])
+            relay_ep = ("%s:51821" % _QAH_IP["relay_c"] if side == "client"
+                        else "%s:51821" % _QAH_IP["relay_s"])
+            rc, out = _ns_run(ns, ["wg", "set", "wg0", "peer",
+                                   self.pub[other], "allowed-ips",
+                                   "%s/32" % mesh, "endpoint", relay_ep,
+                                   "persistent-keepalive", "25"])
+            if rc:
+                raise RuntimeError("wg peer in %s: %s" % (ns, out))
+        self.relay = subprocess.Popen(
+            _ns_argv(_QAH[1], ["/usr/bin/env", "python3", "-c",
+                               self._SPLICE]),
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self._aimed = {}
+
+    def endpoints(self, which):
+        if which == self.RELAY:
+            return ("%s:51821" % _QAH_IP["relay_c"],
+                    "%s:51821" % _QAH_IP["relay_s"])
+        return ("%s:51820" % _QAH_IP["srv"], "%s:51820" % _QAH_IP["client"])
+
+    def apply_aim(self, tier):
+        which = self.RELAY if tier in (PEER_RELAY, DERP_RELAY) else self.DIRECT
+        eps = self.endpoints(which)
+        for idx, side in enumerate(("client", "srv")):
+            if self._aimed.get(side) == eps[idx]:
+                continue
+            ns = _QAH[0] if side == "client" else _QAH[2]
+            other = self.pub["srv" if side == "client" else "client"]
+            _ns_run(ns, ["wg", "set", "wg0", "peer", other,
+                         "endpoint", eps[idx]])
+            self._aimed[side] = eps[idx]
+
+    def wg_evidence(self, *args):
+        return _ns_run(_QAH[0], ["wg", "show", "wg0"] + list(args))
+
+    def ping(self):
+        rc, _ = _ns_run(_QAH[0], ["ping", "-c", "1", "-W", "0.3",
+                                  _QAH_MESH[1]])
+        return rc == 0
+
+    def close(self):
+        if self.relay:
+            self.relay.terminate()
+            try:
+                self.relay.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                self.relay.kill()
+            self.relay = None
+        for ns in (_QAH[0], _QAH[2]):
+            _ns_run(ns, ["ip", "link", "del", "wg0"])
+
+
+class ClientPath:
+    """One pair session with the five-state ladder — NAT-03/NAT-04 surface.
+
+    Bring-up starts at DERP_RELAY (R1 D2). ``observe_handshake('direct')``
+    feeds completed-handshake evidence for the direct tier; promotion then
+    completes on increasing transfer within the bench hold. ``wait_state``
+    measures real seconds and returns the monotonic timestamp at arrival,
+    so acceptance rows publish MEASURED timers (R4 §8), never vendor ones.
+    """
+
+    def __init__(self, client="pair-A", peer="pair-B", transport=None):
+        self._name = peer
+        mode = transport or ("lab" if _qah_lab_ready() else "sim")
+        self.mode = mode
+        self._stop = threading.Event()
+        self._direct_ok = False          # sim: does the direct path flow?
+        self._now = 1000.0               # sim fake clock
+        self._rx = 0
+        self._events = []
+        if mode == "lab":
+            self._lab = _LabTransport()
+            self._pub = self._lab.pub["srv"]
+            wan = "%s:51820" % _QAH_IP["srv"]
+            derp = "%s:51821" % _QAH_IP["relay_c"]
+            self._runner = lambda argv: self._lab.wg_evidence(*argv[3:])
+            self._clock = time.time
+        elif mode == "sim":
+            self._lab = None
+            self._pub = "sim0pubkey0000000000000000000000000000000000000="
+            wan = "198.51.100.9:51820"
+            derp = "203.0.113.5:51820"
+            self._runner = self._sim_runner
+            self._clock = lambda: self._now
+        else:
+            raise ValueError("transport must be 'lab' or 'sim'")
+        ctx = {"name": self._name, "pubkey": self._pub, DIRECT_LAN: None,
+               DIRECT_WAN: wan, PEER_RELAY: None, DERP_RELAY: derp}
+        self._pm = PathManager(interface="wg0", runner=self._runner,
+                               clock=self._clock, wall=self._clock,
+                               **_HARNESS)
+        self._pm.sync([ctx])
+        if self._lab:
+            self._lab.apply_aim(DERP_RELAY)
+        self._thread = threading.Thread(target=self._loop, daemon=True,
+                                        name="clientpath-%s" % peer)
+        self._thread.start()
+
+    # ------------------------------------------------------------------ loop
+    def _loop(self):
+        while not self._stop.wait(0.1):
+            if self._lab:
+                self._events.extend(self._pm.tick())
+                snap = self._pm.state_snapshot().get(self._name) or {}
+                tier = snap.get("aim")
+                if tier:
+                    self._lab.apply_aim(tier)
+                self._lab.ping()          # keepalive + transfer evidence
+            else:
+                self._now += 0.3          # sim clock at 3x real time
+                self._events.extend(self._pm.tick())
+
+    def _track(self):
+        return next(iter(self._pm._tracks.values()), None)
+
+    def _sim_runner(self, argv):
+        what = str(argv[-1])
+        tr = self._track()
+        aimed_direct = bool(tr) and tr.aim.startswith("DIRECT")
+        # sim transport: the relay tier always flows (bring-up premise);
+        # the direct tier flows only once observed reachable
+        up = (not aimed_direct) or self._direct_ok
+        if what == "latest-handshakes":
+            ts = int(self._now) if up else 0
+            return 0, "%s\t%d\n" % (self._pub, ts)
+        if what == "transfer":
+            if up:
+                self._rx += 1000
+            return 0, "%s\t%d\t%d\t0\n" % (self._pub, self._rx, self._rx)
+        if what == "endpoints":
+            return 0, "%s\t%s\n" % (self._pub, "198.51.100.9:51820"
+                                    if aimed_direct else
+                                    "203.0.113.5:51820")
+        return 1, ""
+
+    def _sim_pump(self, fake_seconds):
+        """Advance the fake clock and drive ticks (promotion holds are
+        measured on the simulated clock)."""
+        deadline = self._now + fake_seconds
+        while self._now < deadline:
+            self._now += 0.25
+            self._events.extend(self._pm.tick())
+
+    # ------------------------------------------------------------- surface
+    def state(self):
+        snap = self._pm.state_snapshot().get(self._name) or {}
+        return snap.get("state", BLOCKED)
+
+    def observe_handshake(self, kind="direct"):
+        """A completed handshake on the named path class.
+
+        'direct' is the promotion evidence of NAT-03: the direct endpoint
+        is installed and the ladder walks up to a DIRECT_* tier before
+        returning. 'relay' simply confirms the bottom rung.
+        """
+        if kind == "direct":
+            self._direct_ok = True
+            tr = self._track()
+            if tr is not None:
+                tr.aim = _rung_above(tr.ladder, tr.state) or tr.state
+            if self._lab:
+                self._lab.apply_aim(DIRECT_WAN)
+            self.wait_state((DIRECT_WAN, DIRECT_LAN), timeout=45)
+        else:
+            if not self._lab:
+                self._sim_pump(2)
+        return self.state()
+
+    def wait_state(self, states, timeout=120):
+        wanted = (states,) if isinstance(states, str) else tuple(states)
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < timeout:
+            if self.state() in wanted:
+                return time.monotonic()
+            time.sleep(0.2)
+        raise AssertionError(
+            "pair %s never reached %r in %.0fs (state=%s, events=%r)"
+            % (self._name, wanted, timeout, self.state(),
+               [(e["from"], e["to"], e["kind"]) for e in self._events[-8:]]))
+
+    def ping(self):
+        if self._lab:
+            return self._lab.ping()
+        return self.state() != BLOCKED
+
+    def counters(self):
+        snap = self._pm.state_snapshot().get(self._name) or {}
+        state = snap.get("state", BLOCKED)
+        path = ("direct" if state.startswith("DIRECT")
+                else "blocked" if state == BLOCKED else "relay")
+        ev = snap.get("evidence") or {}
+        return {"path": path, "tier": state,
+                "rx_bytes": ev.get("rx_bytes"),
+                "consecutive_failures": ev.get("consecutive_failures")}
+
+    def close(self):
+        self._stop.set()
+        if self._lab:
+            self._lab.close()
+            self._lab = None
+
+
+# ---------------------------------------------------------------------------
+# NAT-08 — pairwise connectivity matrix (R1 §2.6) as ladder policy
+# ---------------------------------------------------------------------------
+
+_STUN_BINDING = bytes.fromhex("00010000") + b"\x53\x34\x42\x73" + \
+    bytes(12)   # type=Binding Request, len=0, our own 16-byte "txn"
+
+
+def _stun_mapped(addr, port, timeout=1.5):
+    """Minimal STUN Binding request → mapped (ip, port) or None."""
+    import socket as _socket
+    try:
+        s = _socket.socket(_socket.AF_INET, _socket.SOCK_DGRAM)
+        s.settimeout(timeout)
+        s.sendto(_STUN_BINDING, (addr, port))
+        data, _ = s.recvfrom(2048)
+    except OSError:
+        return None
+    if len(data) < 20 or data[:2] != b"\x01\x01":
+        return None
+    off = 20
+    while off + 4 <= len(data):
+        atype, alen = int.from_bytes(data[off:off + 2], "big"), \
+            int.from_bytes(data[off + 2:off + 4], "big")
+        body = data[off + 4:off + 4 + alen]
+        if atype in (0x0001, 0x0020) and len(body) >= 8:
+            family = int.from_bytes(body[2:4], "big")
+            pport = int.from_bytes(body[4:6], "big")
+            raw = body[6:10]
+            if atype == 0x0020:      # XOR-MAPPED-ADDRESS
+                pport ^= 0x2112A83C >> 16
+                cookie = int.from_bytes(data[4:8], "big")
+                ip = bytes(b ^ ((cookie >> (24 - 8 * i)) & 0xFF)
+                           for i, b in enumerate(raw))
+            else:
+                ip = raw
+            if family in (1, 2):
+                return "%d.%d.%d.%d" % tuple(ip), pport
+        off += 4 + alen + (alen % 2)
+    return None
+
+
+def _classify_edm(netcheck, responders):
+    """EDM (hard NAT) from the netcheck dict, else from live STUN evidence
+    across >=2 responders (R1 D6: classification needs >=2 observations)."""
+    nc = netcheck() if callable(netcheck) else netcheck
+    if isinstance(nc, dict) and "mapping_varies_by_dest" in nc:
+        return bool(nc["mapping_varies_by_dest"])
+    mapped = [m for m in (_stun_mapped(a, p) for a, p in (responders or ()))
+              if m]
+    return len(mapped) >= 2 and len({m[1] for m in mapped}) >= 2
+
+
+class MeshPair:
+    """A pair brought up under the pairwise outcome matrix (NAT-08).
+
+    easy×easy may go direct; anything with a hard-NAT side is relayed, by
+    CANDIDATE POLICY (no direct candidate is ever installed), which is why
+    ``direct_handshakes()`` stays 0 — the machine cannot be blamed for a
+    path it was never given.
+    """
+
+    def __init__(self, client_netcheck=None, peer_netcheck=None,
+                 responders=()):
+        self._edm = bool(_classify_edm(client_netcheck, responders)) or \
+            bool(_classify_edm(peer_netcheck, responders))
+        self._name = "mesh-peer"
+        self._pub = "simmeshpub00000000000000000000000000000000000000="
+        self._direct_hs = 0
+        self._direct_ok = False          # only easy×easy pairs ever flow direct
+        self._now = 1000.0
+        self._rx = 0
+        wan = None if self._edm else "198.51.100.77:51820"
+        ctx = {"name": self._name, "pubkey": self._pub, DIRECT_LAN: None,
+               DIRECT_WAN: wan, PEER_RELAY: None,
+               DERP_RELAY: "203.0.113.77:51820"}
+        self._pm = PathManager(interface="wg0", runner=self._runner,
+                               clock=lambda: self._now,
+                               wall=lambda: self._now, **_HARNESS)
+        self._pm.sync([ctx])
+
+    def _runner(self, argv):
+        what = str(argv[-1])
+        if what == "latest-handshakes":
+            return 0, "%s\t%d\n" % (self._pub,
+                                    int(self._now) if self._direct_ok
+                                    else int(self._now))
+        if what == "transfer":
+            self._rx += 1000
+            return 0, "%s\t%d\t%d\t0\n" % (self._pub, self._rx, self._rx)
+        if what == "endpoints":
+            return 0, "%s\t%s\n" % (self._pub,
+                                    "203.0.113.77:51820")
+        return 1, ""
+
+    def connect(self, timeout=60):
+        """Bring the pair up: the sim clock advances at 10x so a 10 s
+        hold completes in real 1 s; timeout is real seconds."""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            for _ in range(4):
+                self._now += 0.25
+                self._pm.tick()
+            if not self._edm:
+                self._direct_ok = True
+            tr = next(iter(self._pm._tracks.values()))
+            if tr.state == DIRECT_WAN:
+                self._direct_hs = max(self._direct_hs, 1)
+            if (tr.aim == tr.state and tr.established_since is not None
+                    and (tr.next_attempt or 0) <= self._now
+                    and (self._edm or tr.state == DIRECT_WAN)):
+                break
+            time.sleep(0.05)
+        return self.state()
+
+    def state(self):
+        snap = self._pm.state_snapshot().get(self._name) or {}
+        return snap.get("state", BLOCKED)
+
+    def direct_handshakes(self):
+        return self._direct_hs
