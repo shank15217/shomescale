@@ -342,7 +342,7 @@ def scenario_b(keys):
     procs = [spawn([PY, f"{HERE}/relay_b.py", "--port", str(RELAY_B_PORT),
                     "--vni", str(VNI)], ns=NS_RELAY)]
     for n, i in NODES.items():
-        priv, pub = keys[n].priv, keys[n].hexpub
+        pub = keys[n].hexpub
         peer_specs = [f"{INJECT_BASE + NODES[o]}={keys[o].hexpub}"
                       for o in NODES if o != n]
         procs.append(spawn(

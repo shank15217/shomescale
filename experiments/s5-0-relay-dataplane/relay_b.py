@@ -22,8 +22,6 @@ import argparse
 import errno
 import select
 import socket
-import struct
-import sys
 import time
 
 MAGIC = 0x5348
@@ -106,4 +104,4 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    main()

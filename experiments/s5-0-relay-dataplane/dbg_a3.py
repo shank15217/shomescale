@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 # Full scenario-A debug in one shot: lane claims, forward counters, tcpdump, ping.
-import subprocess, sys, os, time
+import os
+import subprocess
+import sys
+import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import netlab as L
 

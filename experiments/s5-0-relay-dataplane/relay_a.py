@@ -31,7 +31,6 @@ import argparse
 import errno
 import select
 import socket
-import sys
 import time
 
 
@@ -152,4 +151,4 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    main()

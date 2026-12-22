@@ -34,8 +34,8 @@ ROUTES_SPEC = ("S2 interface: shomescale_routes.RoutesStoreMixin mixed into "
 def _store(tmp_path, seed="ten"):
     """PeersStore with the routes mixin, or fail RED (module absent = RED row)."""
     try:
-        mod = importlib.import_module("shomescale_routes")  # noqa: F401  (S2/S2b)
-        store_mod = importlib.import_module("shomescale_store")
+        importlib.import_module("shomescale_routes")  # (S2/S2b) — presence check only
+        importlib.import_module("shomescale_store")
     except ImportError:
         pytest.fail("RED RT-0x: shomescale_routes.py not on this branch. " + ROUTES_SPEC)
     return f_store.build_store(str(tmp_path), seed)
@@ -259,7 +259,7 @@ def test_rt05_standby_does_not_hairpin_own_prefix(netns_testbed, tmp_path):
     "fixture would vacuously pass)"))
 def test_rt06_route_side_acl_denies_forward_only(netns_testbed, tmp_path):
     try:
-        routes_mod = importlib.import_module("shomescale_routes")  # noqa: F401
+        importlib.import_module("shomescale_routes")  # presence check only
     except ImportError:
         pytest.fail("RED RT-06: no route subsystem on this branch. " + ROUTES_SPEC)
     # Expected surface once S2's router-side filter exists:

@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 # Bisect: does the node emit WG handshake_init on its underlay iface? Does underlay node->relay work at all?
-import subprocess, sys, os, time, socket
+import os
+import subprocess
+import sys
+import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import netlab as L
 
@@ -19,11 +22,13 @@ lp = subprocess.Popen(["ip", "netns", "exec", "relay", "python3", "-c",
     stdout=lf, stderr=subprocess.STDOUT)
 subprocess.run(["ip", "netns", "exec", "n1", "python3", "-c",
     "import socket;s=socket.socket();s.sendto(b'hi',('10.99.0.1',40001));print('sent')"], check=False)
-time.sleep(1); lp.kill()
+time.sleep(1)
+lp.kill()
 print("userspace UDP n1->relay:", open("/tmp/listener.log").read().strip())
 
 # 2) WG with dummy peer, tcpdump n1 underlay iface while triggering handshake
-n = "n1"; i = 1
+n = "n1"
+i = 1
 L.wg_up(n)
 L.wg_conf(n, keys[n].priv,
           [(keys[n].dpub, f"10.77.0.{90+i}/32", f"10.99.0.1:{40000+i}")])
@@ -34,6 +39,7 @@ time.sleep(1)
 L.spawn(["ping", "-q", "-i", "1", f"10.77.0.{90+i}"], ns=n)
 time.sleep(3.5)
 tp.wait(timeout=8)
+assert tp.stdout is not None
 print("n1 tcpdump while pinging dummy:\n", tp.stdout.read()[:2000])
 print("n1 counters:\n", L.sh("nstat", "-az", "WireguardInDroppedPackets", "WireguardHandshakeMade",
                              ns=n, capture=True, check=False))

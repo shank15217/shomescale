@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 # Focused: does a WG peer with endpoint=relay-lane emit handshake_init on eth0?
-import subprocess, sys, os, time
+import os
+import subprocess
+import sys
+import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import netlab as L
 
@@ -18,7 +21,6 @@ def txbytes(ns, dev):
         if p and p[0] == "RX:":  # next-next line has TX counts on this format
             pass
     # simpler: parse the second stats line
-    lines = [ln for ln in out.splitlines() if "wg0" in ln or True]
     return out
 
 print("== baseline wg0 stats:")
@@ -44,11 +46,15 @@ time.sleep(1)
 print("ping dummy:", L.sh("ping", "-c", "3", "-W", "1", f"10.77.0.{90+i}", ns=n,
                           capture=True, check=False).splitlines()[-2:])
 for t in (tp, tb):
-    try: t.wait(timeout=8)
-    except subprocess.TimeoutExpired: t.kill()
+    try:
+        t.wait(timeout=8)
+    except subprocess.TimeoutExpired:
+        t.kill()
+assert tp.stdout is not None and tb.stdout is not None
 print("== n1 eth0 tcpdump:\n", tp.stdout.read()[:1200])
 print("== sw0 br0 tcpdump:\n", tb.stdout.read()[:1200])
-time.sleep(1); lp.kill()
+time.sleep(1)
+lp.kill()
 print("== relay listener:", open("/tmp/listener.log").read().strip())
 print("== after: wg show:\n", L.sh("wg", "show", "wg0", ns=n, capture=True))
 print("== wg0 stats after:", L.sh("ip", "-s", "link", "show", "wg0", ns=n, capture=True))

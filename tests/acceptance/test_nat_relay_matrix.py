@@ -16,6 +16,9 @@ contract from a failing run alone.
 
 import importlib
 import os
+import socket
+import struct
+import threading
 import time
 
 import pytest
@@ -107,7 +110,8 @@ def test_nat01_g9_relay_authz(case):
         elif case == "pair_bound_challenge":
             # allocation sealed to (client, peer, alloc-id): third-party dest
             # rejected even when the third party is itself registered.
-            server.register_key("client-A"); server.register_key("peer-B")
+            server.register_key("client-A")
+            server.register_key("peer-B")
             server.register_key("peer-C")
             alloc = server.allocate(client_key="client-A", peer_key="peer-B")
             chal = server.challenge_for(alloc)          # server-chosen nonce
@@ -116,14 +120,16 @@ def test_nat01_g9_relay_authz(case):
             assert server.send(alloc, dest_key="peer-C", payload=b"x") is not True, \
                 "pair-bound allocation forwarded to a third party (D11)"
         elif case == "per_source_rate_limit":
-            server.register_key("c"); server.register_key("p")
+            server.register_key("c")
+            server.register_key("p")
             alloc = server.allocate(client_key="c", peer_key="p")
             verdicts = [server.send(alloc, dest_key="p", payload=b"z",
                                     fast=True) for _ in range(10_000)]
             assert False in verdicts, \
                 "no per-source rate limit: 10k frames all accepted (D11 ServerInfo bucket)"
         elif case == "per_peer_queue_bound":
-            server.register_key("c"); server.register_key("p")
+            server.register_key("c")
+            server.register_key("p")
             alloc = server.allocate(client_key="c", peer_key="p")
             qlimit = getattr(mod, "PEER_QUEUE_BOUND", None)
             assert qlimit, "module exposes no PEER_QUEUE_BOUND (T8 queue bound)"
@@ -284,7 +290,8 @@ def test_nat05_peer_gone_removes_reverse_path():
     server.start()
     try:
         a, b = mod.RelayClient(server), mod.RelayClient(server)
-        a.connect("pk-a"); b.connect("pk-b")
+        a.connect("pk-a")
+        b.connect("pk-b")
         a.send("pk-b", b"hello")
         assert server.reverse_path_exists(pk_src="pk-b", pk_dst="pk-a") is True
         server.inject_peer_gone("pk-a")
@@ -315,7 +322,8 @@ def test_nat06_netcheck_field_set(tmp_path):
     try:
         for policy in ("eim", "eim"):  # >=2 responders of the SAME type
             r = f_stun.StunResponder(policy=policy)
-            r.start(); responders.append(r)
+            r.start()
+            responders.append(r)
         report = mod.netcheck(servers=[("127.0.0.1", r.port) for r in responders])
         missing = NATCHECK_FIELDS - set(report)
         assert not missing, "netcheck report missing fields: %s" % sorted(missing)
@@ -350,10 +358,6 @@ def test_nat06_eim_vs_edm_classification_from_two_responders():
 # --------------------------------------------------------------------------
 # NAT-07 — PCP/NAT-PMP mapper + EPOCH/ANNOUNCE (S4c; R1 D7, RFC 6887 §8.5/§14)
 # --------------------------------------------------------------------------
-
-import socket
-import struct
-import threading
 
 
 class FakePcpGateway(threading.Thread):
@@ -411,7 +415,8 @@ class FakePcpGateway(threading.Thread):
     "UPnP default-OFF (R1 D7)"))
 def test_nat07_pcp_mapping_created_against_fake_gateway():
     mod = _req(PORTMAP_MODULES, "NAT-07", "S4c t_1cbfe699", "R1 D7 PCP mapper")
-    gw = FakePcpGateway(); gw.start()
+    gw = FakePcpGateway()
+    gw.start()
     try:
         m = mod.PortMapper(gateway="127.0.0.1:%d" % gw.port)
         m.map_internal(internal_port=51820, external_port=51820, lifetime=7200)
@@ -430,7 +435,8 @@ def test_nat07_pcp_mapping_created_against_fake_gateway():
 def test_nat07_epoch_change_recreates_mapping():
     mod = _req(PORTMAP_MODULES, "NAT-07", "S4c t_1cbfe699",
                "R1 D7 EPOCH mismatch => re-create mapping")
-    gw = FakePcpGateway(); gw.start()
+    gw = FakePcpGateway()
+    gw.start()
     try:
         m = mod.PortMapper(gateway="127.0.0.1:%d" % gw.port)
         m.map_internal(internal_port=51820, external_port=51820, lifetime=7200)
@@ -458,8 +464,10 @@ def test_nat07_epoch_change_recreates_mapping():
 def test_nat08_both_edm_only_relay(netns_testbed):
     mod = _req(LADDER_MODULES, "NAT-08", "S4b t_64ade272",
                "R1 §2.6 pairwise outcome matrix")
-    a = f_stun.StunResponder(policy="edm"); b = f_stun.StunResponder(policy="edm", fixed_port=43000)
-    a.start(); b.start()
+    a = f_stun.StunResponder(policy="edm")
+    b = f_stun.StunResponder(policy="edm", fixed_port=43000)
+    a.start()
+    b.start()
     try:
         pair = mod.MeshPair(client_netcheck=lambda: {"mapping_varies_by_dest": True},
                             peer_netcheck=lambda: {"mapping_varies_by_dest": True},
@@ -469,7 +477,8 @@ def test_nat08_both_edm_only_relay(netns_testbed):
             "both-EDM pair reached %s — must be relay-only" % pair.state()
         assert pair.direct_handshakes() == 0
     finally:
-        a.stop(); b.stop()
+        a.stop()
+        b.stop()
 
 
 # --------------------------------------------------------------------------

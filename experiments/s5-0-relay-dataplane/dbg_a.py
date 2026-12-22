@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Manual step-through debug of scenario A (leave state up between steps)."""
-import subprocess, sys, time, os
+import os
+import subprocess
+import sys
+import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import netlab as L
 
@@ -9,8 +12,8 @@ kf = os.path.join(L.HERE, ".dbgkeys.json")
 if step != "phase1" and os.path.exists(kf):
     import json
     d = json.load(open(kf))
-    keys = {n: L.type("K", (), {"priv": v["priv"], "p16": v["p16"],
-                                "dpub": v["dpub"]})() for n, v in d.items()}
+    keys = {n: type("K", (), {"priv": v["priv"], "p16": v["p16"],
+                              "dpub": v["dpub"]})() for n, v in d.items()}
 else:
     keys = L.gen_keys()
     import json

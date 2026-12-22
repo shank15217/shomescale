@@ -26,7 +26,6 @@ import argparse
 import errno
 import select
 import socket
-import sys
 
 
 def encode(vni: int, src: bytes, dst: bytes, payload: bytes) -> bytes:
@@ -92,15 +91,15 @@ def main() -> None:
                 src, dst = buf[6:38], buf[38:70]
                 if vni != args.vni or dst != self_key:
                     continue
-                ps = by_key.get(src)  # reply for peer `src`: inject from that
+                reply = by_key.get(src)  # reply for peer `src`: inject from that
                 # peer's inject socket so WG pins it as the peer's source
-                if ps is None:
+                if reply is None:
                     continue
-                ps.sendto(buf[SZ:], wg_addr)
+                reply.sendto(buf[SZ:], wg_addr)
             else:
                 dst = inject[s]
                 under.sendto(encode(args.vni, self_key, dst, buf), relay_addr)
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    main()

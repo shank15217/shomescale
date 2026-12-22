@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 # phase-1 of scenario A with per-node emission diagnostics
-import subprocess, sys, os, time
+import os
+import subprocess
+import sys
+import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import netlab as L
 

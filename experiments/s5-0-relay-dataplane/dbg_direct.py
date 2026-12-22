@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 # Debug: direct scenario, why no WG handshake? Counters + tcpdump evidence.
-import subprocess, sys, time
+import subprocess
+import sys
+import time
 sys.path.insert(0, ".")
 import netlab as nl
 
@@ -29,5 +31,6 @@ try:
     p.wait(timeout=5)
 except subprocess.TimeoutExpired:
     p.kill()
+assert p.stdout is not None
 print(p.stdout.read())
 nl.down(quiet=True)
