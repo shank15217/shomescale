@@ -204,8 +204,16 @@ class TestStoreS4:
         # wraps to the pool start.
         assert r["internal_ip"] == "100.64.0.%d" % st._min_octet
         issued = set()
+        from shomescale_store_pg import PoolExhaustedError
         for i in range(st._max_octet - st._min_octet + 5):
-            ok, rr = st.register("sweep%d" % i, "pk%d" % i, "10.0.0.1:1")
+            # T10 typed exhaustion: register RAISES once the host pool is
+            # full (the server maps it to the 409 pool_exhausted wire
+            # error) — same contract on both store backends.
+            try:
+                ok, rr = st.register("sweep%d" % i, "pk%d" % i,
+                                     "10.0.0.1:1")
+            except PoolExhaustedError:
+                break
             if ok:
                 issued.add(rr["internal_ip"])
         assert client_nat.BEACON_MESH_IP not in issued

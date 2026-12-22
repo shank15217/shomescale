@@ -211,9 +211,11 @@ class TestIPAllocation:
                 "name": f"p{i}", "uuid": uid, "pubkey": "k", "endpoint": "e",
                 "internal_ip": str(h), "online": False, "last_hello": 0,
             }
-        ok, resp = store.register("overflow", "pk", "1.2.3.4:1")
-        assert ok is False
-        assert "exhausted" in resp["msg"]
+        # S6/T10 unification: exhaustion surfaces as the typed error
+        # (server maps it to 409 pool_exhausted); never an invalid IP.
+        from shomescale_store_pg import PoolExhaustedError
+        with pytest.raises(PoolExhaustedError):
+            store.register("overflow", "pk", "1.2.3.4:1")
 
     def test_load_survives_malformed_internal_ip(self, tmp_path):
         peers_file = tmp_path / "peers.json"

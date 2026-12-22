@@ -16,10 +16,19 @@ import client_nat
 
 logger = logging.getLogger("shomescale-store")
 
+EPOCH_FILE_SUFFIX = ".epoch.json"
+
+
 class PeersStore(RoutesStoreMixin):
     """Thread-safe peers registry backed by a JSON file.
 
     Keys are uuid4 strings. Human names are display names only.
+
+    S6: carries a monotonic ``config_epoch`` persisted alongside
+    peers.json. Mutations that change peer *configuration* (register,
+    key rotation, route approvals) bump it; ``get_peers_with_epoch``
+    ships the pair so clients can refuse stale payloads (design §4.6.3).
+    Single-node only — HA requires PgStore (shared linearizable store).
 
     Revocation model:
     - The keystore (shomescale_rotation.KeyEngine) is the revocation
@@ -40,6 +49,7 @@ class PeersStore(RoutesStoreMixin):
         self.peers = {}
         self.name_index = {}
         self.ip_counter = 1
+        self.epoch = 0
         self.start_time = time.time()
         self.acls = AclEngine(acls_file)
         self.keys = KeyEngine(base_dir)
@@ -53,9 +63,28 @@ class PeersStore(RoutesStoreMixin):
         self._min_octet = int(str(_hosts[0]).rsplit(".", 1)[1])
         self._max_octet = int(str(_hosts[-1]).rsplit(".", 1)[1])
 
-        # S2 routes epoch (invalidation counter, RoutesStoreMixin).
+        # Single config epoch (RoutesStoreMixin sidecar file, S2 §4.2 /
+        # S6 §4.6.3 — one counter for routes AND peer-config changes).
+        # The legacy S6 JSON sidecar (peers.json.epoch.json) is only read
+        # by shomescale_migrate as a floor when importing into PgStore.
+        self.epoch_file = peers_file + EPOCH_FILE_SUFFIX
         self._load_epoch()
         self._load()
+
+    # -- epoch ------------------------------------------------------------
+
+    def _bump_unlocked(self):
+        """Mutations already under self.lock bump + persist in-place."""
+        return self._bump_epoch_locked()
+
+    def next_epoch(self):
+        """Bump the global config epoch (caller holds no lock)."""
+        with self.lock:
+            return self._bump_unlocked()
+
+    def current_epoch(self):
+        with self.lock:
+            return self.epoch
 
     def _load(self):
         if os.path.exists(self.peers_file):
@@ -268,10 +297,12 @@ class PeersStore(RoutesStoreMixin):
             node_uuid = str(uuid.uuid4())
             internal_ip = self._allocate_ip_unlocked()
             if internal_ip is None:
-                return False, {
-                    "status": "error",
-                    "msg": "Internal IP pool exhausted",
-                }
+                # S6/T10: explicit typed exhaustion, never a bogus octet.
+                # The SERVER maps this to a 409 pool_exhausted wire error.
+                from shomescale_store_pg import PoolExhaustedError
+                raise PoolExhaustedError(
+                    f"Internal IP pool {self._ip_prefix}.1.."
+                    f"{self._ip_prefix}.{self._max_octet} exhausted")
             privkey, pubkey = self.keys.create_keypair(node_uuid)
             now = time.time()
             self.peers[node_uuid] = {
@@ -290,12 +321,14 @@ class PeersStore(RoutesStoreMixin):
             }
             self.name_index[name] = node_uuid
             self._save_unlocked()
+            self._bump_unlocked()
 
         return True, {
             "status": "ok",
             "internal_ip": internal_ip,
             "uuid": node_uuid,
             "name": name,
+            "epoch": self.epoch,
         }
 
     def rotate_keys(self):
@@ -323,6 +356,8 @@ class PeersStore(RoutesStoreMixin):
                         "privkey": privkey,
                     })
             self._save_unlocked()
+            if rotated:
+                self._bump_unlocked()
             logger.info("Rotated keys for %d peers", len(rotated))
         return rotated
 
@@ -430,6 +465,21 @@ class PeersStore(RoutesStoreMixin):
         surfaces (web dashboard) only — never reachable via the client
         protocol.
         """
+        return self.get_peers_with_epoch(
+            source_name, source_uuid, include_self, all_peers)[1]
+
+    def get_peers_with_epoch(self, source_name=None, source_uuid=None,
+                             include_self=False, all_peers=False):
+        """Return (epoch, peers). The epoch certifies the peer payload
+        (§4.6.3 wire contract: clients refuse payloads whose epoch is
+        below their last good epoch). Signature matches PgStore."""
+        epoch = self.current_epoch()
+        return epoch, self._get_peers_impl(
+            source_name, source_uuid, all_peers, include_self)
+
+    def _get_peers_impl(self, source_name=None, source_uuid=None,
+                        all_peers=False, include_self=False):
+        """Peer-view computation (ACL/revocation filtering). Caller holds no lock."""
         with self.lock:
             # Resolve identity -> (uuid, canonical name)
             resolved_uuid = None
