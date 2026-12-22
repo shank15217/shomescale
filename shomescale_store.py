@@ -689,6 +689,12 @@ class PeersStore(RoutesStoreMixin):
         """Reload ACL configuration from disk."""
         self.acls.reload()
 
+    def try_reload_acls(self):
+        """Audit-friendly reload: (ok, result) with verbatim diff or the
+        exact rejection reason; never mutates on rejection. See
+        AclEngine.reload_and_diff (R2.7)."""
+        return self.acls.reload_and_diff()
+
     def get_topology(self):
         """Return nodes + edges for the ACL topology graph.
 

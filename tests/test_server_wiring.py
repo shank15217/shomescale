@@ -62,12 +62,13 @@ class TestStartServerWiring:
         captured = {}
 
         def fake_accept_loop(sock, store, limiter, admins=None,
-                             observer_token=None):
+                             observer_token=None, audit=None):
             captured["sock"] = sock
             captured["store"] = store
             captured["limiter"] = limiter
             captured["admins"] = admins
             captured["observer_token"] = observer_token
+            captured["audit"] = audit
 
         monkeypatch.setattr(server_mod, "accept_loop", fake_accept_loop)
         port = _free_port()
