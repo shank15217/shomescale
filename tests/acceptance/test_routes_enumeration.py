@@ -26,6 +26,13 @@ ALLOWLIST = {
     "test_acl_symmetry_policy_v3.py": "ACL-07 wire test: srv listener binds the "
         "F1 TESTBED-internal IP 10.240.1.2 and only ever runs inside the "
         "qah-srv network namespace (never a host listener); QA-P t_84f17fc8",
+    "shomescale_nat_observer.py": "S4 NAT observer: passive STUN/endpoint "
+        "listener must bind the routable address (config host:port, :3478) "
+        "to record NAT source tuples — binding loopback defeats the feature; "
+        "added on network-train stage D merge of S4",
+    "test_netns_s2.py": "bind() appears inside a quoted python -c script "
+        "string executed INSIDE an isolated netns testbed (never a host "
+        "listener); added on network-train stage D merge of S2",
 }
 
 LOOPBACK_TOKENS = ("127.0.0.1", "localhost", "LOOPBACK", "::1")

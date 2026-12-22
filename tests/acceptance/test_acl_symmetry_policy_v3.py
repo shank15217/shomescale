@@ -194,10 +194,11 @@ def test_acl01_is_allowed_vs_filter_peers_property(tmp_store_dir):
 
 
 @pytest.mark.acceptance(id="ACL-01")
-@pytest.mark.xfail(strict=True, reason=(
-    "ACL-01 fixed edge cases (%s): no-match pair allowed by is_allowed, "
-    "hidden by filter_peers; source=None allowed by is_allowed, ALL-visible "
-    "via filter_peers — matrix 3.2; QA-P owns the flip" % MAIN_DEFECT))
+# FLIPPED (network-train stage D): strict-xfail XPASSed on the train —
+# 86ba61b unified the ACL default to deny-on-no-match, closing the
+# fixed-edge contradiction (was shomescale_store_acls.py:182 @de20b84).
+# Property-row test_acl01_is_allowed_vs_filter_peers_property stays
+# strict-xfail (still red on asym/empty profiles). Matrix 3.2.
 def test_acl01_fixed_edge_cases(tmp_store_dir):
     engine = _engine(tmp_store_dir, "narrow")
     candidates = _peers(tmp_store_dir)
@@ -425,12 +426,9 @@ def tmp_store_dir_name():
 # ---------------------------------------------------------------- ACL-08
 
 @pytest.mark.acceptance(id="ACL-08")
-@pytest.mark.xfail(strict=True, reason=(
-    "ACL-08 bidirectional visibility (%s): netmap shows A in B's peers "
-    "directionally (asymmetric grant 01->alice visible one way only); pair "
-    "must appear in each other's netmaps only if allowed BOTH ways — "
-    "matrix 3.2 R2 §5.3; security-train rule; re-run on train t_40ef4db5"
-    % MAIN_DEFECT))
+# FLIPPED (network-train stage D): strict-xfail XPASSed on the train —
+# the security-train bidirectional-visibility rule (marker said "re-run
+# on train t_40ef4db5") landed; asym grant is now symmetric. Matrix 3.2 R2 §5.3.
 def test_acl08_bidirectional_visibility(tmp_store_dir):
     engine = _engine(tmp_store_dir, "asym")
     candidates = _peers(tmp_store_dir)
