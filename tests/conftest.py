@@ -1,6 +1,13 @@
-"""Shared pytest fixtures for the HA store tests (S6).
+"""Shared pytest config + fixtures for shomescale tests.
 
-Provides an EPHEMERAL Postgres cluster (initdb + pg_ctl on a random
+QA-H (t_dd70dca0): registers the acceptance matrix markers (matrix section 4):
+  acceptance(id=...)  matrix row id, e.g. @pytest.mark.acceptance(id="ACL-01")
+  netns               needs root + netns capability (fixture F1); loud skip otherwise
+  container           needs a container runtime (fixture F7); loud skip otherwise
+  property            seeded property / scale tests (fixture F4)
+  chaos               fault-injection tests (fixture F6); bounded < 60 s
+
+S6: provides an EPHEMERAL Postgres cluster (initdb + pg_ctl on a random
 port, torn down at session end) so the store contract runs against the
 real database, not a mock. Skips cleanly when Postgres binaries or a
 driver are absent so the JSON-only suite stays green anywhere.
@@ -11,10 +18,15 @@ import pwd
 import shutil
 import socket
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
 import pytest
+
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if REPO_ROOT not in sys.path:
+    sys.path.insert(0, REPO_ROOT)
 
 PG_TEST_USER = "pgtest"
 
@@ -158,3 +170,14 @@ def clean_pg_dsn(pg_dsn):
     conn.commit()
     cur.close()
     return pg_dsn
+
+
+def pytest_configure(config):
+    for line in (
+        "acceptance(id): acceptance-matrix row id (e.g. ACL-01, DNS-16)",
+        "netns: requires root + netns capability (F1); skips loudly when unprivileged",
+        "container: requires a container runtime (F7); skips loudly (BLOCKED-FX) when absent",
+        "property: seeded property/scale tests driven by the F4 store fixture",
+        "chaos: F6 fault-injection tests; every loop is bounded < 60 s in CI",
+    ):
+        config.addinivalue_line("markers", line)
