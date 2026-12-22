@@ -36,7 +36,10 @@ ALLOWLIST = {
 }
 
 LOOPBACK_TOKENS = ("127.0.0.1", "localhost", "LOOPBACK", "::1")
-BIND_RE = re.compile(r"\.bind\(")
+# Socket binds take an address TUPLE (or string): ".bind((". Method calls
+# named bind() that are not sockets (e.g. R2.2 DeviceEngine.bind) must not
+# false-positive on this gate; the gate's subject is host listeners.
+BIND_RE = re.compile(r"\.bind\(\s*[\(\"']")
 
 
 def _violations():
