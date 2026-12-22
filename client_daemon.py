@@ -57,6 +57,9 @@ def fetch_my_keys(server_host, server_port, node_id, peer_auth=None):
     """Fetch current keypair from server. Updates config if server gen is newer.
 
     Raises PeerRevokedError when the server reports this node revoked.
+    A v2 (client-generated key) peer gets no private material back: the
+    server answers `rotation_required` plus the current generation, and
+    the daemon must drive v2_key_sync() itself.
     """
     keys_resp = send_request(server_host, server_port, {
         "action": "get_keys", "uuid": node_id
@@ -65,7 +68,91 @@ def fetch_my_keys(server_host, server_port, node_id, peer_auth=None):
         raise PeerRevokedError(keys_resp.get("msg", "Peer revoked"))
     if keys_resp["status"] == "ok" and "keys" in keys_resp:
         return keys_resp["keys"]
+    if keys_resp.get("code") == "rotation_required":
+        return {"rotation_required": True,
+                "key_generation": keys_resp.get("key_generation", 0)}
     return None
+
+
+def _save_config(config_file, config):
+    with open(config_file, "w") as f:
+        json.dump(config, f, indent=2)
+    os.chmod(config_file, 0o600)
+
+
+def v2_key_sync(server_host, server_port, config, config_file, peer_auth,
+                migrate=False):
+    """Client-side node-key rotation for key hierarchy v2 (R2.2).
+
+    Generates a fresh node key and proves possession of BOTH keys, as
+    Tailscale does for key replacement: the CURRENT node key answers the
+    auth-v1 wg-keyproof challenge, and the DEVICE key signs the canonical
+    rotate message bound to this connection's server nonce.
+
+    migrate=True is the one-time hop off the legacy server escrow: the
+    auth envelope is answered with the old (server-minted) private key
+    still held in config.json and the rotate message carries device_pub
+    for the first device binding; the server then DELETES its quarantined
+    private key. The node keeps its uuid, IP, name and ACL position.
+
+    Returns True when the server accepted the new node key and local
+    state was updated.
+    """
+    import shomescale_identity as ident
+    from shomescale_auth import authed_request
+    state_dir = os.path.dirname(config_file) or "."
+    device_pub, device_seed = ident.load_or_create_device_key(state_dir)
+    if migrate:
+        # The current (server-minted) key rides the auth envelope from
+        # config.json; our fresh node key is only PERSISTED once the
+        # server accepts it — a half-written node.key the server has
+        # never seen would poison the next boot.
+        old_pub = config.get("pubkey") or ident.node_pub_for(
+            config["privkey"])
+    else:
+        _old_priv, old_pub = ident.load_or_create_node_key(state_dir)
+    new_priv = ident.new_node_key()
+    new_pub = ident.node_pub_for(new_priv)
+    uid = config["uuid"]
+
+    def proof_fields(server_nonce):
+        msg, sig = ident.sign_rotate(device_seed, uid, old_pub, new_pub,
+                                     server_nonce)
+        fields = {"new_node_pub": new_pub, "rotate": msg,
+                  "device_sig": sig}
+        if migrate:
+            fields["device_pub"] = device_pub
+        return fields
+
+    try:
+        resp = authed_request(server_host, server_port,
+                              {"action": "rotate", "uuid": uid},
+                              peer=peer_auth, proof_fields=proof_fields)
+    except Exception as e:
+        # Coordinator unreachable / protocol too old to even answer /
+        # unusable local state: migration is opportunistic, the node
+        # keeps its current keys and retries next boot.
+        logger.info("v2 migration attempt failed (continuing as-is): %s", e)
+        return False
+    if resp.get("status") != "ok":
+        logger.warning("v2 node-key rotation not accepted (%s): %s",
+                       resp.get("code") or resp.get("status"),
+                       resp.get("msg", ""))
+        return False
+    ident.save_node_key(state_dir, new_priv)
+    config["pubkey"] = new_pub
+    config["key_generation"] = resp.get("key_generation",
+                                        config.get("key_generation", 0) + 1)
+    config["key_schema"] = 2
+    if resp.get("device_id"):
+        config["device_id"] = resp["device_id"]
+    if config.get("privkey"):
+        config["privkey"] = ""  # drop the local copy of the old escrowed key
+    _save_config(config_file, config)
+    peer_auth["privkey"] = new_priv
+    logger.info("Node key rotated client-side (gen %s, device %s)",
+                config["key_generation"], config.get("device_id", uid))
+    return True
 
 
 def handle_revocation(config_file, wg_conf_file=None):
@@ -92,6 +179,19 @@ def handle_revocation(config_file, wg_conf_file=None):
                 os.remove(path)
         except OSError:
             pass
+    # Key hierarchy v2: the node identity lives in state files — a
+    # revoked node must lose them too, or revocation is decorative.
+    # Re-enrollment mints fresh device/node keys (the server refuses the
+    # revoked device record anyway).
+    try:
+        import shomescale_identity as ident
+        state_dir = os.path.dirname(config_file) or "."
+        for name in (ident.NODE_KEY_FILE, ident.DEVICE_KEY_FILE):
+            p = os.path.join(state_dir, name)
+            if os.path.exists(p):
+                os.remove(p)
+    except Exception as e:
+        logger.warning("Could not remove local key files: %s", e)
     try:
         config = load_config(config_file)
         if config:
@@ -129,18 +229,36 @@ def run(config, config_file, server_host=None, server_port=None):
 
     # Use UUID for identity if available (newer servers), fall back to name
     node_id = config.get("uuid") or config["name"]
-    # Authenticated identity for every coordination request (shomescale-auth-v1).
-    if not (config.get("uuid") and config.get("privkey")):
-        logger.error("config.json lacks uuid/privkey; server now requires "
-                     "authenticated requests. If this node was revoked, "
-                     "unrevoking it on the server does NOT restore local "
-                     "credentials — the daemon never re-registers itself. "
-                     "Recover manually (README 'Recovering a revoked node'): "
-                     "restore the escrowed keypair into config.json, or "
-                     "re-enroll this node via 'register' behind the "
-                     "enrollment gate.")
+    # Authenticated identity for every coordination request
+    # (shomescale-auth-v1). Key hierarchy v2 (R2.2): the node key comes
+    # from the local state/node.key, NEVER from the server. A legacy node
+    # whose config still holds the server-minted private key makes a
+    # one-time migration attempt now (proving BOTH the old node key and a
+    # fresh device key); if that cannot complete this run the node keeps
+    # operating on the legacy dual-accept path.
+    import shomescale_identity as ident
+    state_dir = os.path.dirname(config_file) or "."
+    has_node_key = os.path.exists(os.path.join(state_dir,
+                                               ident.NODE_KEY_FILE))
+    if config.get("uuid") and config.get("privkey") and not has_node_key:
+        peer_auth = {"uuid": config["uuid"], "privkey": config["privkey"]}
+        if v2_key_sync(server_host, server_port, config, config_file,
+                       peer_auth, migrate=True):
+            config = load_config(config_file)
+            logger.info("Migrated to client-generated keys; the server "
+                        "deleted its quarantined private key for this node")
+    elif has_node_key or config.get("key_schema") == 2:
+        node_priv, _node_pub = ident.load_or_create_node_key(state_dir)
+        peer_auth = {"uuid": config["uuid"], "privkey": node_priv}
+    else:
+        logger.error("config.json lacks uuid/privkey and no local node.key "
+                     "exists; server requires authenticated requests. If "
+                     "this node was revoked, unrevoking it on the server "
+                     "does NOT restore local credentials — the daemon "
+                     "never re-registers itself. Recover manually (README "
+                     "'Recovering a revoked node') or re-enroll via "
+                     "'register'.")
         return
-    peer_auth = {"uuid": config["uuid"], "privkey": config["privkey"]}
 
     # Detect local LAN IP for local mesh (direct LAN connections)
     local_ip = get_local_ip()
@@ -203,10 +321,17 @@ def run(config, config_file, server_host=None, server_port=None):
     active_host, active_port = _server()
     setup_dns(active_host, server_dns_port=53)
 
-    # Fetch current keypair from server (handles key rotation recovery).
+    # Reconcile our key generation with the server (handles rotation
+    # recovery). v2 peers drive their own client-side rotation; legacy
+    # escrowed peers fetch the server-minted keypair.
     # A PeerRevokedError here is fatal-by-design: it propagates.
     keys = fetch_my_keys(*_server(), node_id, peer_auth=peer_auth)
-    if keys:
+    if keys and keys.get("rotation_required"):
+        if keys["key_generation"] > config.get("key_generation", 0) or \
+                config.get("key_schema") != 2:
+            v2_key_sync(*_server(), config, config_file, peer_auth)
+            config = load_config(config_file)
+    elif keys:
         local_gen = config.get("key_generation", 0)
         server_gen = keys["key_generation"]
         if server_gen > local_gen:
@@ -332,10 +457,24 @@ def run(config, config_file, server_host=None, server_port=None):
 
             now = time.time()
             if now - last_peer_check > shared.PEER_CHECK_INTERVAL:
-                # Fetch my latest keys from server
+                # Reconcile our keys with the server: legacy escrowed
+                # peers FETCH the server-minted keypair; v2 peers answer
+                # a generation bump with their own proven client-side
+                # rotation (the server cannot mint keys for them).
                 keys = fetch_my_keys(active_host, active_port, node_id,
                                      peer_auth=peer_auth)
-                if keys:
+                if keys and keys.get("rotation_required"):
+                    if keys["key_generation"] > last_key_gen:
+                        logger.info("Forced rotation requested by server: "
+                                    "gen %d -> %d (client-side)",
+                                    last_key_gen, keys["key_generation"])
+                        if v2_key_sync(server_host, server_port, config,
+                                       config_file, peer_auth):
+                            config = load_config(config_file)
+                            last_key_gen = config.get("key_generation",
+                                                      keys["key_generation"])
+                            last_peers_hash = None
+                elif keys:
                     server_gen = keys["key_generation"]
                     if server_gen > last_key_gen:
                         logger.info("Key rotation detected: gen %d -> %d",
