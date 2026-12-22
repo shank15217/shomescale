@@ -33,6 +33,14 @@ ALLOWLIST = {
     "test_netns_s2.py": "bind() appears inside a quoted python -c script "
         "string executed INSIDE an isolated netns testbed (never a host "
         "listener); added on network-train stage D merge of S2",
+    "client_path.py": "bind('0.0.0.0', 51821) appears inside the _SPLICE "
+        "quoted python script executed by the QA-H lab harness via "
+        "'ip netns exec qah-mid' (mid-router UDP splice, S4b ladder tests); "
+        "never a host listener; added by S4b E2 (t_81f436ac)",
+    "test_netns_s4b_ladder.py": "bind() appears inside quoted python splice "
+        "scripts executed INSIDE the qah-* netns testbed (never a host "
+        "listener); added by S4b E2 (t_81f436ac), same pattern as "
+        "test_netns_s2.py",
 }
 
 LOOPBACK_TOKENS = ("127.0.0.1", "localhost", "LOOPBACK", "::1")
