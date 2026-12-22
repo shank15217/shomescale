@@ -25,7 +25,7 @@ import os
 import secrets
 import threading
 import time
-from typing import Dict, List, Optional, Tuple
+from typing import List, Optional, Tuple
 
 AUDIT_FILENAME = "audit.jsonl"
 

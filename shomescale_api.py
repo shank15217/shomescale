@@ -99,8 +99,8 @@ def _forbidden_scope(scope: str) -> "ApiError":
 
 
 def valid_scopes(scopes) -> bool:
-    return (isinstance(scopes, list) and scopes
-            and all(s in ALL_SCOPES for s in scopes))
+    return bool(isinstance(scopes, list) and scopes
+                and all(s in ALL_SCOPES for s in scopes))
 
 
 # ---------------------------------------------------------------------------
@@ -169,7 +169,7 @@ class ApiKeyStore(_JsonStore):
             days = int(days)
         except (TypeError, ValueError):
             raise ApiError(400, {"error": "bad_request",
-                                 "msg": "days must be an integer"})
+                                 "msg": "days must be an integer"}) from None
         if not API_KEY_MIN_DAYS <= days <= API_KEY_MAX_DAYS:
             raise ApiError(400, {"error": "bad_request",
                                  "msg": f"days must be between "
@@ -337,7 +337,7 @@ class TokenEngine:
             payload = json.loads(body.decode("utf-8"))
         except Exception:
             raise _unauthorized("malformed_token",
-                                "access token is not parseable")
+                                "access token is not parseable") from None
         if not isinstance(payload, dict) or payload.get("typ") != "sat":
             raise _unauthorized("malformed_token", "bad token envelope")
         if not self.signer.verify(TOKEN_SIGNATURE_TYPE, payload, sig):
@@ -430,7 +430,7 @@ class WebhookStore(_JsonStore):
                 raise ValueError("scheme")
         except Exception:
             raise ApiError(400, {"error": "bad_request",
-                                 "msg": "url must be an absolute http(s) URL"})
+                                 "msg": "url must be an absolute http(s) URL"}) from None
         if not isinstance(events, list) or not events \
                 or not all(isinstance(e, str) and e for e in events):
             raise ApiError(400, {"error": "bad_request",
@@ -612,7 +612,7 @@ def _validated_ip_list(values, field: str) -> List[str]:
         except ValueError:
             raise ApiError(400, {"error": "bad_request",
                                  "msg": f"{field} entries must be IP "
-                                        f"addresses, got {v!r}"})
+                                        f"addresses, got {v!r}"}) from None
     return out
 
 
@@ -647,7 +647,7 @@ class Request:
             d = json.loads(self.body.decode("utf-8"))
         except (ValueError, UnicodeDecodeError):
             raise ApiError(400, {"error": "bad_json",
-                                 "msg": "request body is not valid JSON"})
+                                 "msg": "request body is not valid JSON"}) from None
         if not isinstance(d, dict):
             raise ApiError(400, {"error": "bad_json",
                                  "msg": "request body must be a JSON object"})
@@ -837,7 +837,7 @@ def _device_public(uid: str, info: dict, store) -> dict:
     """Device view. PRIVATE key material is never part of it (G1); the
     WireGuard public key is operator-visible. CALLER MUST HOLD store.lock
     (PeersStore.lock is non-reentrant; _is_revoked_unlocked is used)."""
-    rec = {}
+    rec: dict = {}
     try:
         if info.get("device_id"):
             rec = store.devices.get(info["device_id"]) or {}
@@ -879,7 +879,7 @@ def _find_uid(store, ident: str) -> str:
         rec = store.devices.get(ident)
         if rec:
             uid = rec.get("uid")
-    if uid not in getattr(store, "peers", {}):
+    if not isinstance(uid, str) or uid not in getattr(store, "peers", {}):
         raise ApiError(404, {"error": "not_found",
                              "msg": "no such device"})
     return uid
@@ -1006,9 +1006,9 @@ def h_policy_get(req, ctx, p, principal):
         try:
             with open(path, "r", encoding="utf-8") as f:
                 doc = json.load(f)
-        except (OSError, ValueError):
+        except (OSError, ValueError) as err:
             raise ApiError(500, {"error": "policy_unreadable",
-                                 "msg": "ACL document could not be read"})
+                                 "msg": "ACL document could not be read"}) from err
     return 200, {"document": doc, "epoch": store.epoch}
 
 
@@ -1234,6 +1234,7 @@ def _dispatch(req: Request, ctx: ApiContext, conn: socket.socket,
         send_response(conn, 404, {"error": "not_found"})
         return
 
+    principal: dict
     if is_public:
         principal = {"type": "public", "id": None, "scopes": set()}
     else:

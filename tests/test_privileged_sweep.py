@@ -33,7 +33,15 @@ PEER_ONLY = ("hello", "get_peers", "get_keys", "report_path")
 # enumeration, while the bare-payload positive control keeps PEER_ONLY.
 PEER_GATED = PEER_ONLY + ("rotate",)
 ADMIN_ONLY = ("rotate_keys", "reload_acls", "get_status", "revoke", "unrevoke",
-              "approve_route", "revoke_route", "list_routes")
+              "approve_route", "revoke_route", "list_routes",
+              # P5 (/api/v1 credential plane): nine ADMIN_ACTIONS gated on
+              # api:admin in shomescale_auth.ADMIN_ACTIONS. Declared here so
+              # the enumeration pin stays exact and every denial sweep
+              # below covers them too.
+              "api_token_create", "api_token_list", "api_token_revoke",
+              "oauth_client_create", "oauth_client_list",
+              "oauth_client_revoke",
+              "webhook_add", "webhook_list", "webhook_remove")
 ALL_PRIVILEGED = PEER_GATED + ADMIN_ONLY
 
 

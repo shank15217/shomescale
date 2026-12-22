@@ -69,6 +69,8 @@ def _violations():
             for lineno, line in enumerate(text.splitlines(), 1):
                 if not BIND_RE.search(line):
                     continue
+                if line.lstrip().startswith("#"):
+                    continue  # comment text cannot bind; never a listener
                 if any(tok in line for tok in LOOPBACK_TOKENS):
                     continue
                 if "connect_ex" in line or "connect(" in line:

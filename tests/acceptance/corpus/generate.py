@@ -112,7 +112,11 @@ def json_payloads():
     """
     payloads = {
         "json-depth-bomb-100k": "[" * 100000 + "]" * 100000,
-        "json-depth-bomb-1k-list": json.dumps(_nest(1000)),
+        # Built as a literal string: json.dumps of a real 1000-deep list
+        # overflows CPython's recursion limit on Python 3.9–3.11 (the pure
+        # encoder burns ~2 frames/level). The bytes are byte-identical to
+        # json.dumps(_nest(1000)), so the CORPUS.sha256 lock is unchanged.
+        "json-depth-bomb-1k-list": "[" * 1000 + '"leaf"' + "]" * 1000,
         "json-key-huge": json.dumps({"k" * 100000: 1}),
         "json-ctrl-chars": '{"name": "a\x00b\x1bc\t"}',
         "json-name-traversal": json.dumps({"name": "../../etc/passwd"}),
@@ -136,6 +140,9 @@ def json_payloads():
 
 
 def _nest(depth):
+    """Kept for provenance: the 1k depth vector is now built as a literal
+    string (recursion-safe on Python < 3.12). Do not json.dumps() the
+    result — the encoder overflows the stack at this depth."""
     out = "leaf"
     for _ in range(depth):
         out = [out]
