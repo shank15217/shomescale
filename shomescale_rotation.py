@@ -19,6 +19,8 @@ import subprocess
 import threading
 import time
 
+import shared
+
 logger = logging.getLogger("shomescale-rotation")
 
 KEYSTORE_FILE = "keystore.json"  # persisted alongside peers.json
@@ -57,14 +59,9 @@ class KeyEngine:
                 self.keystore = {}
 
     def _save(self):
-        tmp = self.store_file + ".tmp"
-        with open(tmp, "w") as f:
-            json.dump(self.keystore, f, indent=2)
-            f.flush()
-            os.fsync(f.fileno())
-        # keystore holds private keys: owner-only.
-        os.chmod(tmp, 0o600)
-        os.replace(tmp, self.store_file)
+        # keystore holds private keys: created owner-only from the first
+        # byte via O_EXCL 0600 (never momentarily world-readable - P2-13).
+        shared.write_private_json(self.store_file, self.keystore)
 
     # -- public API --
 

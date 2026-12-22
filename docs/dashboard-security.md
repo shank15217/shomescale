@@ -30,6 +30,16 @@ With a token configured, every route (`/`, `/app.js`, `/style.css`,
   token, so it cannot be forged without the token and expires on its own.
   Wrong token ⇒ `401`, no cookie.
 
+**Login rate limiting (required defence-in-depth).** `/login` is throttled
+per source address: after 10 failed attempts inside a 300 s sliding window
+the server stops comparing tokens entirely and answers `429` with
+`Retry-After` until the window drains. The throttle is per process and keyed
+on the TCP source address — **behind a reverse proxy all clients share the
+proxy's address, so also enable proxy-side rate limiting** (e.g. nginx
+`limit_req zone=... burst=10 nodelay;` on `/login`). The throttle bounds the
+rate; it does not replace a strong token (`$SHOMESCALE_WEB_TOKEN` is
+256-bit random by default).
+
 > Note: `/login?token=` puts the token in the URL. Keep the token out of
 > shared links and configure your reverse proxy to **not log query strings**
 > for `/login`, or use the `Authorization: Bearer` header instead.

@@ -160,11 +160,20 @@ def handle_client(conn, addr, api_or_store, admins=None, limiter=None,
         elif action == "register":
             # Bootstrap trust anchor. Optional enrollment token gate.
             auth.check_enroll_token(req.get("enroll_token"))
+            # P0-B: every field below is attacker-controlled and flows into
+            # EVERY peer's wg0.conf. Validate at the trust boundary; a
+            # newline in name/port/local_endpoint would forge wg-quick
+            # directives (PreUp/PreDown run as root).
+            name = auth.require_peer_name(req["name"])
+            port = auth.require_port(req["port"])
+            local_endpoint = req.get("local_endpoint")
+            if local_endpoint is not None:
+                local_endpoint = auth.require_ipv4_endpoint(local_endpoint)
             ok, response = store.register(
-                req["name"],
+                name,
                 req["pubkey"],
-                f"{addr[0]}:{req['port']}",
-                local_endpoint=req.get("local_endpoint"),
+                f"{addr[0]}:{port}",
+                local_endpoint=local_endpoint,
             )
             if ok:
                 # Private key goes ONLY to the registering peer itself.
@@ -205,7 +214,12 @@ def handle_client(conn, addr, api_or_store, admins=None, limiter=None,
             response = {"status": "error", "msg": f"Unknown action: {action}"}
         send_json(conn, response)
     except auth.AuthError as e:
-        limiter.fail(addr[0])
+        # SINGLE fail() site for the whole protocol (F-3): auth helpers only
+        # raise, they never count. A `rate_limited` rejection is NOT a new
+        # failure — counting it would self-extend the lockout with every
+        # probe during the window.
+        if e.code != "rate_limited":
+            limiter.fail(addr[0])
         logger.warning("Auth rejected from %s (%s): %s", addr,
                        req.get("action"), e.code)
         try:
@@ -268,17 +282,22 @@ def _auth_peer(req, addr, store, limiter, conn):
                              "action requires peer identity proof")
     uid = str(a.get("uuid", ""))
     _priv, registered_pub, gen = store.keys.get_keypair(uid)
-    if registered_pub is None:
-        # Unknown uuid: burn the attempt and reject (do not leak existence
-        # via a distinguishable pre-challenge error beyond 'unknown_peer').
-        limiter.fail(addr[0])
-        raise auth.AuthError("unknown_peer", "uuid not registered")
+    # P2-9: NO pre-challenge `unknown_peer` answer. A distinguishable
+    # error before the challenge lets unauthenticated callers enumerate
+    # registered uuids. We issue the challenge for EVERY uuid and let
+    # verification fail identically (invalid_proof) below: an unknown
+    # uuid has no registered pubkey, so _verify_peer_proof cannot derive
+    # a matching shared secret and returns exactly the response a
+    # registered peer with a wrong proof gets. Pre- and post-challenge
+    # responses are then byte-identical in shape and code.
+    # (`revoked` stays a pre-challenge answer on purpose: the unified
+    # teardown signal P0-2 requires the daemon to receive revoked:true
+    # without key material it no longer has.)
     if store.is_revoked(uid):
         # Revoked peers lose BOTH the current key and the rotation grace.
         # store.is_revoked covers BOTH revocation authorities (keystore
         # flag and the peers.json entry), so no half-revoked state can
         # slip past the auth gate into dispatch.
-        limiter.fail(addr[0])
         raise auth.AuthError("revoked", "peer key material revoked")
 
     client_nonce = str(a.get("client_nonce", ""))
@@ -289,17 +308,31 @@ def _auth_peer(req, addr, store, limiter, conn):
         # the client's second message on this connection.
         eph_priv = os.urandom(32)
         eph_pub_b64 = base64.b64encode(auth.x25519_pub(eph_priv)).decode()
+        # PendingChallenge is the single authoritative record of what THIS
+        # connection issued: the response must echo its server_nonce and
+        # the proof is verified only against that stored value. (The
+        # ephemeral already binds proofs per-connection, but the echoed
+        # nonce must never be trusted as verification input.)
+        challenge = auth.PendingChallenge(
+            kind="peer", identity=uid, client_nonce=client_nonce,
+            server_nonce=auth.new_nonce(), eph_priv=eph_priv,
+            server_eph_pub_b64=eph_pub_b64)
         send_json(conn, {"status": "challenge",
-                         "server_nonce": auth.new_nonce(),
-                         "server_pubkey": eph_pub_b64})
+                         "server_nonce": challenge.server_nonce,
+                         "server_pubkey": challenge.server_eph_pub_b64})
         req2 = recv_json(conn)
         a2 = req2.get("auth") or {}
         if (a2.get("uuid") != uid or a2.get("client_nonce") != client_nonce):
-            limiter.fail(addr[0])
             raise auth.AuthError("bad_challenge",
                                  "second message does not match challenge")
+        try:
+            issued_nonce = challenge.consume(a2.get("server_nonce", ""))
+        except auth.AuthError:
+            # F-3: auth helpers never count — handle_client is the single
+            # fail() site (a bad/replayed server_nonce still fails once there).
+            raise
         return _verify_peer_proof(uid, registered_pub, eph_priv,
-                                  client_nonce, str(a2.get("server_nonce", "")),
+                                  client_nonce, issued_nonce,
                                   a2.get("proof"), addr, limiter, store)
 
     # Single-message path (proof supplied up front is only valid if the
@@ -319,19 +352,30 @@ def _verify_peer_proof(uid, registered_pub_b64, eph_priv, client_nonce,
                        server_nonce, proof, addr, limiter, store=None):
     """Verify possession proof. Returns {"uuid", "grace"}.
 
+    registered_pub_b64 may be None (unknown uuid, P2-9): verification then
+    runs against a dummy point and always fails with invalid_proof, so
+    unknown uuids are indistinguishable from wrong proofs.
+
     Primary path: proof against the CURRENT registered pubkey.
     Grace path: proof against the PREVIOUS pubkey, accepted ONLY within
     AUTH_GRACE_SECONDS after a rotation and ONLY to fetch the new keypair
     (enforced by the caller via the returned grace flag).
     """
     if not proof or not client_nonce or not server_nonce:
-        limiter.fail(addr[0])
         raise auth.AuthError("bad_request", "missing proof fields")
     try:
-        client_pub = auth._b64d(registered_pub_b64)
+        if registered_pub_b64 is None:
+            # P2-9 parity: unknown uuid. Run the full X25519 + HMAC against
+            # a fixed dummy u-coordinate so this path has the same crypto
+            # cost (timing) as the known-peer path. The HMAC key is still
+            # the server's ephemeral secret, which the caller cannot know,
+            # so the comparison can never succeed: falls through to
+            # invalid_proof, exactly like a wrong proof.
+            client_pub = bytes([9]) + bytes(31)
+        else:
+            client_pub = auth._b64d(registered_pub_b64)
         shared = auth.x25519(eph_priv, client_pub)
     except auth.AuthError:
-        limiter.fail(addr[0])
         # Any malformed/absent registered pubkey cannot produce a
         # possession proof: fail identically (no oracle on why). Migrated
         # legacy peers keep a real pubkey in the keystore (privkey is
@@ -339,7 +383,7 @@ def _verify_peer_proof(uid, registered_pub_b64, eph_priv, client_nonce,
         raise auth.AuthError("invalid_proof", "possession proof failed") from None
     if hmac.compare_digest(_peer_hmac(shared, client_nonce, server_nonce, uid),
                            str(proof)):
-        limiter.clear(addr[0])
+        limiter.decay(addr[0])
         return {"uuid": uid, "grace": False}
 
     # Grace path: old key right after rotation.
@@ -353,10 +397,9 @@ def _verify_peer_proof(uid, registered_pub_b64, eph_priv, client_nonce,
             if shared_prev is not None and hmac.compare_digest(
                     _peer_hmac(shared_prev, client_nonce, server_nonce, uid),
                     str(proof)):
-                limiter.clear(addr[0])
+                limiter.decay(addr[0])
                 return {"uuid": uid, "grace": True}
 
-    limiter.fail(addr[0])
     raise auth.AuthError("invalid_proof", "possession proof mismatch")
 
 
@@ -370,31 +413,43 @@ def _auth_admin(req, addr, store, limiter, conn, admins, scope):
     if admins is None:
         raise auth.AuthError("no_admins", "no admin credentials configured")
 
-    server_nonce = auth.new_nonce()
     client_nonce = str(a.get("client_nonce", ""))
     if a.get("proof") is None:
         if not client_nonce:
             raise auth.AuthError("bad_request", "auth.client_nonce missing")
-        send_json(conn, {"status": "challenge", "server_nonce": server_nonce})
+        # The admin HMAC key is STATIC (sha256(secret)) with no ephemeral,
+        # so replay resistance lives entirely in the server nonce: the
+        # response must echo the exact nonce issued on THIS connection
+        # and is verified only against that stored value. Without this
+        # equality check, msg2 of one captured plaintext admin session
+        # replays forever on fresh connections (full admin).
+        challenge = auth.PendingChallenge(
+            kind="admin", identity=admin_id, client_nonce=client_nonce,
+            server_nonce=auth.new_nonce())
+        send_json(conn, {"status": "challenge",
+                         "server_nonce": challenge.server_nonce})
         req2 = recv_json(conn)
         a2 = req2.get("auth") or {}
         if (a2.get("admin_id") != admin_id
                 or a2.get("client_nonce") != client_nonce):
-            limiter.fail(addr[0])
             raise auth.AuthError("bad_challenge",
                                  "second message does not match challenge")
-        rec = admins.verify_proof(admin_id, client_nonce,
-                                  str(a2.get("server_nonce", "")),
+        try:
+            issued_nonce = challenge.consume(a2.get("server_nonce", ""))
+        except auth.AuthError:
+            # F-3: auth helpers never count — handle_client is the single
+            # fail() site (a bad/replayed server_nonce still fails once there).
+            raise
+        rec = admins.verify_proof(admin_id, client_nonce, issued_nonce,
                                   a2.get("proof"))
     else:
         # Same hard reject as the peer path: pre-supplied proofs are invalid.
         raise auth.AuthError("bad_request",
                              "proof without challenge is never valid")
     if scope not in rec.get("scopes", []):
-        limiter.fail(addr[0])
         raise auth.AuthError("forbidden_scope",
                              f"admin credential lacks scope '{scope}'")
-    limiter.clear(addr[0])
+    limiter.decay(addr[0])
     return rec
 
 
@@ -408,8 +463,14 @@ def _dispatch_peer(action, req, ident, addr, store):
         raise auth.AuthError("stale_key",
                              "peer key rotated; fetch new keys first")
     if action == "hello":
-        ok, response = store.hello(uid, f"{addr[0]}:{req['port']}",
-                                   local_endpoint=req.get("local_endpoint"),
+        # P0-B: same trust-boundary validation as register; hello rewrites
+        # the endpoint fields that every other peer's wg0.conf is built from.
+        port = auth.require_port(req["port"])
+        local_endpoint = req.get("local_endpoint")
+        if local_endpoint is not None:
+            local_endpoint = auth.require_ipv4_endpoint(local_endpoint)
+        ok, response = store.hello(uid, f"{addr[0]}:{port}",
+                                   local_endpoint=local_endpoint,
                                    nat_type=req.get("nat_type"),
                                    observed_udp_endpoint=req.get(
                                        "observed_udp_endpoint"))

@@ -40,8 +40,14 @@ Security properties
       every action except register/unknown.
     - get_keys additionally enforces auth.uuid == requested uuid, so a
       compromised peer cannot harvest other peers' private keys.
-    - Server nonces are per-connection, random, and consumed on use:
-      proofs are not replayable.
+    - Server nonces are per-connection and random. The server verifies
+      that message 2 echoes the EXACT nonce it issued on THIS connection
+      (constant-time compare via PendingChallenge.consume, single-use) and
+      verifies every proof ONLY against its own stored issued nonce, never
+      the client-echoed value. A captured response therefore cannot be
+      replayed on a fresh connection — this holds for the admin path too,
+      whose HMAC key is static (sha256(secret)) with no ephemeral, so the
+      nonce-equality check is its sole cryptographic replay defence.
     - Failed authentications are rate-limited per source address.
     - No plaintext shared admin password exists in source or on disk;
       admins.json stores salted-strength random secrets as SHA-256 only.
@@ -53,10 +59,10 @@ import hmac
 import json
 import os
 import secrets
-import stat
 import threading
 import time
 
+import shared
 from shomescale_protocol import send_json, recv_json
 
 AUTH_VERSION = b"shomescale-auth-v1"
@@ -104,6 +110,40 @@ class AuthError(Exception):
         super().__init__(msg or code)
         self.code = code
         self.msg = msg or code
+
+
+# ---------------------------------------------------------------------------
+# Register/hello input validation (P0-B: wg0.conf newline injection -> root
+# RCE via wg-quick PreUp/PreDown). Peer-supplied name/port/local_endpoint
+# flow into EVERY peer's wg0.conf, so they are validated HERE, at the trust
+# boundary, before reaching the store or any config renderer.
+# ---------------------------------------------------------------------------
+
+def require_peer_name(name):
+    """Peer display name: [A-Za-z0-9._-]{1,64}, leading char alphanumeric."""
+    ok = shared.validate_peer_name(name)
+    if ok is None:
+        raise AuthError("bad_request",
+                        "name must match [A-Za-z0-9._-]{1,64} "
+                        "(alphanumeric first character)")
+    return ok
+
+
+def require_port(port):
+    """Peer listen port: strict integer 1-65535 (int or digits-only string)."""
+    value = shared.validate_port(port)
+    if value is None:
+        raise AuthError("bad_request", "port must be an integer 1-65535")
+    return value
+
+
+def require_ipv4_endpoint(endpoint):
+    """Client-reported LAN endpoint: strictly canonical IPv4:port."""
+    canon = shared.canonical_ipv4_endpoint(endpoint)
+    if canon is None:
+        raise AuthError("bad_request",
+                        "local_endpoint must be IPv4:port")
+    return canon
 
 
 # ---------------------------------------------------------------------------
@@ -247,16 +287,9 @@ class AdminEngine:
                 self.records = {}
 
     def _save(self):
-        tmp = self.path + ".tmp"
-        with open(tmp, "w") as f:
-            json.dump(self.records, f, indent=2)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp, self.path)
-        try:
-            os.chmod(self.path, stat.S_IRUSR | stat.S_IWUSR)  # 0600
-        except OSError:
-            pass
+        # Created 0600 via O_EXCL from the start (never momentarily
+        # world-readable, no chmod race - P2-13).
+        shared.write_private_json(self.path, self.records)
 
     def create(self, name, scopes=None):
         """Create an admin credential. Returns (admin_id, secret_once).
@@ -338,9 +371,42 @@ class PendingChallenge:
         self.server_eph_pub_b64 = server_eph_pub_b64
         self.used = False
 
+    def consume(self, echoed_server_nonce) -> str:
+        """Validate a response's echoed nonce against the ISSUED one.
+
+        The response MUST echo the exact server_nonce this challenge
+        issued: constant-time compare, and the challenge is single-use —
+        once consumed (successfully or not) it can never be consumed
+        again. Returns the server-issued nonce, the ONLY value proofs may
+        be verified against (callers must never verify against the raw
+        echo). Raises AuthError('bad_challenge') on mismatch or reuse.
+        """
+        ok = (not self.used) and hmac.compare_digest(
+            str(echoed_server_nonce), self.server_nonce)
+        self.used = True
+        if not ok:
+            raise AuthError("bad_challenge",
+                            "echoed server_nonce does not match challenge")
+        return self.server_nonce
+
 
 class AuthRateLimiter:
-    """Reject a source after too many failed authentications."""
+    """Reject a source after too many failed authentications.
+
+    Semantics (F-3 fix, see docs/THREAT_MODEL.md):
+      * ``fail`` is called from EXACTLY ONE site (handle_client's AuthError
+        handler). Auth helpers only raise; they never count. A rejection is
+        therefore always one stamp, never two.
+      * ``check`` raising ``rate_limited`` is NOT a new failure: the outer
+        handler skips it, so hammering a locked-out source cannot extend the
+        lockout window. The source recovers window seconds after its last
+        REAL failure, even if it keeps probing while locked out.
+      * Successful authentication calls ``decay``, NOT clear-all: entries
+        older than the window are pruned, recent failures survive. A legit
+        peer behind the same NAT as an attacker can no longer launder the
+        attacker's failure history (co-location limitation is documented as
+        an accepted risk in THREAT_MODEL).
+    """
 
     def __init__(self, max_fails=10, window=60.0):
         self.max_fails = max_fails
@@ -361,9 +427,20 @@ class AuthRateLimiter:
         with self.lock:
             self.fails.setdefault(key, []).append(time.time())
 
-    def clear(self, key):
+    def decay(self, key):
+        """Prune failures older than the window; KEEP recent ones.
+
+        Called on successful authentication. Never wipes the bucket: a
+        success must not launder an in-window failure history (the old
+        clear() allowed exactly that via a co-located legit peer).
+        """
+        now = time.time()
         with self.lock:
-            self.fails.pop(key, None)
+            stamps = [t for t in self.fails.get(key, []) if now - t < self.window]
+            if stamps:
+                self.fails[key] = stamps
+            else:
+                self.fails.pop(key, None)
 
 
 def enroll_token_required():

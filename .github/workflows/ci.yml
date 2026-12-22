@@ -21,6 +21,11 @@ jobs:
           enable-caching: true
       - name: Install dev dependencies
         run: uv sync --extra dev
+      - name: Install wireguard-tools
+        # Tests exercise the real keygen/apply code paths (wg genkey,
+        # wg syncconf) via mocked subprocess boundaries that still require
+        # the wg binary to exist on PATH.
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq wireguard-tools
       - name: Run test suite
         # Tests bind ephemeral ports only (port=0); no wireguard kernel module
         # or root required.

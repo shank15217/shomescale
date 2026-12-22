@@ -373,3 +373,142 @@ class TestClientTeardown:
             client_daemon.run(dict(config), str(config_file), "127.0.0.1", 1)
 
         assert calls["revoked_handled"] is True
+
+
+class TestUnrevokeManualOnlyContract:
+    """P2 contract: unrevoke restores SERVER-SIDE access only. The daemon
+    never auto-re-registers after a revocation wipe, and credentials are
+    never auto-recreated — recovery is a manual operator procedure behind
+    the enrollment gate (README 'Recovering a revoked node')."""
+
+    def test_wipe_keeps_uuid_for_manual_recovery(self, tmp_path):
+        import client_daemon
+        config = {"name": "m", "uuid": "u-1", "privkey": "SECRETKEY",
+                  "pubkey": "PUB", "key_generation": 3,
+                  "internal_ip": "100.64.0.9", "listen_port": 51820}
+        config_file = tmp_path / "config.json"
+        config_file.write_text(json.dumps(config))
+        with unittest.mock.patch.object(client_daemon, "is_up", return_value=False), \
+             unittest.mock.patch.object(client_daemon, "clean_dns"):
+            client_daemon.handle_revocation(str(config_file))
+        saved = json.loads(config_file.read_text())
+        assert saved["privkey"] == ""
+        # Identity fields survive the wipe so operator Path A (restore the
+        # escrowed keypair into config.json) can reuse the same identity.
+        assert saved["uuid"] == "u-1" and saved["name"] == "m"
+
+    def test_daemon_refuses_start_and_never_reregisters(self, tmp_path):
+        import client_daemon
+        wiped = {"name": "m", "uuid": "u-1", "privkey": "", "pubkey": "PUB",
+                 "key_generation": 3, "internal_ip": "100.64.0.9",
+                 "listen_port": 51820}
+        config_file = tmp_path / "config.json"
+        config_file.write_text(json.dumps(wiped))
+
+        sent = []
+
+        def spy_send_request(host, port, req, timeout=10, peer_auth=None, **kw):
+            sent.append(req)
+            return {"status": "ok"}
+
+        with unittest.mock.patch.object(client_daemon, "ensure_wg"), \
+             unittest.mock.patch.object(client_daemon, "setup_dns"), \
+             unittest.mock.patch.object(client_daemon, "get_local_ip", return_value=None), \
+             unittest.mock.patch.object(client_daemon, "send_request", spy_send_request):
+            client_daemon.run(dict(wiped), str(config_file), "127.0.0.1", 1)
+
+        # No register/hello/any request at all: the refusal is terminal,
+        # NOT a re-register flow.
+        assert sent == []
+        # And no credentials were auto-recreated on disk.
+        assert json.loads(config_file.read_text()) == wiped
+
+    def test_unrevoke_response_declares_manual_recovery(self, tmp_path):
+        store = make_store(tmp_path)
+        register(store, "mallory")
+        store.revoke_peer("mallory")
+        ok, resp = store.unrevoke_peer("mallory")
+        assert ok is True
+        # Wire-visible contract: recovery of the client is manual.
+        assert resp.get("recovery") == "manual"
+
+    def test_unrevoked_identity_gets_no_free_credentials(self, tmp_path):
+        store = make_store(tmp_path)
+        uid = register(store, "victim")
+        _, pub_before, gen_before = store.keys.get_keypair(uid)
+        store.revoke_peer("victim")
+        store.unrevoke_peer("victim")
+        # A register attempt on the OLD name after unrevoke cannot mint
+        # credentials into the old identity: the name stays occupied.
+        with unittest.mock.patch("shomescale_rotation.generate_keypair", _mock_keypair):
+            ok, resp = store.register("victim", "pk", "1.2.3.4:1")
+        assert ok is False
+        assert "taken" in resp.get("msg", "").lower()
+        # The escrowed keypair is untouched: no silent re-mint on unrevoke.
+        _, pub, gen = store.keys.get_keypair(uid)
+        assert (pub, gen) == (pub_before, gen_before)
+
+
+class TestUnrevokeEnrollGate:
+    """Wire-level contract: after revoke+unrevoke, the only way to give the
+    machine credentials again is a plain `register` — the enrollment gate
+    applies to it like to any new peer; the old identity never receives
+    auto-recreated credentials."""
+
+    def setup_method(self):
+        self._patcher = unittest.mock.patch(
+            "shomescale_rotation.generate_keypair", fake_generate_keypair)
+        self._patcher.start()
+        self._saved_token = os.environ.pop(auth.ENROLL_TOKEN_ENV, None)
+        self.srv = ServerHarness()
+        self.admin_id, self.secret = self.srv.admins.create(
+            "ops", [auth.SCOPE_KEYS_REVOKE])
+
+    def teardown_method(self):
+        self.srv.stop()
+        self._patcher.stop()
+        if self._saved_token is not None:
+            os.environ[auth.ENROLL_TOKEN_ENV] = self._saved_token
+        else:
+            os.environ.pop(auth.ENROLL_TOKEN_ENV, None)
+
+    def test_rerenroll_after_unrevoke_still_gated(self):
+        # Initial enrollment happens while the gate is open.
+        reg = self.srv.register("victim")
+        old_uid = reg["uuid"]
+        # Admin revokes, then lifts the revocation.
+        assert self.srv.admin({"action": "revoke", "peer": "victim"},
+                              self.admin_id, self.secret)["status"] == "ok"
+        resp = self.srv.admin({"action": "unrevoke", "peer": "victim"},
+                              self.admin_id, self.secret)
+        assert resp["status"] == "ok"
+        assert resp.get("recovery") == "manual"
+
+        # Operator closes the enrollment gate (e.g. after initial rollout).
+        os.environ[auth.ENROLL_TOKEN_ENV] = "gate-token"
+
+        # An anonymous 're-register' cannot slip past the gate: the gate is
+        # checked before any store lookup, so revoked-then-unrevoked history
+        # buys nothing.
+        resp = self.srv.raw({"action": "register", "name": "victim",
+                             "pubkey": "", "port": 51820})
+        assert resp.get("code") == "enroll_token"
+        resp = self.srv.raw({"action": "register", "name": "victim",
+                             "pubkey": "", "port": 51820,
+                             "enroll_token": "wrong"})
+        assert resp.get("code") == "enroll_token"
+
+        # With the right token, re-enrollment mints a NEW identity; the old
+        # uuid's name stays occupied and its escrowed keypair is untouched.
+        resp = self.srv.raw({"action": "register", "name": "victim",
+                             "pubkey": "", "port": 51820,
+                             "enroll_token": "gate-token"})
+        assert resp["status"] == "error"
+        assert "taken" in resp.get("msg", "").lower()
+
+        resp = self.srv.raw({"action": "register", "name": "victim-2",
+                             "pubkey": "", "port": 51820,
+                             "enroll_token": "gate-token"})
+        assert resp["status"] == "ok"
+        assert resp["uuid"] != old_uid
+        assert self.srv.store.is_revoked(old_uid) is False

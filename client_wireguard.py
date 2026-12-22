@@ -155,6 +155,17 @@ def beacon_conf(beacon_endpoint):
     ])
 
 
+def _emit_safe(value):
+    """True only if the value can never forge an extra wg-quick line.
+
+    Defense in depth (P0-B): wg-quick executes PreUp/PreDown as root, so a
+    stored field carrying CR/LF/NUL must never reach the config text, no
+    matter how it got into the store.
+    """
+    text = str(value)
+    return not any(ch in text for ch in ("\n", "\r", "\x00"))
+
+
 def generate_conf(config, peers, include_interface=True, subnet=None, nat=None):
     """Generate WireGuard config text.
 
@@ -167,15 +178,28 @@ def generate_conf(config, peers, include_interface=True, subnet=None, nat=None):
     ``aims`` carries the path state machine's current per-peer endpoint
     (observed tuple or relay fallback); LAN-direct still wins over an aim
     (priority LAN_DIRECT > OBSERVED_DIRECT > RELAY). With ``nat=None`` the
-    output is byte-identical to pre-S4.
+    output matches pre-S4 for well-formed peers.
+
+    Hardening: Interface fields containing CR/LF/NUL abort generation;
+    a [Peer] whose emitted fields are newline-bearing or whose Endpoint is
+    not canonical IPv4:port is SKIPPED (fail-closed) with a warning, so a
+    poisoned directory entry can never inject wg-quick directives.
     """
     lines = []
     if include_interface:
-        lines.append("[Interface]")
-        lines.append(f"Address = {config['internal_ip']}/{shared.INTERNAL_NETMASK}")
-        lines.append(f"PrivateKey = {config['privkey']}")
-        lines.append(f"ListenPort = {config['listen_port']}")
-        lines.append("")
+        iface = [
+            "[Interface]",
+            f"Address = {config['internal_ip']}/{shared.INTERNAL_NETMASK}",
+            f"PrivateKey = {config['privkey']}",
+            f"ListenPort = {config['listen_port']}",
+            "",
+        ]
+        for entry in iface:
+            if not _emit_safe(entry):
+                raise ValueError(
+                    "refusing to generate wg0.conf: local Interface "
+                    "field contains newline/NUL")
+        lines.extend(iface)
 
     my_local_ip = config.get("local_ip")
     aims = (nat or {}).get("aims") or {}
@@ -184,8 +208,6 @@ def generate_conf(config, peers, include_interface=True, subnet=None, nat=None):
         if peer["name"] == config["name"]:
             continue
         lines.append("[Peer]")
-        lines.append(f"PublicKey = {peer['pubkey']}")
-        lines.append(f"AllowedIPs = {peer['allowed_ips']}")
 
         # Local mesh: pick best endpoint
         endpoint = peer["endpoint"]  # default: public/NAT'd
@@ -203,7 +225,23 @@ def generate_conf(config, peers, include_interface=True, subnet=None, nat=None):
         if not lan_used and peer["name"] in aims:
             endpoint = aims[peer["name"]]
 
-        lines.append(f"Endpoint = {endpoint}")
+        # Endpoint is additionally re-canonicalised: anything but a strict
+        # IPv4:port (hostname, embedded directive, IPv6) never gets emitted.
+        canon_endpoint = shared.canonical_ipv4_endpoint(endpoint)
+        fields = [
+            ("PublicKey", peer["pubkey"], _emit_safe(peer["pubkey"])),
+            ("AllowedIPs", peer["allowed_ips"],
+             _emit_safe(peer["allowed_ips"])),
+            ("Endpoint", canon_endpoint, canon_endpoint is not None),
+        ]
+        rejected = [name for name, _v, ok in fields if not ok]
+        if rejected:
+            logger.warning("Skipping peer %r in wg0.conf: unsafe field(s): %s",
+                           peer.get("name"), ", ".join(rejected))
+            lines.pop()  # drop the [Peer] header we just appended
+            continue
+        for name, value, _ok in fields:
+            lines.append(f"{name} = {value}")
         lines.append("PersistentKeepalive = 25")
         lines.append("")
 
