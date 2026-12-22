@@ -39,6 +39,7 @@ import uuid as uuidlib
 import client_nat
 
 from shomescale_ha import StoreUnavailable
+from shomescale_store import NETMAP_WINDOW
 from shomescale_store_acls import AclEngine
 from shomescale_rotation import generate_keypair
 import shared
@@ -212,11 +213,9 @@ class PgStore:
         # mutation and every netmap read raises StoreUnavailable (the
         # API front maps that to 503 store_unavailable).
         from shomescale_ha import LEASE_TTL_SECONDS
-        import socket as _socket
-        import uuid as _uuid
         self._lease_tailnet = "tailnet:" + self.dsn.split("//")[-1].split("?")[0]
-        self._lease_id = _uuid.uuid4().hex
-        self._lease_host = _socket.gethostname()
+        self._lease_id = uuidlib.uuid4().hex
+        self._lease_host = socket.gethostname()
         self._lease_ttl = float(LEASE_TTL_SECONDS if lease_ttl is None
                                 else lease_ttl)
         self._lease_netmap_window = collections.deque(maxlen=NETMAP_WINDOW)
