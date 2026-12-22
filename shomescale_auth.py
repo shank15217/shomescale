@@ -90,6 +90,9 @@ ADMIN_ACTIONS = {
     "approve_route": SCOPE_ROUTES_ADMIN,
     "revoke_route": SCOPE_ROUTES_ADMIN,
     "list_routes": SCOPE_ROUTES_ADMIN,
+    # S2b (R1 D10): tailnet-wide route-selection policy (stored, explicit).
+    "get_route_policy": SCOPE_ROUTES_ADMIN,
+    "set_route_policy": SCOPE_ROUTES_ADMIN,
 }
 
 # Actions that REQUIRES an authenticated peer identity.

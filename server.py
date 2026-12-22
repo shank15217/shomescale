@@ -66,6 +66,17 @@ def _handle_route_admin(store, action, req):
         _, resp = store.revoke_route(
             req.get("uuid") or req.get("name", ""), req.get("cidr", ""))
         return resp
+    if action == "get_route_policy":
+        if not hasattr(store, "get_route_selection"):
+            return {"status": "error", "msg": "route policy requires the "
+                                              "JSON store backend"}
+        return dict(store.get_route_selection(), status="ok")
+    if action == "set_route_policy":
+        if not hasattr(store, "set_route_selection"):
+            return {"status": "error", "msg": "route policy requires the "
+                                              "JSON store backend"}
+        ok, resp = store.set_route_selection(req.get("mode", ""))
+        return resp
     return {"status": "error", "msg": "unreachable"}
 
 
@@ -512,6 +523,17 @@ def _dispatch_peer(action, req, ident, addr, store):
                 resp["routes_self"] = routes_self
             if router_rules:
                 resp["router_rules"] = router_rules
+        # S2b (R1 D10): per-prefix HA visibility — eligible routers, which
+        # one is primary, the selection policy + published failover bound,
+        # and prefixes to BLACKHOLE (all routers of a more-specific prefix
+        # down; never fall back to a broader served prefix).
+        if hasattr(store, "routes_ha_view"):
+            ha = store.routes_ha_view(uid)
+            if ha:
+                resp["route_ha"] = ha
+                # Election state may have bumped the epoch during this
+                # call; certify the payload with the FRESH epoch.
+                resp["epoch"] = store.epoch
         return resp
     if action == "report_path":
         # S4: per-peer path state for the dashboard ("why relayed?").
@@ -559,7 +581,8 @@ def _dispatch_admin(action, req, store):
         return {"status": "ok", "msg": "ACLs reloaded"}
     if action == "get_status":
         return {"status": "ok", "data": store.get_status()}
-    if action in ("approve_route", "revoke_route", "list_routes"):
+    if action in ("approve_route", "revoke_route", "list_routes",
+                  "get_route_policy", "set_route_policy"):
         return _handle_route_admin(store, action, req)
     if action in ("revoke", "unrevoke"):
         engine = store.revoke_peer if action == "revoke" else store.unrevoke_peer

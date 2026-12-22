@@ -566,6 +566,12 @@ class PeersStore(RoutesStoreMixin):
                 return []
 
             candidates = []
+            # S2b (R1 D10): HA groups. One viewer-scoped view per call:
+            # each shared prefix is served ONLY under its elected primary,
+            # plus the per-prefix HA map and the blackhole pins
+            # (longest-prefix, no broader-prefix fallback) for the response.
+            ha_view = self.routes_ha_view_locked(resolved_name)
+            ha_served = ha_view["served"]
             for uid, info in self.peers.items():
                 if not info["online"]:
                     continue
@@ -577,7 +583,8 @@ class PeersStore(RoutesStoreMixin):
                 # unresolvable one never reaches this loop ([] return).
                 entry = self._peer_entry(uid, info)
                 approved = self._routes_for_candidate(
-                    resolved_name, info.get("name", uid), info, self.peers)
+                    resolved_name, info.get("name", uid), info, self.peers,
+                    assigned=ha_served.get(uid, []))
                 if approved:
                     entry["allowed_ips"] += ", " + ", ".join(approved)
                     entry["approved_routes"] = ", ".join(approved)
