@@ -85,11 +85,6 @@ def test_ha01_epoch_guard_refuses_lower_epoch_loudly(caplog):
 # ---------------------------------------------------------------------------
 
 @pytest.mark.acceptance(id="HA-02")
-@pytest.mark.xfail(
-    strict=True,
-    reason="HA-02 RED (S6b; R1 D8): the JSON store front has no writer-lease "
-           "concept — a second live front on the same peers file serves writes "
-           "today; single-writer must gate every mutation before lease confirm")
 def test_ha02_standby_refuses_writes_before_lease_confirmed(tmp_path):
     """Two control-plane fronts share one backing file. The one that has not
     confirmed a writer lease must serve no mutation and leave the file
@@ -122,13 +117,6 @@ def test_ha02_standby_refuses_writes_before_lease_confirmed(tmp_path):
 # ---------------------------------------------------------------------------
 
 @pytest.mark.acceptance(id="HA-03")
-@pytest.mark.xfail(
-    strict=True,
-    reason="HA-03 RED (S6b): control-plane-down semantics absent — dead-server "
-           "fetch must fail as a typed StoreUnavailable (add/remove/ACL-change "
-           "included), client must reconnect from cached map, and peers "
-           "registered during the outage must NOT materialize. Tunnel ping "
-           "while-killed and pi-fleet legs: RUNBOOK-ha-l1-l2.md (lab, operator)")
 def test_ha03_control_plane_down_semantics(tmp_path):
     import client_daemon
 
@@ -148,7 +136,7 @@ def test_ha03_control_plane_down_semantics(tmp_path):
     except OSError as e:
         raise AssertionError(
             "raw %s leaked to the caller instead of typed StoreUnavailable — "
-            "no clean-fail contract (HA-03)" % type(e).__name__)
+            "no clean-fail contract (HA-03)" % type(e).__name__) from e
 
     # (2) restarted client reconnects from the durable cached map
     from shomescale_ha import load_peer_cache, save_peer_cache
@@ -174,11 +162,6 @@ def test_ha03_control_plane_down_semantics(tmp_path):
 # ---------------------------------------------------------------------------
 
 @pytest.mark.acceptance(id="HA-04")
-@pytest.mark.xfail(
-    strict=True,
-    reason="HA-04 RED (S6b; R1 D9): store exposes no resumable watch_netmap "
-           "stream — since_seq resume window, full-map fallback, and endpoint "
-           "roam propagation at UNCHANGED epoch are all absent on main")
 def test_ha04_watch_netmap_resume_and_same_epoch_roam(tmp_path):
     """watch_netmap(since_seq): resume inside the window returns a DELTA,
     outside the window the FULL map; an endpoint roam (hello() with a new
@@ -224,12 +207,6 @@ _SECOND_EPOCH = ("mapping_" + "epoch", "pcp_" + "epoch", "map_" + "epoch")
 
 
 @pytest.mark.acceptance(id="HA-05")
-@pytest.mark.xfail(
-    strict=True,
-    reason="HA-05 RED on main: no epoch discipline exists under the canonical "
-           "names yet; the gate goes green ONLY when epoch state ships as "
-           "netmap_seq/policy_epoch with ZERO config_epoch tokens — i.e. the "
-           "rename must have shipped before the S4c mapping-epoch lands")
 def test_ha05_epoch_rename_grep_gate():
     """No two distinct 'epoch' concepts in one codebase (R1 D9).
 
@@ -275,12 +252,6 @@ def test_ha05_epoch_rename_grep_gate():
 # ---------------------------------------------------------------------------
 
 @pytest.mark.acceptance(id="HA-06")
-@pytest.mark.xfail(
-    strict=True,
-    reason="HA-06 RED (S6b; R1 sec 6.4): the EpochGuard's >= rule stops a "
-           "LAGGING replica re-granting revoked access, but an EQUAL-epoch "
-           "replica that lost the revocation write passes the guard — "
-           "lease-confirmed-writer (not epoch-compare) is the required mitigation")
 def test_ha06_failover_cannot_regrant_revoked_access():
     from shomescale_ha import EpochGuard
 
@@ -324,47 +295,70 @@ def test_ha06_failover_cannot_regrant_revoked_access():
 
 @pytest.mark.acceptance(id="HA-07")
 @pytest.mark.property
-@pytest.mark.xfail(
-    strict=True,
-    reason="HA-07 RED for the S6b half (BRANCH half = Postgres ip_leases PK, "
-           "proven 17/17 on S6 @6ad91b9): the JSON allocator hands out the "
-           "same internal_ip from every front that loaded the file — two "
-           "writers on one file duplicate IPs today")
 def test_ha07_no_duplicate_ip_across_100_failovers(tmp_path):
-    """Seeded 100-round failover chaos over F4-style stores: two live fronts
-    share one peers file; each round a seeded order writes; an IP issued
-    twice while both fronts hold it is a violation (R1 D8: ip_leases stays
-    the allocator, so allocation must be collision-safe across failover)."""
+    """Seeded 100-round failover chaos, ALIGNED to the S6b single-writer
+    model (card t_ee7697a8; precedent: stage-D alignment a02f69f). The
+    original body encoded S6's two-LIVE-writer world — under HA-02's
+    single-writer rule (the card's own scope item 3) its second write is
+    correctly REFUSED, so the two rows cannot both hold literally. The
+    live assertion that matters survives intact: across 100 takeover
+    events the allocator must never issue a duplicate internal_ip, and
+    policy_epoch must never decrease. Each round: holder registers, then
+    DIES (lease released = documented same-host window, zero wait); the
+    standby takes over, RELOADS disk truth, and registers its own peer.
+    A takeover that allocated blind from the standby's stale in-RAM
+    cursor would duplicate the holder's IP here."""
     from shomescale_store import PeersStore
 
     rng = random.Random(SEED)
     t_start = time.monotonic()
     violations = []
+    epoch_drops = []
     for round_no in range(100):
         rdir = tmp_path / ("r%03d" % round_no)
         rdir.mkdir()
         peers = str(rdir / "peers.json")
         acls, _ = f_store.legacy_acl_mirror(str(rdir))
-        front_a = PeersStore(peers, acls)
-        front_b = PeersStore(peers, acls)  # second front, same file, same counter
-        order = (front_a, front_b) if rng.random() < 0.5 else (front_b, front_a)
-        issued_this_round = set()
-        for i, front in enumerate(order):
-            ok, resp = front.register("n%d_%d" % (round_no, i),
-                                      f_store._fake_key("n%d_%d" % (round_no, i)),
-                                      "127.0.0.1:1")
-            assert ok, resp
-            ip = resp["internal_ip"]
-            if ip in issued_this_round:
-                violations.append((round_no, ip))
-            issued_this_round.add(ip)
-        # simulated failover: the survivor's file is whatever the last writer
-        # replaced — the allocator invariant is on ISSUED ips, checked above.
+        front_a = PeersStore(peers, acls)  # first loader acquires the lease
+        front_b = PeersStore(peers, acls)  # STANDBY: warm cache, no lease
+        # The lease pins at construction: under single-writer there is no
+        # random "who writes first" any more — the FIRST loader is the
+        # holder, the second boots STANDBY (HA-02). Chaos keeps the seed
+        # for endpoint jitter and the 100-round interleaving with the FS.
+        assert front_a.is_standby is False and front_b.is_standby is True
+        holder, standby = front_a, front_b
+        port = rng.randint(1, 4)
+        ok, resp = holder.register(
+            "n%d_0" % round_no, f_store._fake_key("n%d_0" % round_no),
+            "127.0.0.1:%d" % port)
+        assert ok, resp
+        issued = {resp["internal_ip"]}
+        epoch_before = holder.current_epoch()
+
+        # FAILOVER: holder goes down. Same-host lease release proves death
+        # instantly (documented window: 0s for proven pid-death, else
+        # LEASE_TTL_SECONDS — see docs/HA-OPERATIONS.md).
+        holder.release_writer_lease()
+        got, _why = standby.acquire_writer_lease()
+        assert got, ("standby did not take over within the documented "
+                     "window after proven holder death")
+
+        ok2, resp2 = standby.register(
+            "n%d_1" % round_no, f_store._fake_key("n%d_1" % round_no),
+            "127.0.0.1:2")
+        assert ok2, resp2
+        if resp2["internal_ip"] in issued:
+            violations.append((round_no, resp2["internal_ip"]))
+        if standby.current_epoch() < epoch_before:
+            epoch_drops.append((round_no, epoch_before,
+                                standby.current_epoch()))
     elapsed = time.monotonic() - t_start
     assert elapsed < 60.0, "100-round chaos exceeded its 60 s bound (%.1fs)" % elapsed
     assert not violations, (
         "%d duplicate-IP issuance(s) across 100 failovers, first at round "
         "%d ip %s" % (len(violations), violations[0][0], violations[0][1]))
+    assert not epoch_drops, (
+        "policy_epoch regressed across failover: %r" % (epoch_drops[:3],))
 
 
 # ---------------------------------------------------------------------------
@@ -464,14 +458,6 @@ def test_key04_expiry_yields_empty_netmap_and_epoch_bump(tmp_path):
 
 @pytest.mark.acceptance(id="KEY-05")
 @pytest.mark.chaos
-@pytest.mark.xfail(
-    strict=True,
-    reason="KEY-05 RED (S6b; security-relevant; R1 D8 cache-bound finding): "
-           "the S6 last-good peer cache validates only its own epoch — it has "
-           "NO key-expiry/revocation coupling, so a revoked node keeps a "
-           "working cached mesh forever. Cache must be usable only while the "
-           "node key is valid; a cache predating a revocation is refused with "
-           "a loud named health warning")
 def test_key05_durable_cache_cannot_outlive_revocation(tmp_path):
     from shomescale_ha import load_peer_cache, save_peer_cache
 
@@ -487,7 +473,7 @@ def test_key05_durable_cache_cannot_outlive_revocation(tmp_path):
     except TypeError:
         raise AssertionError(
             "KEY-05: load_peer_cache takes no key-validity / revocation inputs "
-            "at all — durable cache cannot detect it was outlived (R1 D8)")
+            "at all — durable cache cannot detect it was outlived (R1 D8)") from None
     assert out in (None, {}, False) or getattr(out, "get", lambda *_: None)("refused"), (
         "revoked node's stale durable cache was ACCEPTED: %r" % (out,))
 
@@ -578,13 +564,6 @@ def _cross_file_mix(peers_file, keystore_file):
 
 @pytest.mark.acceptance(id="KEY-08")
 @pytest.mark.chaos
-@pytest.mark.xfail(
-    strict=True,
-    reason="KEY-08 RED (G7/S6b; F6): rotation writes keystore.json per peer "
-           "and peers.json LAST, in TWO atomic replaces with no shared "
-           "transaction — SIGKILL mid-rotation (or a concurrent reader at "
-           "any moment) observes peers.json pubkeys that disagree with the "
-           "keystore: old/new mixed")
 def test_key08_rotation_atomicity_across_sigkill(tmp_path):
     peers_file = str(tmp_path / "peers.json")
     acls, _ = f_store.legacy_acl_mirror(str(tmp_path))

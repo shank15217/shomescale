@@ -121,25 +121,46 @@ def test_leader_kill_mid_batch_no_duplicates_under_30s(clean_pg_dsn):
 # -- wire-level error contract -------------------------------------------------
 
 def test_pool_exhaustion_wire_error(clean_pg_dsn, tmp_path):
-    # Shrink the pool by pre-leasing .1..6 in a private /29-style check:
-    # easiest honest route — register the whole /24 is too slow; instead
-    # drive PgStore directly with a /29 and the wire path for the error
-    # mapping via a real front on the default pool would take 254 regs.
-    # The wire-level contract is verified by exhausting via SQL-free route:
-    # register 254 on the shared store, 255th gets the 409.
+    # The wire-level contract: fill the pool through a real front until
+    # the front itself refuses, then pin the typed 409.
+    # Capacity is NOT hardcoded: host span of the configured pool minus
+    # the S4 observer beacon minus every ADR-0014 reserved-register entry
+    # inside the pool (the register is DATA — the test must not bake its
+    # size in). Drain until the wire itself signals exhaustion, then pin
+    # the typed 409 and the exact capacity.
+    import ipaddress
+
+    import client_nat
+    import shared
+    hosts = list(ipaddress.ip_network(
+        f"{shared.INTERNAL_NETWORK}/{shared.INTERNAL_NETMASK}",
+        strict=False).hosts())
+    reserved_in_pool = sum(
+        1 for ip in shared.RESERVED_MESH_IPS
+        if str(ip) != client_nat.BEACON_MESH_IP
+        and ipaddress.ip_address(ip) in hosts)
+    capacity = len(hosts) - 1 - reserved_in_pool  # -1: S4 beacon
+
     front = ApiServer(clean_pg_dsn)
     try:
-        for i in range(1, 255):
+        allocated = 0
+        resp = None
+        while True:
             resp = wire(front.host, front.port,
-                        {"action": "register", "name": f"fill-{i}",
-                         "pubkey": f"p{i}", "port": 51820}, timeout=10)
-            assert resp["status"] == "ok", (i, resp)
-        resp = wire(front.host, front.port,
-                    {"action": "register", "name": "overflow",
-                     "pubkey": "px", "port": 51820}, timeout=10)
-        assert resp["status"] == "error"
+                        {"action": "register", "name": f"fill-{allocated + 1}",
+                         "pubkey": f"p{allocated + 1}", "port": 51820},
+                        timeout=10)
+            if resp.get("status") == "error":
+                break
+            assert resp["status"] == "ok", (allocated + 1, resp)
+            allocated += 1
+            assert allocated <= capacity + 1, "runaway fill loop"
         assert resp.get("code") == 409
         assert resp.get("reason") == "pool_exhausted"
+        assert allocated == capacity, (
+            "pool exhausted after %d registrations, expected capacity %d "
+            "(span %d - beacon 1 - reserved-in-pool %d)"
+            % (allocated, capacity, len(hosts), reserved_in_pool))
     finally:
         front.stop()
 
