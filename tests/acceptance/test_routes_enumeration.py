@@ -36,7 +36,15 @@ ALLOWLIST = {
 }
 
 LOOPBACK_TOKENS = ("127.0.0.1", "localhost", "LOOPBACK", "::1")
-BIND_RE = re.compile(r"\.bind\(")
+# A LISTENER bind takes a tuple literal (sock.bind((host, port))) or is
+# called on an obviously-socket receiver. A bare `x.bind(identifier, ...)`
+# is a method with an unrelated name (e.g. R2.2 DeviceEngine.bind() —
+# identity binding, no network) and must not mask/raise listener findings.
+BIND_RE = re.compile(
+    r"\.bind\(\s*\("
+    r"|\b(?:sock|socket|srv|server|listener|self\.srv|self\.server|"
+    r"self\.listener)\b\s*\.bind\(",
+    re.IGNORECASE)
 
 
 def _violations():

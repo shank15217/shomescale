@@ -77,8 +77,14 @@ SCOPE_KEYS_ROTATE = "keys:rotate"
 SCOPE_ACLS_RELOAD = "acls:reload"
 SCOPE_KEYS_REVOKE = "keys:revoke"
 SCOPE_ROUTES_ADMIN = "routes:admin"
+# P5: manage /api/v1 credentials (API keys, OAuth clients, webhooks) over
+# the admin-hmac channel. Deliberately NOT part of the API's own scope
+# vocabulary (devices|dns|policy|logs|metrics : read|write) — the admin
+# channel is the BOOTSTRAP authority that exists before any API token
+# does, so the first API key can be minted without a chicken-and-egg.
+SCOPE_API_ADMIN = "api:admin"
 ALL_SCOPES = (SCOPE_STATUS_READ, SCOPE_KEYS_ROTATE, SCOPE_ACLS_RELOAD,
-              SCOPE_KEYS_REVOKE, SCOPE_ROUTES_ADMIN)
+              SCOPE_KEYS_REVOKE, SCOPE_ROUTES_ADMIN, SCOPE_API_ADMIN)
 
 # Action -> required admin scope. Anything here REQUIRES an authenticated
 # scoped admin credential.
@@ -91,6 +97,17 @@ ADMIN_ACTIONS = {
     "approve_route": SCOPE_ROUTES_ADMIN,
     "revoke_route": SCOPE_ROUTES_ADMIN,
     "list_routes": SCOPE_ROUTES_ADMIN,
+    # P5 /api/v1 credential management (bootstrap authority; see
+    # SCOPE_API_ADMIN). Handlers live in server._dispatch_admin_api.
+    "api_token_create": SCOPE_API_ADMIN,
+    "api_token_list": SCOPE_API_ADMIN,
+    "api_token_revoke": SCOPE_API_ADMIN,
+    "oauth_client_create": SCOPE_API_ADMIN,
+    "oauth_client_list": SCOPE_API_ADMIN,
+    "oauth_client_revoke": SCOPE_API_ADMIN,
+    "webhook_add": SCOPE_API_ADMIN,
+    "webhook_list": SCOPE_API_ADMIN,
+    "webhook_remove": SCOPE_API_ADMIN,
 }
 
 # Actions that REQUIRES an authenticated peer identity.

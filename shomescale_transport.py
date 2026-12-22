@@ -34,7 +34,13 @@ from typing import List, Optional, Tuple
 logger = logging.getLogger("shomescale-transport")
 
 # Protocol negotiation. Mismatch (or absence) is rejected on both sides.
+# ONE listener, two route groups (R4 decision on P5): the same TLS gate
+# serves the coordination protocol (ALPN shomescale/2) and the scoped
+# /api/v1 HTTP API (ALPN shomescale-api/1). A client that offers neither —
+# or something else — is refused exactly like a coordination ALPN mismatch.
 ALPN_PROTOCOL = "shomescale/2"
+ALPN_API_PROTOCOL = "shomescale-api/1"
+SERVER_ALPNS = (ALPN_PROTOCOL, ALPN_API_PROTOCOL)
 
 # Default certificate file names, colocated with peers.json / the keystore.
 CERT_FILENAME = "server.crt"
@@ -191,11 +197,16 @@ def ensure_server_cert(cert_path: Optional[str], key_path: Optional[str],
 
 
 def server_context(cert_path: str, key_path: str) -> ssl.SSLContext:
-    """TLS 1.3 minimum, no compression, ALPN shomescale/2 (design §7.1 req 1)."""
+    """TLS 1.3 minimum, no compression; offers both route-group ALPNs.
+
+    shomescale/2 = coordination protocol (design §7.1 req 1);
+    shomescale-api/1 = the P5 /api/v1 HTTP route group (same listener,
+    never a second one).
+    """
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.minimum_version = ssl.TLSVersion.TLSv1_3
     ctx.options |= ssl.OP_NO_COMPRESSION
-    ctx.set_alpn_protocols([ALPN_PROTOCOL])
+    ctx.set_alpn_protocols(list(SERVER_ALPNS))
     try:
         ctx.load_cert_chain(cert_path, key_path)
     except (ssl.SSLError, OSError) as e:
@@ -308,6 +319,62 @@ def connect(host: str, port: int, timeout: float = 10,
     return tls, fp
 
 
+def api_client_context() -> ssl.SSLContext:
+    """Client context for the P5 /api/v1 route group (ALPN shomescale-api/1).
+
+    Same pinning policy as the coordination client: chain verification is
+    off, the trust anchor is the pinned fingerprint checked post-handshake.
+    """
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+    ctx.options |= ssl.OP_NO_COMPRESSION
+    ctx.set_alpn_protocols([ALPN_API_PROTOCOL])
+    return ctx
+
+
+def api_connect(host: str, port: int, timeout: float = 10,
+                pin: Optional[str] = None,
+                server_name: Optional[str] = None
+                ) -> Tuple[socket.socket, Optional[str]]:
+    """Connect to the /api/v1 route group. TLS-only by construction:
+    there is no plaintext API path and no --insecure-plaintext hatch here.
+
+    Returns (tls_socket, observed_fingerprint_or_None_under_TOFU).
+    """
+    ctx = api_client_context()
+    raw = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    raw.settimeout(timeout)
+    try:
+        raw.connect((host, port))
+        tls = ctx.wrap_socket(raw, server_hostname=server_name or host)
+    except (ssl.SSLError, OSError):
+        raw.close()
+        raise
+    selected = tls.selected_alpn_protocol()
+    if selected != ALPN_API_PROTOCOL:
+        tls.close()
+        raise TransportError(
+            CODE_ALPN,
+            f"server did not negotiate ALPN '{ALPN_API_PROTOCOL}' "
+            f"(selected: {selected!r})")
+    der = tls.getpeercert(True)
+    if not der:
+        tls.close()
+        raise TransportError(CODE_NO_CERT, "server presented no TLS certificate")
+    observed = fingerprint_der(der)
+    if pin is not None:
+        want = normalize_pin(pin)
+        if not hmac.compare_digest(observed, want):
+            tls.close()
+            raise TransportError(
+                CODE_PIN_MISMATCH,
+                f"server certificate fingerprint {observed} does not match "
+                f"pinned {want}; refusing to connect")
+    return tls, observed
+
+
 # ---------------------------------------------------------------------------
 # Server-side accept helper
 # ---------------------------------------------------------------------------
@@ -350,12 +417,12 @@ def wrap_server_connection(conn: socket.socket,
                 CODE_TLS_HANDSHAKE,
                 f"TLS handshake failed from {addr[0]}:{addr[1]}: "
                 f"{type(e).__name__}: {e}") from e
-        if tls.selected_alpn_protocol() != ALPN_PROTOCOL:
+        if tls.selected_alpn_protocol() not in SERVER_ALPNS:
             tls.close()
             raise TransportError(
                 CODE_ALPN,
-                f"client from {addr[0]}:{addr[1]} did not offer ALPN "
-                f"'{ALPN_PROTOCOL}'")
+                f"client from {addr[0]}:{addr[1]} did not offer a known "
+                f"ALPN ({' or '.join(SERVER_ALPNS)})")
         return tls, False
 
     # Not a TLS record: a legacy plaintext client.

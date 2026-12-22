@@ -29,6 +29,7 @@ from shomescale_dns import DNSServer
 from shomescale_web import run_web_server
 import shomescale_auth as auth
 import shomescale_transport as transport
+import shomescale_api
 
 logger = logging.getLogger("shomescale-server")
 
@@ -111,7 +112,7 @@ class ApiFront:
 # ---------------------------------------------------------------------------
 
 def handle_client(conn, addr, api_or_store, admins=None, limiter=None,
-                  observer_token=None, plaintext=False):
+                  observer_token=None, plaintext=False, api_ctx=None):
     # Back-compat: callers (and older tests) may pass a raw store object.
     api = (api_or_store if isinstance(api_or_store, ApiFront)
            else ApiFront(store=api_or_store))
@@ -155,9 +156,10 @@ def handle_client(conn, addr, api_or_store, admins=None, limiter=None,
             ident, eff_req = _auth_peer(req, addr, store, limiter, conn)
             response = _dispatch_peer(action, eff_req, ident, addr, store)
         elif action in auth.ADMIN_ACTIONS:
-            _auth_admin(req, addr, store, limiter, conn, admins,
-                        auth.ADMIN_ACTIONS[action])
-            response = _dispatch_admin(action, req, store)
+            admin_rec = _auth_admin(req, addr, store, limiter, conn, admins,
+                                    auth.ADMIN_ACTIONS[action])
+            response = _dispatch_admin(action, req, store, api_ctx=api_ctx,
+                                       admin_rec=admin_rec)
         elif action == "register":
             # Bootstrap trust anchor. Optional enrollment token gate.
             auth.check_enroll_token(req.get("enroll_token"))
@@ -624,7 +626,94 @@ def _dispatch_peer(action, req, ident, addr, store):
     return {"status": "error", "msg": f"Unknown action: {action}"}
 
 
-def _dispatch_admin(action, req, store):
+ADMIN_API_ACTIONS = frozenset(
+    a for a in auth.ADMIN_ACTIONS if a.startswith(("api_token", "oauth_",
+                                                   "webhook_")))
+
+
+def _audit_admin_mutation(api_ctx, action, admin_rec, target, result):
+    """Admin-channel credential mutations join the SAME hash chain as
+    /api/v1 mutations (P5: one audited record per mutation, wherever the
+    mutation arrived from)."""
+    try:
+        api_ctx.audit.append({
+            "actor": {"type": "admin-hmac",
+                      "id": (admin_rec or {}).get("id"),
+                      "name": (admin_rec or {}).get("name")},
+            "action": "admin." + action,
+            "target": str(target or ""),
+            "result": str(result),
+        })
+    except Exception:
+        logger.exception("audit append failed for admin action %s", action)
+
+
+def _dispatch_admin_api(action, req, api_ctx, admin_rec):
+    """P5 credential management over the admin-hmac channel. This is the
+    BOOTSTRAP authority: it exists before any API token does, so the first
+    API key can be minted without a chicken-and-egg."""
+    if api_ctx is None:
+        return {"status": "error", "msg": "api route group not enabled"}
+    try:
+        if action == "api_token_create":
+            rec, secret = api_ctx.tokens.create(
+                req.get("name", ""), req.get("scopes", []),
+                req.get("days", 30))
+            rec.pop("secret_hash", None)
+            resp = {"status": "ok", "token": rec, "api_key": secret,
+                    "note": "store this now; it cannot be retrieved later"}
+        elif action == "api_token_list":
+            return {"status": "ok", "tokens": api_ctx.tokens.list()}
+        elif action == "api_token_revoke":
+            rec = api_ctx.tokens.revoke(req.get("id", ""))
+            rec.pop("secret_hash", None)
+            resp = {"status": "ok", "token": rec}
+        elif action == "oauth_client_create":
+            rec, secret = api_ctx.clients.create(req.get("name", ""),
+                                                 req.get("scopes", []))
+            rec.pop("secret_hash", None)
+            resp = {"status": "ok", "client": rec, "client_secret": secret,
+                    "note": "store this now; it cannot be retrieved later"}
+        elif action == "oauth_client_list":
+            return {"status": "ok", "clients": api_ctx.clients.list()}
+        elif action == "oauth_client_revoke":
+            rec = api_ctx.clients.revoke(req.get("id", ""))
+            rec.pop("secret_hash", None)
+            resp = {"status": "ok", "client": rec}
+        elif action == "webhook_add":
+            rec, secret = api_ctx.webhooks.add(
+                req.get("url", ""), req.get("events", []),
+                req.get("name", ""))
+            rec.pop("secret_hash", None)
+            api_ctx.webhooks.note_secret(rec["id"], secret)
+            resp = {"status": "ok", "webhook": rec, "secret": secret,
+                    "note": "HMAC-SHA256 delivery key; shown exactly once"}
+        elif action == "webhook_list":
+            return {"status": "ok", "webhooks": api_ctx.webhooks.list()}
+        elif action == "webhook_remove":
+            resp = {"status": "ok", "webhook": api_ctx.webhooks.remove(
+                req.get("id", ""))}
+        else:
+            return {"status": "error", "msg": f"Unknown action: {action}"}
+    except shomescale_api.ApiError as e:
+        _audit_admin_mutation(api_ctx, action, admin_rec,
+                              req.get("id") or req.get("name"),
+                              f"http_{e.status}")
+        return {"status": "error", **e.body}
+    except Exception as e:  # never leak a traceback to the wire
+        _audit_admin_mutation(api_ctx, action, admin_rec,
+                              req.get("id") or req.get("name"), "error")
+        logger.exception("admin api action %s failed", action)
+        return {"status": "error", "msg": f"{type(e).__name__}"}
+    _audit_admin_mutation(api_ctx, action, admin_rec,
+                          (resp.get("token") or resp.get("client")
+                           or resp.get("webhook") or {}).get("id"), "ok")
+    return resp
+
+
+def _dispatch_admin(action, req, store, api_ctx=None, admin_rec=None):
+    if action in ADMIN_API_ACTIONS:
+        return _dispatch_admin_api(action, req, api_ctx, admin_rec)
     if action == "rotate_keys":
         rotated = store.rotate_keys()
         logger.info("Key rotation triggered: %d peers rotated", len(rotated))
@@ -671,11 +760,19 @@ class ConnLimiter:
 
 def connection_worker(conn, addr, api_or_store, limiter, admins=None,
                       observer_token=None, server_ctx=None,
-                      allow_plaintext=False):
+                      allow_plaintext=False, api_ctx=None):
     """Run one bounded handler session.
 
     `api_or_store` is the HA ApiFront (a raw store still works via
     handle_client's back-compat wrap).
+
+    P5 route-group dispatch (R4 decision — ONE TLS listener, two route
+    groups): after the TLS gate, ALPN decides the handler.
+    ``shomescale-api/1`` connections are served by the /api/v1 HTTP route
+    group (shomescale_api.handle_api_connection, which enforces Bearer
+    auth on every non-public route); ``shomescale/2`` keeps the
+    coordination protocol. Plaintext connections NEVER reach the API
+    route group: there is no non-TLS API path (acceptance G4).
 
     NOTE: `limiter` here is the ConnLimiter concurrency semaphore; it is
     deliberately NOT passed to handle_client, whose `limiter` parameter is
@@ -696,14 +793,26 @@ def connection_worker(conn, addr, api_or_store, limiter, admins=None,
                 logger.info("Rejected connection %s:%s [%s]: %s",
                             addr[0], addr[1], e.code, e)
                 return
+            selected = getattr(conn, "selected_alpn_protocol", None)
+            if (not plaintext and selected is not None
+                    and selected() == transport.ALPN_API_PROTOCOL):
+                if api_ctx is None:
+                    # Listener without the API route group: close silently,
+                    # never answer coordination framing on an API ALPN.
+                    conn.close()
+                    return
+                shomescale_api.handle_api_connection(conn, api_ctx, addr)
+                return
         handle_client(conn, addr, api_or_store, admins=admins,
-                      observer_token=observer_token, plaintext=plaintext)
+                      observer_token=observer_token, plaintext=plaintext,
+                      api_ctx=api_ctx)
     finally:
         limiter.release()
 
 
 def accept_loop(server, api_or_store, limiter, admins=None,
-                observer_token=None, server_ctx=None, allow_plaintext=False):
+                observer_token=None, server_ctx=None, allow_plaintext=False,
+                api_ctx=None):
     """Accept connections and dispatch bounded handler threads.
 
     `server_ctx` (an ssl.SSLContext) turns the port into the R2.1 TLS
@@ -734,7 +843,7 @@ def accept_loop(server, api_or_store, limiter, admins=None,
         threading.Thread(
             target=connection_worker,
             args=(conn, addr, api_or_store, limiter, admins,
-                  observer_token, server_ctx, allow_plaintext),
+                  observer_token, server_ctx, allow_plaintext, api_ctx),
             daemon=True,
         ).start()
 
@@ -1039,6 +1148,20 @@ def start_server(host, port, bg, log_file, pid_file, peers_file, web_port, dns_p
         threading.Thread(target=run_stun_responder, args=(stun_port,),
                          daemon=True).start()
 
+    # P5 /api/v1: the HTTP route group of the SAME TLS listener. It is not
+    # a second listener and has no separate port — connection_worker routes
+    # ALPN shomescale-api/1 connections here after the R2.1 TLS gate, so
+    # G4 (no unauthenticated non-loopback surface) holds by construction.
+    # Credential stores colocate with peers.json / the keystore.
+    api_ctx = shomescale_api.ApiContext(
+        get_store=api.get_store,
+        data_dir=os.path.dirname(os.path.abspath(peers_file)))
+    api_ctx.dispatcher.start()
+    logger.info("API: /api/v1 route group ready (ALPN %s over the TLS "
+                "listener; API keys, OAuth client-credential tokens, "
+                "signed webhooks, audit chain %s)",
+                transport.ALPN_API_PROTOCOL, api_ctx.audit.path)
+
     try:
         # P1-5 wiring: the ONLY accept path is the bounded loop — capped
         # concurrent handler threads (ConnLimiter) plus the per-connection
@@ -1047,10 +1170,12 @@ def start_server(host, port, bg, log_file, pid_file, peers_file, web_port, dns_p
         accept_loop(server, api,
                     ConnLimiter(shared.MAX_CONCURRENT_CLIENTS),
                     admins=admins, observer_token=observer_token,
-                    server_ctx=server_ctx, allow_plaintext=allow_plaintext)
+                    server_ctx=server_ctx, allow_plaintext=allow_plaintext,
+                    api_ctx=api_ctx)
     except KeyboardInterrupt:
         logger.info("Shutting down")
     finally:
+        api_ctx.dispatcher.stop()
         server.close()
         if pid_file and os.path.exists(pid_file):
             os.remove(pid_file)
@@ -1186,6 +1311,71 @@ def main():
     a_revoke = admin_sub.add_parser("revoke", help="Revoke an admin credential")
     a_revoke.add_argument("--id", required=True)
 
+    # P5 credential management CLI. These talk to the RUNNING server over
+    # the admin-hmac channel (api:admin scope) so changes land in the live
+    # process immediately (revocation effective on the next request).
+    net = argparse.ArgumentParser(add_help=False)
+    net.add_argument("--host", default="127.0.0.1")
+    net.add_argument("--port", type=int, default=shared.DEFAULT_PORT)
+    net.add_argument("--admin-id", default=os.environ.get(shared.ADMIN_ID_ENV),
+                     help=f"Admin credential id (or ${shared.ADMIN_ID_ENV}); "
+                          f"needs the {auth.SCOPE_API_ADMIN} scope")
+    net.add_argument("--admin-secret",
+                     default=os.environ.get(shared.ADMIN_SECRET_ENV),
+                     help=f"Admin secret (or ${shared.ADMIN_SECRET_ENV})")
+    net.add_argument("--server-fingerprint",
+                     default=os.environ.get(shared.SERVER_FINGERPRINT_ENV),
+                     help="sha256 pin of the server TLS certificate")
+    net.add_argument("--insecure-plaintext", action="store_true",
+                     help="DEPRECATED: talk plaintext instead of TLS")
+
+    tp = subparsers.add_parser(
+        "token", help="Manage /api/v1 API keys (admin channel, api:admin scope)")
+    token_sub = tp.add_subparsers(dest="cred_command", required=True)
+    t_create = token_sub.add_parser("create", parents=[net],
+                                    help="Create an API key (shown once)")
+    t_create.add_argument("--name", required=True)
+    t_create.add_argument("--scopes", required=True,
+                          help="Comma list from devices|dns|policy|logs|"
+                               "metrics : read|write, e.g. devices:read")
+    t_create.add_argument("--days", type=int, default=30,
+                          help=f"Lifetime {shomescale_api.API_KEY_MIN_DAYS}-"
+                               f"{shomescale_api.API_KEY_MAX_DAYS} days")
+    token_sub.add_parser("list", parents=[net],
+                         help="List API keys incl. expired/revoked")
+    t_revoke = token_sub.add_parser("revoke", parents=[net],
+                                    help="Revoke an API key (immediate)")
+    t_revoke.add_argument("--id", required=True)
+
+    op = subparsers.add_parser(
+        "oauth", help="Manage OAuth clients (admin channel, api:admin scope)")
+    oauth_sub = op.add_subparsers(dest="cred_command", required=True)
+    o_create = oauth_sub.add_parser("create", parents=[net],
+                                    help="Create an OAuth client "
+                                         "(secret shown once)")
+    o_create.add_argument("--name", required=True)
+    o_create.add_argument("--scopes", required=True,
+                          help="Comma list of API scopes")
+    oauth_sub.add_parser("list", parents=[net], help="List OAuth clients")
+    o_revoke = oauth_sub.add_parser("revoke", parents=[net],
+                                    help="Revoke an OAuth client")
+    o_revoke.add_argument("--id", required=True)
+
+    wp = subparsers.add_parser(
+        "webhook", help="Manage webhooks (admin channel, api:admin scope)")
+    webhook_sub = wp.add_subparsers(dest="cred_command", required=True)
+    w_add = webhook_sub.add_parser("add", parents=[net],
+                                   help="Register a webhook (secret once)")
+    w_add.add_argument("--url", required=True)
+    w_add.add_argument("--events", required=True,
+                       help="Comma list of event types/prefixes, e.g. "
+                            "device.*,policy.put")
+    w_add.add_argument("--name", default="")
+    webhook_sub.add_parser("list", parents=[net], help="List webhooks")
+    w_rm = webhook_sub.add_parser("remove", parents=[net],
+                                  help="Remove a webhook")
+    w_rm.add_argument("--id", required=True)
+
     args = parser.parse_args()
 
     pid_file = os.path.abspath("server.pid")
@@ -1247,6 +1437,58 @@ def main():
         show_status(pid_file, peers_file)
     elif args.command == "stop":
         stop_server(pid_file)
+    elif args.command in ("token", "oauth", "webhook"):
+        if not args.admin_id or not args.admin_secret:
+            print(f"Admin credentials required: pass --admin-id/--admin-secret "
+                  f"or set ${shared.ADMIN_ID_ENV}/${shared.ADMIN_SECRET_ENV} "
+                  f"(create one with: server admin create --name ops "
+                  f"--scopes {auth.SCOPE_API_ADMIN})")
+            sys.exit(2)
+        kind = args.command
+        cmd = args.cred_command
+        scopes = ([s.strip() for s in args.scopes.split(",") if s.strip()]
+                  if hasattr(args, "scopes") else [])
+        if kind == "token":
+            action = {"create": "api_token_create",
+                      "list": "api_token_list",
+                      "revoke": "api_token_revoke"}[cmd]
+            req = {"action": action}
+            if cmd == "create":
+                req.update(name=args.name, scopes=scopes, days=args.days)
+            elif cmd == "revoke":
+                req["id"] = args.id
+        elif kind == "oauth":
+            action = {"create": "oauth_client_create",
+                      "list": "oauth_client_list",
+                      "revoke": "oauth_client_revoke"}[cmd]
+            req = {"action": action}
+            if cmd == "create":
+                req.update(name=args.name, scopes=scopes)
+            elif cmd == "revoke":
+                req["id"] = args.id
+        else:  # webhook
+            action = {"add": "webhook_add", "list": "webhook_list",
+                      "remove": "webhook_remove"}[cmd]
+            req = {"action": action}
+            if cmd == "add":
+                req.update(url=args.url,
+                           events=[e.strip() for e in
+                                   args.events.split(",") if e.strip()],
+                           name=args.name)
+            elif cmd == "remove":
+                req["id"] = args.id
+        try:
+            resp = auth.authed_request(
+                args.host, args.port, req,
+                admin={"admin_id": args.admin_id, "secret": args.admin_secret},
+                server_fingerprint=args.server_fingerprint,
+                insecure_plaintext=args.insecure_plaintext,
+                tls=not args.insecure_plaintext)
+        except transport.TransportError as e:
+            print(f"Transport error [{e.code}]: {e}")
+            sys.exit(1)
+        print(json.dumps(resp, indent=2))
+        sys.exit(0 if resp.get("status") == "ok" else 1)
     elif args.command in ("revoke", "unrevoke"):
         if not args.admin_id or not args.admin_secret:
             print(f"Admin credentials required: pass --admin-id/--admin-secret "
