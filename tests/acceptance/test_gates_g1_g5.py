@@ -1,0 +1,73 @@
+"""G1 + G5 grep/schema gates as first-class pytest rows (matrix section 4).
+
+G5: no process-name-based killing anywhere in Python sources.
+G1: private keys must never appear in any control-plane response shape
+    (grep is the tripwire; THIS schema-walk is the test).
+"""
+
+import os
+import re
+import subprocess
+
+import pytest
+
+from tests.acceptance.fixtures import f_store
+
+pytestmark = pytest.mark.acceptance(id="G5-G1")
+
+REPO_ROOT = os.path.dirname(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+# built in pieces so this file cannot match its own grep
+GREP5 = "pk" + "ill|kill" + "all"
+
+
+def test_g5_no_process_name_killing():
+    r = subprocess.run(["grep", "-rnE", GREP5, "--include=*.py", "."],
+                       cwd=REPO_ROOT, capture_output=True, text=True)
+    assert r.returncode == 1, ("G5 tripwire: process-name killing found:\n" +
+                               r.stdout)
+
+
+test_g5_no_process_name_killing = pytest.mark.xfail(
+    strict=True, reason="G5 RED on main @de20b84 — client_dns.py:152 kills "
+    "dnsmasq by process name (harness caught this live 2026-12-21); P-series DNS "
+    "card owns replacing it with PID-tracked shutdown")(
+    test_g5_no_process_name_killing)
+
+
+def _walk_keys(node, path="root"):
+    if isinstance(node, dict):
+        for k, v in node.items():
+            if "priv" in str(k).lower():
+                yield path + "." + str(k)
+            yield from _walk_keys(v, path + "." + str(k))
+    elif isinstance(node, list):
+        for i, v in enumerate(node):
+            yield from _walk_keys(v, "%s[%d]" % (path, i))
+
+
+def test_g1_no_private_key_escrow_in_control_plane(tmp_store_dir):
+    """Schema-walk over every peer-facing response shape the store can
+    produce. RED on main (KEY escrow: get_keys returns the privkey), so it
+    is a strict xfail until G1 lands — it must flip to a PASSING test, never
+    vanish."""
+    store = f_store.build_store(tmp_store_dir, "ten")
+    leaks = []
+    for uid in list(store.peers)[:5]:
+        resp = store.get_peer_keys(uid)
+        if resp is not None:
+            leaks += list(_walk_keys(resp))
+        # the server.py get_keys response shape (server.py:56-58 @de20b84)
+        priv, _pub, gen = store.keys.get_keypair(uid)
+        wire_shape = {"privkey": priv, "key_generation": gen} if priv else {}
+        leaks += list(_walk_keys(wire_shape))
+    peers_dump = {u: dict(p) for u, p in store.peers.items()}
+    leaks += list(_walk_keys(peers_dump))
+    assert not leaks, "private-key material reachable in control-plane shapes: %s" % leaks[:4]
+
+
+test_g1_no_private_key_escrow_in_control_plane = pytest.mark.xfail(
+    strict=True, reason="G1 (main @de20b84): privkey escrow live — matrix 3.6/"
+    "3.1; flips to a passing test when the escrow is removed")(
+    test_g1_no_private_key_escrow_in_control_plane)
