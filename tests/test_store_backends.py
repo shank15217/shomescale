@@ -2,7 +2,7 @@
 
 The same acceptance behaviours must hold for the legacy JSON store and
 the Postgres HA store: unique IPs under sequential registration, pool
-exhaustion as an explicit typed error, monotonic config_epoch, and
+exhaustion as an explicit typed error, monotonic policy_epoch, and
 epoch-certified get_peers.
 """
 
@@ -144,12 +144,21 @@ def test_json_pool_exhaustion_explicit_error(tmp_path):
             break
         assert ok, resp
         allocated += 1
-    assert allocated == s._max_octet - s._min_octet + 1 - 1  # beacon reserved
+    # S6b/ADR-0014: capacity is ALSO reduced by every entry of the
+    # reserved-address register that falls inside the pool — the register
+    # is DATA, so the count is computed from it, never hardcoded.
+    # (The S4 beacon, 100.64.0.254, is not a register entry: no overlap.)
+    reserved_in_pool = sum(
+        1 for ip in s.reserved_ips
+        if str(ip).startswith(s._ip_prefix + ".")
+        and s._min_octet <= int(str(ip).rsplit(".", 1)[1]) <= s._max_octet)
+    assert allocated == (s._max_octet - s._min_octet + 1
+                         - 1 - reserved_in_pool)  # beacon + register entries
     with pytest.raises(PoolExhaustedError):
         s.register("overflow", "pub-x", "1.1.1.1:2")
 
 
-# -- acceptance: monotonic config_epoch --------------------------------------
+# -- acceptance: monotonic policy_epoch ---------------------------------------
 
 @pytest.mark.parametrize("backend", [JSON, PG])
 def test_epoch_monotonic_across_mutations(backend, tmp_path, clean_pg_dsn):
@@ -180,6 +189,10 @@ def test_epoch_survives_json_restart(tmp_path):
         s.register("a", "pub-a", "1.1.1.1:1")
         e = s.current_epoch()
         assert e >= 1
+        # A RESTART means the old process is gone: free the writer lease
+        # before the "restarted" store opens the file (same-pid coexistence
+        # would correctly pin the newcomer STANDBY under S6b single-writer).
+        s.release_writer_lease()
         s2 = PeersStore(str(tmp_path / "peers.json"))
         assert s2.current_epoch() == e
         s2.register("b", "pub-b", "1.1.1.1:2")

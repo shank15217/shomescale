@@ -54,10 +54,30 @@ def send_request(server_host, server_port, req, timeout=10, peer_auth=None):
     peer_auth: {"uuid": ..., "privkey": ...} - proves possession of our
     WireGuard private key (shomescale-auth-v1 wg-keyproof). The key itself
     is never sent.
+
+    S6b HA-03: failures are TYPED. A dead/unreachable control plane and a
+    503 store_unavailable response (standby without the write lease) both
+    raise StoreUnavailable instead of leaking a raw socket error — every
+    caller (add/remove/ACL-change/get_peers) rides this same clean-fail
+    contract, and the daemon loop treats it like a connection failure:
+    back off, fail over, stay on the cached peer set.
     """
     from shomescale_auth import authed_request
-    return authed_request(server_host, server_port, req,
-                          peer=peer_auth, timeout=timeout)
+    from shomescale_ha import StoreUnavailable
+    try:
+        resp = authed_request(server_host, server_port, req,
+                              peer=peer_auth, timeout=timeout)
+    except StoreUnavailable:
+        raise
+    except OSError as e:
+        raise StoreUnavailable(
+            "control plane unreachable (%s:%s): %s" % (server_host,
+                                                       server_port, e)) from e
+    if isinstance(resp, dict) and resp.get("code") == 503:
+        raise StoreUnavailable(
+            "store_unavailable from %s:%s: %s" % (server_host, server_port,
+                                                  resp.get("msg", "")))
+    return resp
 
 def fetch_my_keys(server_host, server_port, node_id, peer_auth=None):
     """Fetch current keypair from server. Updates config if server gen is newer.
@@ -78,7 +98,10 @@ def handle_revocation(config_file, wg_conf_file=None):
     """This node was revoked: remove local WireGuard state.
 
     Brings the interface down (which removes keys/routes from the kernel),
-    deletes the WG config file, and wipes the private key from config.json.
+    deletes the WG config file, wipes the private key from config.json AND
+    destroys the durable peer cache + epoch file (S6b KEY-05: a revoked
+    node's cached mesh must not survive to be advertised on a later boot —
+    the durable cache can never outlive the key that certified it).
     """
     logger.error("REVOKED by server: tearing down local WireGuard state.")
     if wg_conf_file is None:
@@ -92,12 +115,17 @@ def handle_revocation(config_file, wg_conf_file=None):
         clean_dns()
     except Exception as e:
         logger.warning("DNS cleanup failed: %s", e)
-    for path in (wg_conf_file,):
+    state_dir = os.path.dirname(config_file)
+    for path in (wg_conf_file,
+                 os.path.join(state_dir, "peers_cache.json"),
+                 os.path.join(state_dir, "epoch.json")):
         try:
             if os.path.exists(path):
                 os.remove(path)
         except OSError:
             pass
+    logger.error("Durable peer cache and epoch file destroyed with the "
+                 "revoked identity (they must never outlive the key).")
     try:
         config = load_config(config_file)
         if config:
@@ -180,7 +208,11 @@ def run(config, config_file, server_host=None, server_port=None):
     # candidates must verify their pinned identity before their epoch counts.
     failover = FailoverManager(servers_from_config(config), guard=guard)
 
-    cached = load_peer_cache(peer_cache_file)
+    # S6b: the cache is SEALED under our node key (HMAC integrity) — a
+    # local write-access attacker cannot edit the cached mesh and re-grant
+    # revoked peers without breaking the tag, and a cache can never be
+    # certified past our key's own expiry.
+    cached = load_peer_cache(peer_cache_file, node_key=config.get("privkey"))
     cached_peers = cached["peers"] if cached else []
     if cached and cached.get("epoch") is not None:
         if guard.last_good_epoch is None:
@@ -290,6 +322,10 @@ def run(config, config_file, server_host=None, server_port=None):
     last_key_gen = config.get("key_generation", 0)
     last_peer_check = 0
     consecutive_failures = 0
+    # S6b: certification bound for the durable cache — the node key's own
+    # expiry, when the control plane reports one (get_keys.expires_at);
+    # None means "no server-side expiry known" (config TTL only).
+    my_key_expires = keys.get("expires_at") if keys else None
     wg_conf_file = os.path.join(os.path.dirname(config_file), "wg0.conf")
 
     def _apply_peers(peers, nat=None, apply_epoch=True):
@@ -324,7 +360,15 @@ def run(config, config_file, server_host=None, server_port=None):
             logger.info("WireGuard updated. DNS auto-resolves new peers.")
             last_peers_hash = peers_hash
         save_peer_cache(peer_cache_file, peers,
-                        epoch=guard.last_good_epoch)
+                        epoch=guard.last_good_epoch,
+                        # S6b certification: seal under our node key and
+                        # bind the usable window to min(config TTL, our
+                        # key's expiry). Peers added after this write are
+                        # unreachable until a map refresh — that is the
+                        # documented control-plane-outage bound (HA-03).
+                        node_key=config.get("privkey"),
+                        key_expires_at=my_key_expires,
+                        config_ttl=config.get("peer_cache_ttl_seconds"))
         if apply_epoch:
             _persist_epoch()
         last_peer_check = time.time()
@@ -418,6 +462,9 @@ def run(config, config_file, server_host=None, server_port=None):
                         last_key_gen = server_gen
                         # Force WG update regardless of peer hash
                         last_peers_hash = None
+                        # Fresh key material may carry a fresh expiry —
+                        # re-bind the cache certification to it (S6b).
+                        my_key_expires = keys.get("expires_at")
 
                 # Fetch peer list. Identity rides the AUTH ENVELOPE
                 # (security-train wg-keyproof), so the server can compute
@@ -431,10 +478,10 @@ def run(config, config_file, server_host=None, server_port=None):
                                           peer_auth=peer_auth)
                 if peers_resp.get("revoked"):
                     raise PeerRevokedError("server denied peer list: peer revoked")
-                if peers_resp.get("code") == 503:
-                    logger.warning("Active server is store-unavailable; "
-                                   "keeping cached peer set")
-                elif peers_resp.get("status") == "ok":
+                # (A 503 standby never reaches here: send_request raises
+                # StoreUnavailable — the loop's failover handler rotates
+                # to the next server and the cached peer set stands.)
+                if peers_resp.get("status") == "ok":
                     accept, reason = guard.consider(peers_resp)
                     if not accept:
                         # T10: stale payload. LOUD. Stay on cached peers;

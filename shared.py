@@ -14,6 +14,20 @@ INTERNAL_NETWORK = "100.64.0.0"
 INTERNAL_NETMASK = 24
 
 # ---------------------------------------------------------------------------
+# Reserved mesh addresses (ADR-0014)
+# ---------------------------------------------------------------------------
+# Allocator-owned register: the IP allocator (JSON store + Postgres
+# ip_leases) must NEVER hand out an address listed here. The exclusion is
+# unconditional and the register is DATA — adding a reserved address means
+# appending an entry, never special-casing it inside the allocation code.
+#   100.64.0.100 — device-local stub resolver placed by P4 on every
+#                  node; handing it out would collide with the resolver
+#                  on every device that runs P4.
+RESERVED_MESH_IPS = (
+    "100.64.0.100",
+)
+
+# ---------------------------------------------------------------------------
 # Server ports
 # ---------------------------------------------------------------------------
 DEFAULT_PORT = 10000       # TCP coordination

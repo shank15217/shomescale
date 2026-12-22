@@ -150,6 +150,19 @@ def handle_client(conn, addr, api_or_store, admins=None, limiter=None,
             send_json(conn, response)
             return
 
+        if action == "watch_netmap":
+            # S6b D9: RESUMABLE NETMAP STREAM. Auth rides the normal peer
+            # envelope (pinned identity first, frames second — a candidate
+            # is trusted on epoch grounds only after it authenticates).
+            # The connection stays open and carries {seq, epoch,
+            # kind: full|delta} frames; seq advances on ANY netmap change
+            # (endpoint roam included), epoch certifies policy only.
+            # A standby raises StoreUnavailable before the first frame ->
+            # the standard 503 path below.
+            ident = _auth_peer(req, addr, store, limiter, conn)
+            _serve_netmap_stream(conn, store, req, ident, addr)
+            return
+
         if action in auth.PEER_ACTIONS:
             ident = _auth_peer(req, addr, store, limiter, conn)
             response = _dispatch_peer(action, req, ident, addr, store)
@@ -453,6 +466,57 @@ def _auth_admin(req, addr, store, limiter, conn, admins, scope):
     return rec
 
 
+def _serve_netmap_stream(conn, store, req, uid, addr):
+    """Persistent watch_netmap delivery (S6b D9).
+
+    Frame contract (store.watch_netmap): {seq, epoch, kind, lease_confirmed}
+    plus peers (full) or added/updated/removed (delta). The delivered cursor
+    advances after every frame, so later frames on THIS connection are
+    deltas; a client that reconnects passes since_seq and resumes from the
+    retained window (or gets a full map when the cursor is older).
+
+    Bounds: poll_seconds controls wake latency, max_seconds caps one
+    connection so a silently-dead client cannot pin a handler thread.
+    Client disconnect is normal shutdown (debug-level, no exception spam).
+    """
+    since = req.get("since_seq")
+    try:
+        since = int(since) if since is not None else None
+    except (TypeError, ValueError):
+        since = None
+    try:
+        poll = min(max(float(req.get("poll_seconds", 2.0)), 0.1), 30.0)
+    except (TypeError, ValueError):
+        poll = 2.0
+    try:
+        max_seconds = min(max(float(req.get("max_seconds", 300.0)), 1.0),
+                          3600.0)
+    except (TypeError, ValueError):
+        max_seconds = 300.0
+    deadline = time.time() + max_seconds
+    delivered = None
+    logger.info("watch_netmap stream opened for %s (since_seq=%r)", uid, since)
+    try:
+        while True:
+            frame = store.watch_netmap(since_seq=since)
+            send_json(conn, frame)
+            delivered = frame["seq"]
+            since = delivered  # every later frame on this conn is a delta
+            remaining = deadline - time.time()
+            if remaining <= 0:
+                break
+            new_seq = store.wait_for_seq_change(
+                delivered, timeout=min(poll, remaining))
+            if new_seq <= delivered:
+                continue  # poll tick: nothing netmap-visible happened
+    except (OSError, ConnectionError, ValueError) as e:
+        # Broken pipe / reset / framing error = client left. Normal.
+        logger.debug("watch_netmap stream to %s closed: %s", uid, e)
+    finally:
+        logger.info("watch_netmap stream ended for %s (last seq=%r)",
+                    uid, delivered)
+
+
 def _dispatch_peer(action, req, ident, addr, store):
     """Peer actions; identity `ident['uuid']` is AUTHENTICATED, never
     client-claimed. `grace=True` means the peer authenticated with its
@@ -475,6 +539,11 @@ def _dispatch_peer(action, req, ident, addr, store):
                                    observed_udp_endpoint=req.get(
                                        "observed_udp_endpoint"))
         response["epoch"] = store.epoch
+        # S6b: heartbeat answer certified only when THIS instance served
+        # it as lease holder; the standby refusal payload (ok=False) keeps
+        # its own lease-naming error body and must not gain a True flag.
+        if response.get("status") == "ok":
+            response["lease_confirmed"] = True
         # S2: heartbeat may carry/refresh route ADVERTISEMENTS (T3: the
         # admin approve gate makes them effective, never the client).
         adv = req.get("advertised_routes")
@@ -496,7 +565,11 @@ def _dispatch_peer(action, req, ident, addr, store):
             # unified revoked signal (code + boolean) so the daemon's
             # teardown trigger fires on the boolean field.
             raise auth.AuthError("revoked", "peer key material revoked")
-        resp = {"status": "ok", "peers": peers, "epoch": epoch}
+        resp = {"status": "ok", "peers": peers, "epoch": epoch,
+                # S6b: this payload is served ONLY from the lease holder
+                # (a standby raised StoreUnavailable above). Clients gate
+                # acceptance on this flag (EpochGuard lease gate).
+                "lease_confirmed": True}
         # P2: the DNS policy document rides the netmap (design decision:
         # DNS is state delivered in the peer payload; the client renders
         # and materialises it locally, so a later directory outage cannot

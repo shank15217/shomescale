@@ -113,9 +113,11 @@ def json_payloads():
     payloads = {
         "json-depth-bomb-100k": "[" * 100000 + "]" * 100000,
         # Byte-identical to json.dumps(_nest(1000)) ("["*d + '"leaf"' +
-        # "]"*d) but built without the C encoder: json.dumps of a 1000-deep
-        # list exceeds the default recursion limit on CPython <= 3.11 and
-        # the corpus must be deterministic across interpreter versions.
+        # "]"*d) but built as a literal bracket string without the C
+        # encoder: json.dumps of a 1000-deep list exceeds the default
+        # recursion limit on CPython <= 3.11 (and on a pytest-deep stack),
+        # and the corpus must stay deterministic and hash-lockable across
+        # interpreter versions.
         "json-depth-bomb-1k-list": "[" * 1000 + '"leaf"' + "]" * 1000,
         "json-key-huge": json.dumps({"k" * 100000: 1}),
         "json-ctrl-chars": '{"name": "a\x00b\x1bc\t"}',
