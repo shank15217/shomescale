@@ -58,7 +58,7 @@ def dns_packets():
     r = dns.message.make_response(_q("big.mesh.test.", "TXT"))
     blob = "x" * 255
     good = r.to_wire()
-    for i in range(260):
+    for _i in range(260):
         r.answer.append(dns.rrset.from_text("big.mesh.test.", 30, "IN", "TXT",
                                             '"%s"' % blob))
         try:

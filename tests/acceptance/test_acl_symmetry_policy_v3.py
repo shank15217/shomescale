@@ -462,7 +462,7 @@ def test_acl09_epoch_bump_on_policy_change(tmp_store_dir):
     with open(engine_path, "w") as f:
         json.dump(doc, f)
     store.acls.reload()
-    epoch1 = getattr(store, "netmap_seq", None) or getattr(store, "policy_epoch")
+    epoch1 = getattr(store, "netmap_seq", None) or store.policy_epoch
     assert epoch1 > epoch0, "ACL edit must bump epoch: %r -> %r" % (epoch0, epoch1)
     peers_after = store.get_peers("pi-cluster03-wg")
     assert "laptop-bob" in [p["name"] for p in peers_after]

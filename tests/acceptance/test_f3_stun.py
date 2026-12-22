@@ -21,7 +21,8 @@ def test_eim_same_mapping_from_two_sources():
 def test_edm_mapping_varies_with_destination():
     a = f_stun.StunResponder(policy="edm")
     b = f_stun.StunResponder(policy="edm")
-    a.start(); b.start()
+    a.start()
+    b.start()
     try:
         src = ("127.0.0.1", 0)
         ma = f_stun.query_mapping(a.port, src_port=src[1])
@@ -31,7 +32,8 @@ def test_edm_mapping_varies_with_destination():
         # but the SAME destination always yields the same mapping (determinism)
         assert ma == f_stun.query_mapping(a.port, src_port=src[1])
     finally:
-        a.stop(); b.stop()
+        a.stop()
+        b.stop()
 
 
 def test_malformed_stun_ignored():

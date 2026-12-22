@@ -6,7 +6,6 @@ G1: private keys must never appear in any control-plane response shape
 """
 
 import os
-import re
 import subprocess
 
 import pytest

@@ -80,7 +80,7 @@ def test_no_unallowlisted_listeners():
 
 def test_allowlist_entries_still_exist():
     found = set()
-    for dirpath, dirnames, filenames in os.walk(REPO_ROOT):
+    for _dirpath, dirnames, filenames in os.walk(REPO_ROOT):
         dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS]
         found |= set(filenames)
     stale = [f for f in ALLOWLIST if f not in found]
