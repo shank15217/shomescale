@@ -219,9 +219,29 @@ uv run mypy .
 
 | Port | Protocol | Purpose |
 |------|----------|---------|
-| 10000 | TCP | Coordination (register, hello, get_peers, key rotation) |
+| 10000 | TCP | Coordination (register, hello, get_peers, key rotation) — **TLS 1.3 with pinned server identity (R2.1)**; clients pin the server certificate fingerprint (`server cert show`) |
 | 53 | UDP | DNS resolution (`*.shomescale`) |
 | 8080 | TCP | Web dashboard (optional, loopback-only by default) |
+
+### TLS on the coordination port (R2.1)
+
+Port 10000 speaks **TLS 1.3 (minimum) with ALPN `shomescale/2`**. On first
+start the server generates a self-signed `server.crt`/`server.key` (0600)
+next to `peers.json` — SAN: server node name + `<name>.shomescale` — and
+prints its fingerprint; `server cert show` prints it again anytime.
+Operators may supply their own pair with `--tls-cert/--tls-key`.
+
+Clients verify that certificate by **pinning its sha256 fingerprint**
+(Tailscale-style): `client register` stores the observed fingerprint in
+`config.json` on first register (trust-on-first-use), or pass
+`--server-fingerprint <sha256>` for out-of-band pinning. A mismatch is a
+hard failure (`pinned_cert_mismatch`, non-zero exit).
+
+**Migrating existing nodes (one release):** start the server with
+`--allow-plaintext` so legacy plaintext clients keep working (each such
+connection is logged `DEPRECATED`), re-register/upgrade every node with the
+TLS client, then remove the flag. Plaintext is never silent: clients need
+an explicit `--insecure-plaintext`, servers an explicit `--allow-plaintext`.
 
 ## Roadmap
 

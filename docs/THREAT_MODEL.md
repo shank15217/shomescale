@@ -131,11 +131,28 @@ fixed and tested (see `docs/dashboard-security.md`, `tests/test_web_security.py`
 
 ## Residual / accepted risks (explicit)
 
-* **No transport encryption (TLS) yet.** Passive sniffing reveals: register
-  responses (new peer's private key!), peer metadata, admin challenge nonces.
-  Active MitM can impersonate the *server* to a peer during register.
-  Mitigation pending: TLS or SSH-tunnel the control port; enrollment token
-  limits rogue registrations. *This is the highest-value next hardening step.*
+* **Transport encryption: TLS 1.3 with pinned server identity (R2.1).**
+  The coordination port (TCP/10000) is TLS-only by default: TLS 1.3 minimum,
+  ALPN `shomescale/2`, self-signed certificate (SAN = server node name +
+  tailnet DNS name, or operator-supplied via `--tls-cert/--tls-key`) whose
+  sha256 fingerprint the client **pins** — TOFU-on-first-register, hard
+  reject (`pinned_cert_mismatch`) on mismatch, exactly like Tailscale's
+  client-verified/pinnable coordination certificate. The auth-v1
+  challenge/response runs INSIDE TLS (defence in depth). Residuals accepted
+  for one release:
+    * `--allow-plaintext` (server) + `--insecure-plaintext` (client) keep a
+      **deprecated, per-connection-logged** plaintext hatch so the existing
+      Pis can migrate; it is removed next release. Do not run with it on.
+    * **Register responses still carry the server-minted WireGuard private
+      key** (key escrow, next bullet). TLS now protects it from passive
+      sniffing and passive-MITM; the escrow itself is retired by R2.2
+      (client-generated keys). Every delivery emits an `AUDIT register
+      privkey-delivered` event, flagged when it went over deprecated
+      plaintext.
+    * Pinning is TOFU on first register: an attacker who already holds a
+      MITM position at the *first* registration can still substitute a
+      certificate. Out-of-band pinning (`--server-fingerprint`, printed by
+      `server cert show` at startup) closes this.
 * **Server is a key escrow by design**: it can sign as any peer. Compromise of
   the server host = full mesh compromise. Hardening `keystore.json` (0600)
   and host security are the compensating controls. Client-generated keypairs

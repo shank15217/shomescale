@@ -39,6 +39,7 @@ py-modules = [
     "shared",
     "shomescale_dns",
     "shomescale_protocol",
+    "shomescale_transport",
     "shomescale_rotation",
     "shomescale_store",
     "shomescale_store_acls",

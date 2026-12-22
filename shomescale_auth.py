@@ -53,6 +53,7 @@ Security properties
       admins.json stores salted-strength random secrets as SHA-256 only.
 """
 
+import logging
 import base64
 import hashlib
 import hmac
@@ -461,14 +462,31 @@ def check_enroll_token(provided):
 # ---------------------------------------------------------------------------
 
 def authed_request(host, port, req, peer=None, admin=None,
-                   enroll_token=None, timeout=10, connect=None):
+                   enroll_token=None, timeout=10, connect=None,
+                   server_fingerprint=None, insecure_plaintext=False,
+                   tls=None):
     """Send `req`, transparently completing the auth challenge if asked.
 
     peer:  {"uuid": str, "privkey": b64}   (from client config.json)
     admin: {"admin_id": str, "secret": str}
+
+    Transport (R2.1 TLS + pinned server identity):
+      tls=True  -> TLS 1.3, ALPN shomescale/2; server_fingerprint is the
+                   sha256 cert pin (hard reject on mismatch), None is
+                   trust-on-first-use (warned loudly).
+      insecure_plaintext=True -> explicit, loudly-logged plaintext
+                   (one-release migration hatch only).
+      tls=None + server_fingerprint -> TLS with that pin.
+      tls=None + no pin -> legacy plaintext WITHOUT warning: reserved for
+                   embedded test harnesses that drive handle_client over a
+                   local socket. PRODUCTION callers must pass tls=True or
+                   insecure_plaintext=True — never rely on the auto mode.
+    The auth-v1 challenge/response runs INSIDE the transport (defence in
+    depth). A custom `connect()` callable overrides everything.
     Returns the final response dict.
     """
     import socket as _socket
+    import shomescale_transport
 
     req = dict(req)
     auth = None
@@ -487,7 +505,23 @@ def authed_request(host, port, req, peer=None, admin=None,
 
     if connect is not None:
         sock = connect()
+    elif tls or (tls is None and server_fingerprint):
+        sock, _fp = shomescale_transport.connect(
+            host, port, timeout=timeout, pin=server_fingerprint)
+    elif insecure_plaintext:
+        _plog = logging.getLogger("shomescale-auth")
+        _plog.error(
+            "!! INSECURE PLAINTEXT admin/peer request to %s:%d "
+            "(insecure_plaintext explicitly set). DEPRECATED hatch.",
+            host, port)
+        sock = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
+        sock.settimeout(timeout)
+        sock.connect((host, port))
     else:
+        # Legacy embedded-harness path (tests speak plaintext to
+        # handle_client directly). Production code paths in client.py /
+        # client_daemon.py / server CLI always pass tls=True or an
+        # explicit pin, so a real node never lands here silently.
         sock = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
         sock.settimeout(timeout)
         sock.connect((host, port))

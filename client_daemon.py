@@ -42,16 +42,42 @@ def load_config(config_file):
             return json.load(f)
     return None
 
+# R2.1 TLS transport options for the daemon: populated from config.json by
+# run() at daemon start; every send_request inherits them. An EMPTY dict
+# means the legacy plaintext harness mode used by embedded unit tests —
+# production daemons always go through run(), which sets these explicitly
+# (tls=True unless config.server_plaintext opted into the hatch).
+_TLS_OPTS: "dict[str, object]" = {}
+
+
+def _transport_from_config(config):
+    """Derive R2.1 transport kwargs from config.json (pin / plaintext)."""
+    global _TLS_OPTS
+    insecure = bool((config or {}).get("server_plaintext"))
+    _TLS_OPTS = {
+        "server_fingerprint": (config or {}).get("server_fingerprint"),
+        "insecure_plaintext": insecure,
+        "tls": not insecure,
+    }
+    if not (config or {}).get("server_fingerprint") and not insecure:
+        logger.warning(
+            "Server certificate is NOT pinned (TOFU). Re-register with "
+            "--server-fingerprint or copy server.crt's sha256 into "
+            "config.json['server_fingerprint'] to pin server identity.")
+    return _TLS_OPTS
+
+
 def send_request(server_host, server_port, req, timeout=10, peer_auth=None):
     """Send a JSON request to the server, transparently authenticating.
 
     peer_auth: {"uuid": ..., "privkey": ...} - proves possession of our
     WireGuard private key (shomescale-auth-v1 wg-keyproof). The key itself
-    is never sent.
+    is never sent. Transport: TLS 1.3 with pinned server identity per
+    _TLS_OPTS (R2.1).
     """
     from shomescale_auth import authed_request
     return authed_request(server_host, server_port, req,
-                          peer=peer_auth, timeout=timeout)
+                          peer=peer_auth, timeout=timeout, **_TLS_OPTS)
 
 def fetch_my_keys(server_host, server_port, node_id, peer_auth=None):
     """Fetch current keypair from server. Updates config if server gen is newer.
@@ -109,6 +135,22 @@ def _persist_config(config, config_file):
 
 
 def run(config, config_file, server_host=None, server_port=None):
+    """Public entry: scope the R2.1 transport policy to this run().
+
+    _TLS_OPTS is process-global so that every helper in the daemon loop
+    inherits the pin/plaintext policy; scoping it to run()'s lifetime (and
+    resetting to the legacy-harness default on exit) keeps embedded tests
+    that call fetch_my_keys/send_request directly unaffected by a
+    previously-executed run().
+    """
+    try:
+        return _run_daemon(config, config_file, server_host, server_port)
+    finally:
+        global _TLS_OPTS
+        _TLS_OPTS = {}
+
+
+def _run_daemon(config, config_file, server_host=None, server_port=None):
     """Main daemon: heartbeat + peer sync + DNS + key rotation, with HA.
 
     HA behaviour (design §4.6.3–4.6.5):
@@ -122,6 +164,9 @@ def run(config, config_file, server_host=None, server_port=None):
         *.shomescale resolution.
     Identifies to server via UUID for collision-proof tracking.
     """
+    # R2.1: transport policy (TLS + pin, or the explicit plaintext hatch)
+    # comes from config.json and applies to every request this daemon makes.
+    _transport_from_config(config)
     ensure_wg()
 
     signal.signal(signal.SIGTERM, _signal_handler)
