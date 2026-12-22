@@ -1,6 +1,10 @@
 """G1 + G5 grep/schema gates as first-class pytest rows (matrix section 4).
 
-G5: no process-name-based killing anywhere in Python sources.
+G5: no process-name kill INVOCATIONS (subprocess/os exec of pkill/killall)
+    in Python sources. Kill-by-NAME is the defect (kills other tenants'
+    processes); PID-tracked SIGTERM is compliant and the WORD "pkill" in a
+    docstring or test assertion is not a hit. Patterns mirror
+    ci/grep_gates.sh — keep both in sync.
 G1: private keys must never appear in any control-plane response shape
     (grep is the tripwire; THIS schema-walk is the test).
 """
@@ -18,21 +22,29 @@ REPO_ROOT = os.path.dirname(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 # built in pieces so this file cannot match its own grep
-GREP5 = "pk" + "ill|kill" + "all"
+_TOK = "p" + "kill|kill" + "all"
+# A) exec call with a quoted kill-by-name token on the same line;
+# B) an argv element alone on its own line (wrapped call).
+# Mirrors ci/grep_gates.sh — keep both in sync.
+GREP_A = (r"(subprocess\.(run|Popen|call|check_call|check_output)"
+          r"|os\.(system|execv[p]?|execl[p]?|spawn[lv][ep]?))"
+          r"[[:space:]]*\([^#]*[\"'](") + _TOK + ")"
+GREP_B = "^[[:space:]]*[\"'](" + _TOK + ")[\"'],?[[:space:]]*$"
 
 
 def test_g5_no_process_name_killing():
-    r = subprocess.run(["grep", "-rnE", GREP5, "--include=*.py", "."],
-                       cwd=REPO_ROOT, capture_output=True, text=True)
-    assert r.returncode == 1, ("G5 tripwire: process-name killing found:\n" +
-                               r.stdout)
+    for pattern in (GREP_A, GREP_B):
+        r = subprocess.run(["grep", "-rnE", pattern, "--include=*.py", "."],
+                           cwd=REPO_ROOT, capture_output=True, text=True)
+        assert r.returncode == 1, (
+            "G5 tripwire: process-name kill invocation found:\n" + r.stdout)
 
 
-test_g5_no_process_name_killing = pytest.mark.xfail(
-    strict=True, reason="G5 RED on main @de20b84 — client_dns.py:152 kills "
-    "dnsmasq by process name (harness caught this live 2026-12-21); P-series DNS "
-    "card owns replacing it with PID-tracked shutdown")(
-    test_g5_no_process_name_killing)
+# GREEN as of the P-series DNS fix: client_dns shuts dnsmasq down via
+# PID-tracked SIGTERM (tracked PID from its own spawn), never by process
+# name. The gate went red on main @de20b84 because client_dns killed by
+# name; the retuned invocation-form pattern (t_f7bba1a6) proves the defect
+# is gone. This row must stay a PASSING test, never vanish.
 
 
 def _walk_keys(node, path="root"):

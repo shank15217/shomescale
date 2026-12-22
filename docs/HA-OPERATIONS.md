@@ -94,6 +94,17 @@ python3 shomescale_migrate.py --peers peers.json [--keystore keystore.json] \
   mesh-wide outage; do not run it against production meshes.
 - Heartbeats (`hello`) deliberately do **not** bump the epoch: liveness
   churn must not refetch the world.
+- **Degraded start is permanent until RESTART for DNS + dashboard.**
+  `start_server` hands `api.get_store()` to the DNS server and the web
+  dashboard **at startup**. If the store is down at that moment (or the
+  front was started with `--read-only`), both receive `store=None` and
+  stay dead for the life of the process — the 5 s reconnect probe heals
+  the *coordinator front* (API actions adopt the store and adopt the
+  store's epoch), but it does **not** re-bind DNS or the dashboard.
+  Operating rule: **start the store before the front; if a front started
+  degraded, restart the front after the store heals** — do not assume
+  `store RECONNECTED` in the log means DNS/dashboard came back.
+  (Observer is correctly store-conditional at startup, same caveat.)
 - **Monitoring:** grep fronts' logs for `store RECONNECTED` (epoch
   adoption), `STALE` / `stale_epoch` on clients (someone served an old
   view), and 409 `pool_exhausted` (address space planning).

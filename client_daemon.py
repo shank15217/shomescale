@@ -298,6 +298,17 @@ def run(config, config_file, server_host=None, server_port=None):
                         "nat_type=unknown (observed-direct stays off)")
         beacon_endpoint = (config.get("beacon_endpoint")
                            or client_nat.beacon_endpoint_for(server_host))
+        # Config trust boundary: an operator typo (or worse) in
+        # beacon_endpoint must never reach wg0.conf raw. Refuse + log and
+        # fall back to the derived server endpoint.
+        canon_beacon = client_nat.canonical_beacon_endpoint(beacon_endpoint)
+        if canon_beacon is None:
+            logger.warning("Ignoring non-canonical beacon_endpoint %r in "
+                           "config; falling back to %s", beacon_endpoint,
+                           client_nat.beacon_endpoint_for(server_host))
+            canon_beacon = client_nat.canonical_beacon_endpoint(
+                client_nat.beacon_endpoint_for(server_host))
+        beacon_endpoint = canon_beacon
         nat_mgr = PathManager(interface=shared.WG_INTERFACE)
 
     while not _stop_requested:

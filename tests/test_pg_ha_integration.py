@@ -331,3 +331,34 @@ def test_admin_revoke_denied_without_scope_or_credentials(clean_pg_dsn,
         assert hello["status"] == "ok"
     finally:
         srv.stop()
+# -- _peer_rows positional reads (t_f7bba1a6 regression) ---------------------
+
+def test_pg_dns_records_and_topology_use_internal_ip(clean_pg_dsn):
+    """REGRESSION (t_f7bba1a6 / operator fold-in): get_dns_records and
+    get_topology read _peer_rows positionally. The old code read column 5
+    (registered_at) as internal_ip, so DNS names mapped to registration
+    TIMESTAMPS and topology nodes carried timestamps instead of IPs.
+    Must stay: internal_ip is _peer_rows column 9."""
+    from shomescale_store_pg import PgStore
+    store = PgStore(clean_pg_dsn)
+    ok, a = store.register("dns-a", "pk-a", "203.0.113.1:51820")
+    assert ok and a.get("internal_ip"), a
+    ok, b = store.register("dns-b", "pk-b", "203.0.113.2:51820")
+    assert ok and b.get("internal_ip"), b
+
+    recs = store.get_dns_records()
+    for resp in (a, b):
+        want = resp["internal_ip"]
+        assert recs.get(resp["name"].lower()) == want, \
+            "DNS name -> %r (want %s)" % (recs.get(resp["name"].lower()), want)
+        assert recs.get(str(resp["uuid"])[:8]) == want
+    assert all(isinstance(v, str) and v.count(".") == 3
+               for v in recs.values()), \
+        "DNS record value is not an IP string: %r" % (recs,)
+
+    topo = store.get_topology()
+    byname = {n["name"]: n for n in topo["nodes"]}
+    assert byname["dns-a"]["internal_ip"] == a["internal_ip"]
+    assert byname["dns-b"]["internal_ip"] == b["internal_ip"]
+    assert isinstance(byname["dns-a"]["internal_ip"], str)
+    assert byname["dns-a"]["online"] is True

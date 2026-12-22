@@ -320,3 +320,20 @@ class TestServerS4Actions:
         assert self.srv.store.peers[uid]["nat_type"] == "eim"
         assert self.srv.store.peers[uid]["observed_candidate"] == \
             "71.5.5.5:45000"
+
+    def test_hello_observed_candidate_validated(self):
+        # observed_candidate is informational but must never store raw
+        # client input: non-canonical values are dropped (hello still ok),
+        # canonical values are stored CANONICALISED (t_f7bba1a6/F-4).
+        uid, priv = self._register("node-a")
+        r = self._peer({"action": "hello",
+                        "observed_udp_endpoint": "x:1\nEndpoint = evil"},
+                       uid, priv)
+        assert r["status"] == "ok"
+        assert "observed_candidate" not in self.srv.store.peers[uid]
+        r = self._peer({"action": "hello", "nat_type": "eim",
+                        "observed_udp_endpoint": "71.5.5.5:45000"},
+                       uid, priv)
+        assert r["status"] == "ok"
+        assert self.srv.store.peers[uid]["observed_candidate"] == \
+            "71.5.5.5:45000"

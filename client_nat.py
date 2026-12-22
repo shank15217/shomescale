@@ -25,8 +25,11 @@ import base64
 import hashlib
 import logging
 import os
+import re
 import socket
 import struct
+
+import shared
 
 logger = logging.getLogger("shomescale-nat")
 
@@ -53,6 +56,32 @@ OBSERVED_TTL = 100.0
 def beacon_endpoint_for(server_host, port=BEACON_PORT):
     """Render the beacon Endpoint value for a client config."""
     return "%s:%d" % (server_host, port)
+
+
+# Beacon Endpoint accepts IPv4:port OR a strict hostname:port (wg-quick
+# resolves hostnames, and relays are commonly named). Nothing else: any
+# character that could forge an extra wg-quick line (CR/LF/NUL, quotes,
+# spaces, shell metacharacters) is refused.
+_BEACON_HOSTNAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,253}$")
+
+
+def canonical_beacon_endpoint(value):
+    """Canonicalise a beacon Endpoint, or None if it cannot be safe.
+
+    IPv4:port goes through shared.canonical_ipv4_endpoint (same strict
+    parse as every other endpoint field); hostname:port is accepted only
+    in the strict charset above. Used at BOTH the config trust boundary
+    (client_daemon) and conf emission (client_wireguard.beacon_conf).
+    """
+    canon = shared.canonical_ipv4_endpoint(value)
+    if canon is not None:
+        return canon
+    if isinstance(value, str):
+        host, sep, port_text = value.rpartition(":")
+        port = shared.validate_port(port_text) if sep else None
+        if port is not None and _BEACON_HOSTNAME_RE.match(host):
+            return "%s:%d" % (host, port)
+    return None
 
 
 # ---------------------------------------------------------------------------

@@ -845,10 +845,15 @@ class PgStore:
             self._connect()
             rows = self._peer_rows(online_only=True)
         records = {}
-        for (uid, name, *_rest) in rows:
-            if _rest[10]:  # revoked column (row position 12 => _rest[10])
-                continue   # DNS stops resolving revoked peers (JSON parity)
-            ip = _rest[5]  # internal_ip column position in _peer_rows
+        for row in rows:
+            # _peer_rows column order: peer_uuid, name, pubkey, endpoint,
+            # local_endpoint, online, last_hello, registered_at, meta,
+            # internal_ip, k.pubkey, k.key_generation, revoked -> 9/12.
+            # (The old `*_rest` read of index 5 grabbed registered_at —
+            # DNS records mapped names to timestamps. t_f7bba1a6.)
+            if row[12]:  # revoked column (F-2): DNS stops resolving
+                continue  # revoked peers (JSON parity)
+            uid, name, ip = row[0], row[1], row[9]
             if ip:
                 records[name.lower()] = ip
                 records[str(uid)[:8]] = ip
@@ -1000,9 +1005,12 @@ class PgStore:
             self._connect()
             rows = self._peer_rows()
         nodes, names = [], []
-        for (uid, name, *_r) in rows:
+        for row in rows:
+            # Same _peer_rows column order as get_dns_records:
+            # internal_ip is index 9, NOT 5 (registered_at). t_f7bba1a6.
+            uid, name, ip = row[0], row[1], row[9]
             nodes.append({"name": name, "uuid": str(uid),
-                          "internal_ip": _r[5], "online": bool(_r[3]),
+                          "internal_ip": ip, "online": bool(row[5]),
                           "_k": str(uid)})
             names.append(name)
         edges = []

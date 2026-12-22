@@ -448,7 +448,17 @@ class PeersStore(RoutesStoreMixin):
                     logger.warning("Ignoring unknown nat_type %r from %s",
                                    nat_type, name_or_uuid)
             if observed_udp_endpoint is not None:
-                self.peers[uid]["observed_candidate"] = observed_udp_endpoint
+                # S4 informational field: validated like every other
+                # client-supplied endpoint (fail-soft: ignored, never
+                # stored raw — a future consumer must not inherit
+                # unvalidated client input).
+                canon = shared.canonical_ipv4_endpoint(observed_udp_endpoint)
+                if canon is None:
+                    logger.warning(
+                        "Ignoring non-canonical observed_udp_endpoint %r "
+                        "from %s", observed_udp_endpoint, name_or_uuid)
+                else:
+                    self.peers[uid]["observed_candidate"] = canon
             self.peers[uid]["last_hello"] = time.time()
             self.peers[uid]["online"] = True
             self._save_unlocked()
