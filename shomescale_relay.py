@@ -193,7 +193,7 @@ def _recv_exactly(sock, n):
             # OSError subclass; this clause must precede the OSError arm.)
             raise
         except (ConnectionError, ssl.SSLError, OSError):
-            raise _ConnClosed()
+            raise _ConnClosed() from None
         if not chunk:
             raise _ConnClosed()
         buf += chunk
@@ -785,7 +785,7 @@ class RelayServer:
             try:
                 chunk = sock.recv(1)
             except OSError:
-                raise _ConnClosed()
+                raise _ConnClosed() from None
             if not chunk:
                 raise _ConnClosed()
             buf += chunk
@@ -847,7 +847,7 @@ class RelayServer:
                     continue
                 try:
                     ftype, payload = read_frame(conn.sock)
-                except FrameTooLargeError as e:
+                except FrameTooLargeError:
                     # THE bounded-length guarantee: rejected from the header,
                     # nothing allocated, connection terminated.
                     self.stats["frame_too_large"] += 1
@@ -1030,7 +1030,6 @@ class RelayClient:
             raw = ctx.wrap_socket(raw, server_hostname=self.host)
             if self.pin_spki_sha256:
                 der = raw.getpeercert("der")
-                import hashlib
                 digest = "sha256/" + _spki_b64pin(der)
                 if digest != self.pin_spki_sha256:
                     raw.close()
@@ -1245,6 +1244,16 @@ class RelayClient:
     def close(self):
         self.client_closed = True
         self.connected.clear()
+        try:
+            if self.sock:
+                # Send FIN BEFORE close(): our reader thread is parked in
+                # recv(), and CPython defers the fd close of a socket with
+                # a concurrent operation — without this shutdown the relay
+                # would not observe the disconnect (PeerGone) until the
+                # recv timeout expires.
+                self.sock.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
         try:
             if self.sock:
                 self.sock.close()

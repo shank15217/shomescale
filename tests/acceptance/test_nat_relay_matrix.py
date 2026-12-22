@@ -77,7 +77,12 @@ D11 = ("relay allocation binds (client_key, peer_key, alloc_id) with a "
 
 
 @pytest.mark.acceptance(id="NAT-01")
-@pytest.mark.xfail(strict=True, reason="RED NAT-01 (G9/S5a): " + D11)
+# FLIPPED (S5a t_2220767b): XPASS on feat/s5a-relay-map-and-derp-relay —
+# shomescale_relay enforces D11 (pair-bound allocation + two-sided
+# challenge, registered-destination table, per-source ServerInfo token
+# bucket, PEER_QUEUE_BOUND). Marker removed per merge-bar instruction
+# (t_8cf58e0d comment 2026-12-21); evidence: tests/test_relay_s5a.py
+# TestFramedRelay + targeted matrix run in the F1 commit message.
 @pytest.mark.parametrize("case", [
     "unregistered_allocation_refused",
     "unregistered_destination_refused",
@@ -232,9 +237,12 @@ D12 = "R1 §4 D12 failure table: relay-node down -> next node in region; " \
       "region down -> next region; Restarting frame drains with reconnect " \
       "budget; PeerGone removes the reverse path"
 
+# FLIPPED (S5a t_8cf58e0d run-3 / t_2220767b): all four NAT-05 rows XPASS
+# via shomescale_relaymap HomeNode + shomescale_relay Restarting/PeerGone;
+# evidence in tests/test_relay_s5a.py (TestFramedRelay, TestHomeSelection).
+
 
 @pytest.mark.acceptance(id="NAT-05")
-@pytest.mark.xfail(strict=True, reason="RED NAT-05 (S5a): " + D12)
 def test_nat05_relay_node_death_region_failover():
     mod = _req(RELAY_MODULES + RELAYMAP_MODULES, "NAT-05", "S5a t_8cf58e0d", D12)
     home = mod.HomeNode(nodes=["node-1", "node-2"], region="r-a")
@@ -244,7 +252,6 @@ def test_nat05_relay_node_death_region_failover():
 
 
 @pytest.mark.acceptance(id="NAT-05")
-@pytest.mark.xfail(strict=True, reason="RED NAT-05 (S5a): " + D12)
 def test_nat05_region_death_next_region():
     mod = _req(RELAY_MODULES + RELAYMAP_MODULES, "NAT-05", "S5a t_8cf58e0d", D12)
     home = mod.HomeNode(regions=[("r-a", ["n1"]), ("r-b", ["n2"])])
@@ -253,7 +260,6 @@ def test_nat05_region_death_next_region():
 
 
 @pytest.mark.acceptance(id="NAT-05")
-@pytest.mark.xfail(strict=True, reason="RED NAT-05 (S5a): " + D12)
 def test_nat05_restarting_frame_drains_with_budget():
     mod = _req(RELAY_MODULES, "NAT-05", "S5a t_8cf58e0d", D12)
     frames = _frame_types(mod)
@@ -270,7 +276,6 @@ def test_nat05_restarting_frame_drains_with_budget():
 
 
 @pytest.mark.acceptance(id="NAT-05")
-@pytest.mark.xfail(strict=True, reason="RED NAT-05 (S5a): " + D12)
 def test_nat05_peer_gone_removes_reverse_path():
     mod = _req(RELAY_MODULES, "NAT-05", "S5a t_8cf58e0d", D12)
     frames = _frame_types(mod)
@@ -478,9 +483,12 @@ RELAYMAP_SPEC = ("R1 D3: region -> ordered [node] with pinned IPv4+IPv6, "
                  "on change; CACHED on disk; usable across restart with the "
                  "control plane DOWN; per-peer home region in the netmap")
 
+# FLIPPED (S5a t_8cf58e0d run-3 / t_2220767b): both NAT-09 rows XPASS via
+# shomescale_relaymap field set + disk cache; evidence in
+# tests/test_relay_s5a.py (TestRelayMapSchema, TestControlPlaneRelayMap).
+
 
 @pytest.mark.acceptance(id="NAT-09")
-@pytest.mark.xfail(strict=True, reason="RED NAT-09 (S5a): " + RELAYMAP_SPEC)
 def test_nat09_relay_map_field_set(tmp_path):
     mod = _req(RELAYMAP_MODULES + RELAY_MODULES, "NAT-09", "S5a t_8cf58e0d",
                RELAYMAP_SPEC)
@@ -495,7 +503,6 @@ def test_nat09_relay_map_field_set(tmp_path):
 
 
 @pytest.mark.acceptance(id="NAT-09")
-@pytest.mark.xfail(strict=True, reason="RED NAT-09 (S5a): " + RELAYMAP_SPEC)
 def test_nat09_cache_survives_restart_without_control_plane(tmp_path):
     mod = _req(RELAYMAP_MODULES + RELAY_MODULES, "NAT-09", "S5a t_8cf58e0d",
                RELAYMAP_SPEC)

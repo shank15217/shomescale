@@ -27,7 +27,10 @@ import shomescale_auth as auth
 import server as server_mod
 from tests.test_auth import ServerHarness, fake_generate_keypair
 
-PEER_ONLY = ("hello", "get_peers", "get_keys", "report_path")
+PEER_ONLY = ("hello", "get_peers", "get_keys", "report_path",
+             # S5a AC5 (t_8cf58e0d): control-plane relay map distribution;
+             # both ride the wg-keyproof peer gate (auth.PEER_ACTIONS).
+             "get_relay_map", "report_home_region")
 ADMIN_ONLY = ("rotate_keys", "reload_acls", "get_status", "revoke", "unrevoke",
               "approve_route", "revoke_route", "list_routes")
 ALL_PRIVILEGED = PEER_ONLY + ADMIN_ONLY
@@ -41,6 +44,10 @@ def _extra(action, uuid):
         return {"uuid": uuid}
     if action in ("revoke", "unrevoke"):
         return {"peer": "someone"}
+    if action == "report_home_region":
+        # S5a: 900 exists and is selectable in the default relay map the
+        # base installs (see setUp).
+        return {"region_id": 900}
     return {}
 
 
@@ -56,6 +63,12 @@ class SweepTestBase(unittest.TestCase):
         os.environ.pop(auth.ENROLL_TOKEN_ENV, None)
         self.srv = ServerHarness()
         self.addCleanup(self.srv.stop)
+        # S5a AC5: the relay-map peer actions need a map on the control
+        # plane for their positive controls (negative sweeps never reach
+        # dispatch anyway).
+        import shomescale_relaymap as relaymap
+        server_mod.set_relay_map(relaymap.default_relay_map())
+        self.addCleanup(server_mod.set_relay_map, None)
         # Full-scope admin: positive control only.
         self.ops_id, self.ops_secret = self.srv.admins.create(
             "ops", list(auth.ALL_SCOPES))

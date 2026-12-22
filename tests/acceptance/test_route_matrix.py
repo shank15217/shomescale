@@ -100,11 +100,10 @@ def test_rt01_identical_prefix_ha_pair_accepted(tmp_path):
 # --------------------------------------------------------------------------
 
 @pytest.mark.acceptance(id="RT-02")
-@pytest.mark.xfail(strict=True, reason=(
-    "RED RT-02 (BRANCH @ 70e55bd): overlapping-but-NON-identical prefixes "
-    "must stay a 409 route_conflict naming BOTH nodes (T3 kept). Runs green "
-    "on the S2 branch — XPASS there means QA flips this row; RED on main/"
-    "fixtures branch until S2 merges"))
+# FLIPPED (S5a F1 t_2220767b): XPASS(strict) here is the designed flip
+# signal named in this row's own marker text ("Runs green on the S2
+# branch ... RED on main/fixtures branch until S2 merges") — S2 is merged
+# into this branch's train base, and the row is green on the branch.
 def test_rt02_nonidentical_overlap_still_conflicts(tmp_path):
     store = _store(tmp_path)
     _mk_router(store, "router-a", "192.168.77.1")
