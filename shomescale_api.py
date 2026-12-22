@@ -509,7 +509,10 @@ class WebhookDispatcher:
             self._wake.clear()
             while self._q:
                 eid, etype, data = self._q.pop(0)
-                self._deliver(eid, etype, data)
+                try:
+                    self._deliver(eid, etype, data)
+                except Exception:      # never let one event kill the loop
+                    logger.exception("webhook delivery %s crashed", eid)
 
     def _deliver(self, event_id: str, event_type: str, data: dict):
         ts = str(int(time.time()))
@@ -1164,7 +1167,10 @@ def h_webhooks_delete(req, ctx, p, principal):
 # ---------------------------------------------------------------------------
 
 def _audit_event_type(method: str, path: str) -> str:
-    seg = path[len(API_PREFIX):].strip("/").split("/")
+    # NOTE: callers pass the ROUTE path (already prefix-free, e.g. "/dns");
+    # do NOT strip API_PREFIX again or every event type degrades to ".verb"
+    # and no subscription can ever match.
+    seg = path.strip("/").split("/")
     res = seg[0] if seg and seg[0] else "api"
     if res == "oauth":
         res = "tokens"
@@ -1256,11 +1262,47 @@ def _require(principal: dict, scope: str):
         raise _forbidden_scope(scope)
 
 
+# Keys whose VALUES must never leak into audit records or webhook
+# payloads, even in request bodies (defence in depth; no mutating route
+# currently takes a secret, but /oauth/token-adjacent routes could).
+_REDACT_KEYS = frozenset({
+    "secret", "client_secret", "api_key", "apikey", "token", "access_token",
+    "refresh_token", "password", "private_key", "key",
+})
+
+
+def _redact(d, _depth: int = 0):
+    """Recursively redact secret-looking values; bound depth/width/size so
+    a hostile body can neither leak a credential nor balloon a webhook."""
+    if _depth > 4:
+        return "[truncated]"
+    if isinstance(d, dict):
+        return {str(k)[:64]: ("[redacted]" if str(k).lower() in _REDACT_KEYS
+                              else _redact(v, _depth + 1))
+                for k, v in list(d.items())[:64]}
+    if isinstance(d, list):
+        return [_redact(v, _depth + 1) for v in d[:64]]
+    if isinstance(d, str) and len(d) > 256:
+        return d[:256] + "…"
+    return d
+
+
+def _body_snapshot(req: Request) -> dict:
+    """Sanitized snapshot of the JSON request body for the audit record
+    and webhook payload. Never raises: handlers already validated on the
+    success path, but a bare DELETE may never have parsed a body."""
+    try:
+        return _redact(req.json())
+    except Exception:
+        return {}
+
+
 def _record_mutation(ctx: ApiContext, r: Route, req: Request,
                      params: dict, principal: dict, addr,
                      status: int, body: dict):
     """EXACTLY ONE audit record per authorized mutation, and one webhook
     event sharing the record's event id (G8)."""
+    snapshot = _body_snapshot(req)
     event_id = None
     try:
         record = ctx.audit.append({
@@ -1273,7 +1315,7 @@ def _record_mutation(ctx: ApiContext, r: Route, req: Request,
                       or req.path,
             "result": f"http_{status}",
             "detail": {"scopes": sorted(principal.get("scopes", ())),
-                       "path": req.path},
+                       "path": req.path, "body": snapshot},
         })
         event_id = record["event_id"]
     except Exception:
@@ -1281,7 +1323,7 @@ def _record_mutation(ctx: ApiContext, r: Route, req: Request,
     if event_id:
         etype = _audit_event_type(r.method, r.path)
         data = {"actor": principal.get("id"), "path": req.path,
-                "params": params, "result": status}
+                "params": params, "body": snapshot, "result": status}
         ctx.webhook_events_total += 1
         ctx.dispatcher.enqueue(event_id, etype, data)
 

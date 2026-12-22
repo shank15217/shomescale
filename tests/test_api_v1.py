@@ -483,6 +483,30 @@ class TestAuditCompleteness(ApiTestBase):
         after_seq = after[0]["seq"] if after else 0
         self.assertEqual(after_seq, before_seq)
 
+    def test_every_mutating_route_yields_typed_event(self):
+        # Regression: _audit_event_type once stripped API_PREFIX a SECOND
+        # time (callers pass the already-prefix-free ROUTE path), so every
+        # event type degraded to ".verb" and no subscription could match.
+        # Event types must be "<resource>.<verb>" and matchable by
+        # "<resource>.*" for EVERY mutating route.
+        seen_resources = set()
+        for r in api.ROUTES:
+            if not r.mutating:
+                continue
+            etype = api._audit_event_type(r.method, r.path)
+            res, sep, verb = etype.partition(".")
+            self.assertTrue(sep and res and verb,
+                            f"untyped event '{etype}' for "
+                            f"{r.method} {r.path}")
+            self.assertEqual(verb, r.method.lower())
+            self.assertTrue(api._event_matches(etype, res + ".*"),
+                            f"subscription '{res}.*' cannot match "
+                            f"'{etype}'")
+            seen_resources.add(res)
+        self.assertIn("dns", seen_resources)
+        self.assertIn("device", seen_resources)
+        self.assertIn("policy", seen_resources)
+
 
 class TestAuditChainIntegrity(unittest.TestCase):
 
@@ -610,6 +634,65 @@ class TestWebhooks(unittest.TestCase):
         guard = api.ReplayGuard()
         self.assertTrue(guard.accept(eid))
         self.assertFalse(guard.accept(eid))
+
+    def test_delivery_loop_survives_poisoned_event(self):
+        # Regression: one raising _deliver used to kill the dispatcher
+        # thread silently; every later event then queued forever.
+        url = f"http://127.0.0.1:{self.sink.server_address[1]}/hook"
+        s, b = self.h.call("POST", "/api/v1/webhooks",
+                           {"url": url, "events": ["dns.*"], "name": "sink"},
+                           token=self.h.master)
+        self.assertEqual(s, 201)
+        disp = self.h.ctx.dispatcher
+        orig = disp._deliver
+        attempts = []
+
+        def flaky(eid, etype, data):
+            attempts.append(eid)
+            if eid == "evt_poison_000000":
+                raise RuntimeError("simulated delivery crash")
+            return orig(eid, etype, data)
+
+        disp._deliver = flaky
+        disp.enqueue("evt_poison_000000", "dns.put", {})
+        time.sleep(0.3)                      # let the loop consume it
+        s, _ = self.h.call("PUT", "/api/v1/dns",
+                           {"nameservers": ["100.64.0.53"]},
+                           token=self.h.master)
+        self.assertEqual(s, 200)
+        mutation_eid = self.h.ctx.audit.tail(1)[0]["event_id"]
+        # _drain_for fails the test if the loop died on the poison event.
+        headers, _ = self._drain_for(mutation_eid)
+        self.assertIn("evt_poison_000000", attempts)
+        self.assertEqual(headers.get(api.EVENT_ID_HEADER), mutation_eid)
+
+    def test_payload_carries_redacted_body_snapshot(self):
+        # Webhook payload must carry the mutation's request body (so the
+        # HMAC covers WHAT changed, not just that something did) with
+        # secret-looking keys redacted; same snapshot in the audit record.
+        url = f"http://127.0.0.1:{self.sink.server_address[1]}/hook"
+        s, b = self.h.call("POST", "/api/v1/webhooks",
+                           {"url": url, "events": ["dns.*"], "name": "sink"},
+                           token=self.h.master)
+        self.assertEqual(s, 201)
+        s, _ = self.h.call("PUT", "/api/v1/dns",
+                           {"nameservers": ["100.64.0.53"],
+                            "client_secret": "supers3cr3t-not-for-payload"},
+                           token=self.h.master)
+        self.assertEqual(s, 200)
+        mutation_eid = self.h.ctx.audit.tail(1)[0]["event_id"]
+        headers, body = self._drain_for(mutation_eid)
+        self.assertTrue(api.verify_delivery(b["secret"], headers, body))
+        payload = json.loads(body)
+        self.assertEqual(payload["data"]["body"]["nameservers"],
+                         ["100.64.0.53"])
+        self.assertEqual(payload["data"]["body"]["client_secret"],
+                         "[redacted]")
+        self.assertNotIn(b"supers3cr3t", body)
+        rec = self.h.ctx.audit.tail(1)[0]
+        self.assertEqual(rec["detail"]["body"]["client_secret"],
+                         "[redacted]")
+        self.assertNotIn("supers3cr3t", json.dumps(rec))
 
     def test_sign_verify_tolerance_window(self):
         secret = "whsec_x"
