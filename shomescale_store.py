@@ -1,5 +1,25 @@
-"""shomescale server: thread-safe peers store with ACL support."""
+"""shomescale server: thread-safe peers store with ACL support.
 
+S6b: one WRITER per tailnet. Two PeersStore instances over one peers file
+are a failover pair, not a write pool: the instance that did not acquire
+the write lease runs STANDBY — it refuses every mutation and refuses to
+serve ``get_peers``/``watch_netmap`` (503 store_unavailable), never a
+stale snapshot a client might cache. Takeover is by holder-death or
+lease TTL expiry (shomescale_ha.WriterLease); the survivor RELOADS the
+authoritative files before its first write, so the allocator and both
+counters continue from on-disk truth.
+
+Two monotonic counters (S6b rename, research delta D9):
+  * ``policy_epoch`` — policy/config changes (membership, keys, ACL,
+    route approvals, revocations). Guards against POLICY regressions
+    only. Wire field name stays ``epoch`` for client compatibility.
+  * ``netmap_seq``   — every netmap change, INCLUDING endpoint roaming
+    and online/offline transitions, which produce no policy mutation.
+    A resumable ``watch_netmap(since_seq)`` stream is addressed by seq;
+    the epoch alone could never push a roam (same-epoch delta).
+"""
+
+import collections
 import ipaddress
 import json
 import logging
@@ -9,6 +29,7 @@ import time
 import uuid
 
 import shared
+from shomescale_ha import StoreUnavailable, WriterLease
 from shomescale_store_acls import AclEngine
 from shomescale_rotation import KeyEngine
 from shomescale_routes import RoutesStoreMixin
@@ -17,6 +38,29 @@ import client_nat
 logger = logging.getLogger("shomescale-store")
 
 EPOCH_FILE_SUFFIX = ".epoch.json"
+SEQ_FILE_SUFFIX = ".seq.json"
+
+# How many recent netmap frames one watch window retains. A reconnecting
+# client whose since_seq is inside the window resumes with a DELTA;
+# older cursors fall back to the full map.
+NETMAP_WINDOW = 64
+
+
+def _standby_refusal(action):
+    """Uniform (False, payload) refusal for a mutation without the lease.
+
+    Names the lease explicitly: an operator reading the wire error must
+    see WHY the write was refused and that it is a failover posture, not
+    a data problem.
+    """
+    return False, {
+        "status": "error",
+        "code": 503,
+        "msg": "store_unavailable (standby: this instance does not hold "
+               "the tailnet writer lease)",
+        "reason": "writer_lease_unconfirmed",
+        "action": action,
+    }
 
 
 class PeersStore(RoutesStoreMixin):
@@ -24,11 +68,14 @@ class PeersStore(RoutesStoreMixin):
 
     Keys are uuid4 strings. Human names are display names only.
 
-    S6: carries a monotonic ``config_epoch`` persisted alongside
-    peers.json. Mutations that change peer *configuration* (register,
-    key rotation, route approvals) bump it; ``get_peers_with_epoch``
-    ships the pair so clients can refuse stale payloads (design §4.6.3).
-    Single-node only — HA requires PgStore (shared linearizable store).
+    Carries the two monotonic counters (see module docstring) persisted
+    in sidecar files. Mutations that change peer *configuration*
+    (register, key rotation, route approvals, revocations) bump BOTH;
+    netmap-visible changes that are not policy changes (endpoint roam,
+    online/offline) bump ``netmap_seq`` only. ``get_peers_with_epoch``
+    ships the policy epoch so clients can refuse stale payloads
+    (§4.6.3); ``watch_netmap(since_seq)`` ships the seq for resumable
+    delivery (S6b D9).
 
     Revocation model:
     - The keystore (shomescale_rotation.KeyEngine) is the revocation
@@ -42,17 +89,28 @@ class PeersStore(RoutesStoreMixin):
     Route advertisement/approval behaviour comes from RoutesStoreMixin (S2).
     """
 
-    def __init__(self, peers_file, acls_file=None):
+    def __init__(self, peers_file, acls_file=None, reserved=None,
+                 lease_ttl=None):
         self.peers_file = peers_file
         base_dir = os.path.dirname(os.path.abspath(peers_file))
         self.lock = threading.Lock()
         self.peers = {}
         self.name_index = {}
         self.ip_counter = 1
-        self.epoch = 0
+        self.policy_epoch = 0
+        self.netmap_seq = 0
         self.start_time = time.time()
         self.acls = AclEngine(acls_file)
         self.keys = KeyEngine(base_dir)
+
+        # ADR-0014 reserved-address register (DATA, not code): every
+        # entry is skipped by the allocator, unconditionally. Default =
+        # the shared register (first entry: the P4 stub resolver);
+        # deployments may EXTEND it via ``reserved=``.
+        base_reserved = set(shared.RESERVED_MESH_IPS)
+        if reserved:
+            base_reserved |= {str(a) for a in reserved}
+        self.reserved_ips = frozenset(base_reserved)
 
         # Validated internal-IP pool derived from shared constants.
         self._net = ipaddress.ip_network(
@@ -63,28 +121,283 @@ class PeersStore(RoutesStoreMixin):
         self._min_octet = int(str(_hosts[0]).rsplit(".", 1)[1])
         self._max_octet = int(str(_hosts[-1]).rsplit(".", 1)[1])
 
-        # Single config epoch (RoutesStoreMixin sidecar file, S2 §4.2 /
+        # Single policy epoch (RoutesStoreMixin sidecar file, S2 §4.2 /
         # S6 §4.6.3 — one counter for routes AND peer-config changes).
-        # The legacy S6 JSON sidecar (peers.json.epoch.json) is only read
+        # The legacy JSON sidecar (peers.json.epoch.json) is only read
         # by shomescale_migrate as a floor when importing into PgStore.
         self.epoch_file = peers_file + EPOCH_FILE_SUFFIX
-        self._load_epoch()
-        self._load()
+        self._seq_file = peers_file + SEQ_FILE_SUFFIX
 
-    # -- epoch ------------------------------------------------------------
+        # S6b: resumable netmap stream state (in-RAM window; the seq
+        # counter itself is persisted, a restart forces a full map).
+        self._netmap_window = collections.deque(maxlen=NETMAP_WINDOW)
+        self._seq_cv = threading.Condition()
+
+        # S6b SINGLE WRITER: exactly one instance over this file may
+        # mutate. A store that cannot acquire the lease comes up STANDBY
+        # (mutations and netmap reads are refused until takeover).
+        lease_kwargs = {"name": os.path.basename(peers_file)}
+        if lease_ttl is not None:
+            lease_kwargs["ttl"] = lease_ttl
+        self.lease = WriterLease(peers_file + ".lease", **lease_kwargs)
+        acquired, reason = self.lease.acquire()
+        self.is_standby = not acquired
+        if self.is_standby:
+            logger.error(
+                "HA: PeersStore(%s) started as STANDBY — %s. A standby "
+                "serves NO mutations and NO get_peers/watch_netmap reads "
+                "(503 store_unavailable); it holds its loaded state as a "
+                "warm cache and may take over via acquire_writer_lease() "
+                "once the takeover window applies (holder PID death or "
+                "lease TTL expiry).", peers_file, reason)
+
+        self._load_epoch()
+        self._load_seq()
+        self._load()
+        with self.lock:
+            self._record_netmap_frame_unlocked()
+
+    # -- epoch / seq ---------------------------------------------------------
 
     def _bump_unlocked(self):
-        """Mutations already under self.lock bump + persist in-place."""
-        return self._bump_epoch_locked()
+        """Policy mutation under self.lock: bump epoch AND netmap seq."""
+        e = self._bump_policy_epoch_locked()
+        self._bump_seq_unlocked(record=False)
+        self._record_netmap_frame_unlocked()
+        return e
 
     def next_epoch(self):
-        """Bump the global config epoch (caller holds no lock)."""
+        """Bump the policy epoch + netmap seq (caller holds no lock)."""
         with self.lock:
             return self._bump_unlocked()
 
     def current_epoch(self):
         with self.lock:
-            return self.epoch
+            return self.policy_epoch
+
+    def current_seq(self):
+        with self.lock:
+            return self.netmap_seq
+
+    @property
+    def epoch(self):
+        """Compat alias: the policy epoch (wire field ``epoch``)."""
+        return self.policy_epoch
+
+    @property
+    def holds_write_lease(self):
+        return not self.is_standby and self.lease.held
+
+    def _load_seq(self):
+        self.netmap_seq = 0
+        try:
+            if os.path.exists(self._seq_file):
+                with open(self._seq_file) as f:
+                    self.netmap_seq = int(f.read().strip() or 0)
+        except (OSError, ValueError) as e:
+            logger.error("could not load netmap seq file: %s", e)
+
+    def _bump_seq_unlocked(self, record=True):
+        """Advance the per-tailnet netmap sequence (ANY netmap change).
+
+        Persists + notifies stream followers. Does NOT touch the policy
+        epoch: a roam is not a policy mutation (D9 — an epoch-only rule
+        would never push the new endpoint).
+        """
+        self.netmap_seq += 1
+        try:
+            tmp = self._seq_file + ".tmp"
+            with open(tmp, "w") as f:
+                f.write(str(self.netmap_seq))
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, self._seq_file)
+        except OSError as e:  # best-effort persistence; loss is loud
+            logger.error("could not persist netmap_seq: %s", e)
+        if record:
+            self._record_netmap_frame_unlocked()
+        with self._seq_cv:
+            self._seq_cv.notify_all()
+        return self.netmap_seq
+
+    def _netmap_snapshot_unlocked(self):
+        """Netmap-visible view: name -> distributed fields.
+
+        This is what watch_netmap deltas diff over — membership,
+        endpoints, key material, online state. Revoked/offline peers are
+        not in the netmap, so their transitions show up as removals.
+        """
+        snap = {}
+        for uid, info in self.peers.items():
+            if not info.get("online") or self._is_revoked_unlocked(uid):
+                continue
+            snap[info["name"]] = {
+                "name": info["name"],
+                "uuid": uid,
+                "pubkey": info.get("pubkey"),
+                "endpoint": info.get("endpoint"),
+                "local_endpoint": info.get("local_endpoint"),
+                "internal_ip": info.get("internal_ip"),
+                "observed_endpoint": info.get("observed_endpoint"),
+            }
+        return snap
+
+    def _record_netmap_frame_unlocked(self):
+        self._netmap_window.append((self.netmap_seq,
+                                    self._netmap_snapshot_unlocked()))
+
+    def watch_netmap(self, since_seq=None):
+        """Resumable netmap delivery (S6b D9).
+
+        ``since_seq=None`` -> full map. Cursor inside the retained
+        window -> delta {added, updated, removed} up to the current
+        seq. Cursor older than the window (or after a store restart,
+        when no window is retained) -> full map. Every frame carries
+        {seq, epoch, kind}; ``seq`` advances on ANY netmap change
+        (including endpoint roam at an UNCHANGED epoch), ``epoch``
+        certifies policy and guards regressions only.
+
+        A STANDBY answers StoreUnavailable: a standby-served netmap is
+        exactly the stale data clients must never cache.
+        """
+        if self.is_standby:
+            raise StoreUnavailable(
+                "standby: no writer lease — refusing watch_netmap (a "
+                "standby must never serve netmap frames clients might "
+                "cache)")
+        self._maybe_renew_lease()
+        with self.lock:
+            cur = self.netmap_seq
+            epoch = self.policy_epoch
+            frame = {"seq": cur, "epoch": epoch,
+                     "lease_confirmed": True}
+            if (since_seq is not None and self._netmap_window
+                    and since_seq >= self._netmap_window[0][0]
+                    and since_seq <= cur):
+                base = None
+                for seq_i, snap_i in self._netmap_window:
+                    if seq_i == since_seq:
+                        base = snap_i
+                if base is None:
+                    base = self._netmap_window[-1][1]  # since_seq == cur
+                current = self._netmap_window[-1][1]
+                added = [entry for name, entry in current.items()
+                         if name not in base]
+                updated = [entry for name, entry in current.items()
+                           if name in base and entry != base[name]]
+                removed = [name for name in base if name not in current]
+                frame.update({"kind": "delta", "added": added,
+                              "updated": updated, "removed": removed})
+                return frame
+            peers = [dict(entry)
+                     for entry in self._netmap_window[-1][1].values()] \
+                if self._netmap_window else []
+            if not peers:
+                peers = list(self._netmap_snapshot_unlocked().values())
+            frame.update({"kind": "full", "peers": peers})
+            return frame
+
+    def wait_for_seq_change(self, last_seq, timeout=30.0):
+        """Block until netmap_seq > last_seq (stream follower support).
+
+        Returns the new seq, or last_seq unchanged on timeout.
+        """
+        deadline = time.time() + timeout
+        while True:
+            with self._seq_cv:
+                # Deliberate direct read (no self.lock here): the bump
+                # path notifies while HOLDING self.lock, so grabbing the
+                # store lock inside the condvar would invert lock order.
+                cur = self.netmap_seq
+                if cur > last_seq:
+                    return cur
+                remaining = deadline - time.time()
+                if remaining <= 0:
+                    return cur
+                self._seq_cv.wait(timeout=min(remaining, 1.0))
+
+    def acquire_writer_lease(self, force=False):
+        """Take over the tailnet (standby -> writer), per D8.
+
+        On success the store RELOADS peers/epoch/seq from disk BEFORE
+        the takeover is advertised, so the allocator, the policy epoch
+        and the netmap seq all continue from authoritative on-disk
+        state (a standby that took over blind could regress both).
+
+        ``force=True`` is the operator/live-migration path: it fences a
+        live holder (loud ERROR log; stop the old writer first).
+        """
+        ok, reason = self.lease.acquire(force=force)
+        if ok and self.is_standby:
+            with self.lock:
+                self.reload_unlocked()
+            self.is_standby = False
+            logger.error(
+                "HA TAKEOVER COMPLETE for %s: this instance is now the "
+                "single writer (policy_epoch=%d netmap_seq=%d reloaded "
+                "from disk; %d peers). Reason: %s",
+                self.peers_file, self.policy_epoch, self.netmap_seq,
+                len(self.peers), reason)
+        return ok, reason
+
+    def release_writer_lease(self):
+        """Graceful handoff (shutdown / live migration to another front)."""
+        self.lease.release()
+
+    def _require_writer(self, action):
+        """Mutation gate. Caller must NOT hold self.lock. Returns a
+        (False, refusal) payload when this instance is a standby."""
+        if self.is_standby:
+            # Opportunistic takeover: the previous holder may have died
+            # or let the lease lapse (documented window elapsed).
+            ok, _ = self.acquire_writer_lease()
+            if not ok:
+                return _standby_refusal(action)
+        else:
+            if not self.lease.renew():
+                # FENCING LOSS: a newer holder took the lease while we were
+                # quiet (documented takeover). Demote BEFORE mutating —
+                # two writers on one stream is exactly what S6b exists to
+                # prevent, so a fenced writer refuses, not double-writes.
+                if not self.lease.held:
+                    self.is_standby = True
+                    logger.error(
+                        "HA: demoting to STANDBY before '%s': the write "
+                        "lease moved to another instance; refusing to "
+                        "mutate from a fenced writer.", action)
+                    return _standby_refusal(action)
+        return None
+
+    def _maybe_renew_lease(self):
+        """Rate-limited lease refresh on SERVED READS.
+
+        A healthy writer with no mutations (idle tailnet, or a front whose
+        writes land on heartbeats only a few seconds apart) must still
+        keep its lease fresh against the cross-host TTL fallback. Rewrite
+        at most once per ttl/3 to keep the fsync cost off the hot path.
+        """
+        if self.is_standby:
+            return
+        now = time.time()
+        if now - getattr(self, "_lease_renewed_at", 0.0) < self.lease.ttl / 3.0:
+            return
+        if self.lease.renew():
+            self._lease_renewed_at = now
+
+    def reload_unlocked(self):
+        """Re-read all authoritative sidecar files (takeover path).
+
+        Caller holds self.lock. Drops the standby's possibly-stale view
+        and re-derives the allocator cursor from on-disk truth.
+        """
+        self.peers = {}
+        self.name_index = {}
+        self.ip_counter = 1
+        self._netmap_window.clear()
+        self._load_epoch()
+        self._load_seq()
+        self._load()
+        self._record_netmap_frame_unlocked()
 
     def _load(self):
         if os.path.exists(self.peers_file):
@@ -191,12 +504,18 @@ class PeersStore(RoutesStoreMixin):
         """Allocate a unique internal IP inside the valid host range.
 
         Wraps around at the end of the pool and skips addresses still in
-        use. Returns None when the pool is exhausted (caller must reject
-        registration instead of emitting invalid/out-of-range addresses).
+        use PLUS every entry of the reserved-address register (ADR-0014
+        — data-driven, no per-address special case; the P4 stub resolver
+        100.64.0.100 is the register's first entry) and the S4 observer
+        beacon. Returns None when the pool is exhausted (caller must
+        reject registration instead of emitting invalid/out-of-range
+        addresses).
         """
         used = {info.get("internal_ip") for info in self.peers.values()}
         # S4: the observer-beacon address is never allocated.
         used.add(client_nat.BEACON_MESH_IP)
+        # ADR-0014: allocator-owned reserved register.
+        used |= self.reserved_ips
         span = self._max_octet - self._min_octet + 1
         octet = self.ip_counter
         if octet < self._min_octet or octet > self._max_octet:
@@ -244,6 +563,9 @@ class PeersStore(RoutesStoreMixin):
         heartbeats and re-registration are rejected, DNS records stop
         resolving it, and the flag persists in keystore.json + peers.json.
         """
+        ref = self._require_writer("revoke_peer")
+        if ref:
+            return ref
         with self.lock:
             uid = self._resolve_uid_unlocked(name_or_uuid)
             if uid is None:
@@ -252,7 +574,13 @@ class PeersStore(RoutesStoreMixin):
             self.peers[uid]["revoked"] = True
             self.peers[uid]["online"] = False
             self._save_unlocked()
-            logger.info("Peer revoked: %s (%s)", self.peers[uid].get("name"), uid)
+            # S6b: revocation is exactly the policy mutation the epoch
+            # exists to certify; a bump here is what makes "the
+            # revocation landed at epoch N" checkable by clients and
+            # caches (KEY-05/HA-06 contract).
+            self._bump_unlocked()
+            logger.info("Peer revoked: %s (%s) (policy_epoch=%d)",
+                        self.peers[uid].get("name"), uid, self.policy_epoch)
             return True, {
                 "status": "ok",
                 "uuid": uid,
@@ -281,6 +609,9 @@ class PeersStore(RoutesStoreMixin):
         server's keystore.json into the peer's config.json, or re-enroll
         the node via a fresh register.
         """
+        ref = self._require_writer("unrevoke_peer")
+        if ref:
+            return ref
         with self.lock:
             uid = self._resolve_uid_unlocked(name_or_uuid)
             if uid is None:
@@ -288,6 +619,8 @@ class PeersStore(RoutesStoreMixin):
             self.keys.clear_revocation(uid)
             self.peers[uid]["revoked"] = False
             self._save_unlocked()
+            # S6b: an un-revocation is a POLICY change — certify it.
+            self._bump_unlocked()
             logger.info("Revocation lifted: %s (%s)", self.peers[uid].get("name"), uid)
             return True, {
                 "status": "ok",
@@ -312,6 +645,9 @@ class PeersStore(RoutesStoreMixin):
         server trust boundary): these strings are distributed to every peer
         and rendered into wg0.conf, so a newline would be root code execution
         via wg-quick PreUp/PreDown. Non-canonical values are refused.
+
+        S6b: registration is a WRITE — a standby without the writer lease
+        refuses with 503 naming the lease, and never touches the file.
         """
         endpoint = shared.canonical_ipv4_endpoint(endpoint)
         if endpoint is None:
@@ -322,6 +658,9 @@ class PeersStore(RoutesStoreMixin):
             if local_endpoint is None:
                 return False, {"status": "error",
                                "msg": "local_endpoint must be IPv4:port"}
+        ref = self._require_writer("register")
+        if ref:
+            return ref
         with self.lock:
             existing_uid = self.name_index.get(name)
             if existing_uid is not None and self._is_revoked_unlocked(existing_uid):
@@ -364,7 +703,11 @@ class PeersStore(RoutesStoreMixin):
             "internal_ip": internal_ip,
             "uuid": node_uuid,
             "name": name,
-            "epoch": self.epoch,
+            "epoch": self.policy_epoch,
+            # S6b D9: the netmap cursor this write produced, and the
+            # lease attestation the client guard checks (HA-06).
+            "seq": self.netmap_seq,
+            "lease_confirmed": True,
         }
 
     def rotate_keys(self):
@@ -374,6 +717,9 @@ class PeersStore(RoutesStoreMixin):
         credentials and never clears the revocation flag.
         Returns list of rotated entries.
         """
+        ref = self._require_writer("rotate_keys")
+        if ref:
+            return []
         with self.lock:
             rotated = []
             for uid, info in self.peers.items():
@@ -413,6 +759,12 @@ class PeersStore(RoutesStoreMixin):
 
         Endpoint fields are refused unless strictly canonical IPv4:port
         (see register() — same wg0.conf injection defence).
+
+        S6b (D9): an endpoint ROAM is netmap-visible but NOT a policy
+        mutation — it bumps ``netmap_seq`` (so watch_netmap pushes the
+        new endpoint at an unchanged epoch) and deliberately does not
+        touch ``policy_epoch``. A heartbeat with no netmap-visible
+        change bumps nothing: liveness churn must not refetch the world.
         """
         endpoint = shared.canonical_ipv4_endpoint(endpoint)
         if endpoint is None:
@@ -423,6 +775,9 @@ class PeersStore(RoutesStoreMixin):
             if local_endpoint is None:
                 return False, {"status": "error",
                                "msg": "local_endpoint must be IPv4:port"}
+        ref = self._require_writer("hello")
+        if ref:
+            return ref
         with self.lock:
             uid = self.peers.get(name_or_uuid, {}).get("uuid")
             if uid is None:
@@ -438,20 +793,32 @@ class PeersStore(RoutesStoreMixin):
                     "uuid": uid,
                 }
 
-            self.peers[uid]["endpoint"] = endpoint
+            info = self.peers[uid]
+            netmap_changed = (
+                info.get("endpoint") != endpoint
+                or not info.get("online", False)
+            )
+            info["endpoint"] = endpoint
             if local_endpoint is not None:
-                self.peers[uid]["local_endpoint"] = local_endpoint
+                netmap_changed = netmap_changed or \
+                    info.get("local_endpoint") != local_endpoint
+                info["local_endpoint"] = local_endpoint
             if nat_type is not None:
                 if nat_type in client_nat.NAT_TYPES:
-                    self.peers[uid]["nat_type"] = nat_type
+                    info["nat_type"] = nat_type
                 else:
                     logger.warning("Ignoring unknown nat_type %r from %s",
                                    nat_type, name_or_uuid)
             if observed_udp_endpoint is not None:
-                self.peers[uid]["observed_candidate"] = observed_udp_endpoint
-            self.peers[uid]["last_hello"] = time.time()
-            self.peers[uid]["online"] = True
+                if info.get("observed_candidate") != observed_udp_endpoint:
+                    netmap_changed = True
+                info["observed_candidate"] = observed_udp_endpoint
+            info["last_hello"] = time.time()
+            info["online"] = True
             self._save_unlocked()
+            if netmap_changed:
+                # Roam / reconnect: seq advances, policy_epoch stays put.
+                self._bump_seq_unlocked()
 
         return True, {"status": "ok"}
 
@@ -459,18 +826,29 @@ class PeersStore(RoutesStoreMixin):
 
     def record_observed(self, pubkey, observed, ts=None):
         """Attribute an observer-recorded tunnel tuple to the peer holding
-        that WireGuard public key. Returns the matched uuid or None."""
+        that WireGuard public key. Returns the matched uuid or None.
+
+        A CHANGED observed tuple is netmap-visible (it is distributed to
+        peers as the aiming point): bump netmap_seq so watchers get the
+        delta. A repeated identical observation bumps nothing.
+        """
         ts = time.time() if ts is None else ts
+        ref = self._require_writer("record_observed")
+        if ref:
+            return None
         with self.lock:
             for uid, info in self.peers.items():
                 if info.get("pubkey") == pubkey:
-                    if info.get("observed_endpoint") != observed:
+                    changed = info.get("observed_endpoint") != observed
+                    if changed:
                         logger.info("observed_endpoint %s: %s -> %s",
                                     info.get("name"),
                                     info.get("observed_endpoint"), observed)
                     info["observed_endpoint"] = observed
                     info["observed_last_seen"] = ts
                     self._save_unlocked()
+                    if changed:
+                        self._bump_seq_unlocked()
                     return uid
             return None
 
@@ -478,8 +856,13 @@ class PeersStore(RoutesStoreMixin):
         """Store per-peer path states reported by a node (report_path).
 
         ``paths`` maps peer name -> {state, evidence, ...}; kept for the
-        dashboard ("why is this pair relayed?").
+        dashboard ("why is this pair relayed?"). Dashboard metadata
+        only — NOT part of the distributed netmap, so no seq bump; but
+        it is a file write, so a standby must not perform it.
         """
+        ref = self._require_writer("record_path")
+        if ref:
+            return False
         with self.lock:
             uid = self.peers.get(name_or_uuid, {}).get("uuid")
             if uid is None:
@@ -520,7 +903,24 @@ class PeersStore(RoutesStoreMixin):
                              include_self=False, all_peers=False):
         """Return (epoch, peers). The epoch certifies the peer payload
         (§4.6.3 wire contract: clients refuse payloads whose epoch is
-        below their last good epoch). Signature matches PgStore."""
+        below their last good epoch). Signature matches PgStore.
+
+        S6b single-writer rule: a STANDBY raises StoreUnavailable —
+        a replica that cannot prove it holds the write lease must answer
+        503 store_unavailable, NEVER a snapshot read a client might
+        cache (that was S6's degraded behaviour; superseded).
+        """
+        if self.is_standby:
+            # Opportunistic takeover inside the documented window: after
+            # holder death the standby serves again without a restart.
+            ok, _ = self.acquire_writer_lease()
+            if not ok:
+                raise StoreUnavailable(
+                    "standby: this instance does not hold the tailnet "
+                    "writer lease; refusing to serve get_peers (a "
+                    "standby-served peer set is stale data clients must "
+                    "not cache)")
+        self._maybe_renew_lease()
         epoch = self.current_epoch()
         return epoch, self._get_peers_impl(
             source_name, source_uuid, all_peers, include_self)
@@ -656,6 +1056,9 @@ class PeersStore(RoutesStoreMixin):
             "online": online_count,
             "offline": len(peers) - online_count,
             "revoked": sum(1 for p in peers if p["revoked"]),
+            "policy_epoch": self.policy_epoch,
+            "netmap_seq": self.netmap_seq,
+            "writer_lease": "held" if self.holds_write_lease else "standby",
             "peers": peers,
         }
 
@@ -670,7 +1073,15 @@ class PeersStore(RoutesStoreMixin):
         return records
 
     def timeout_check(self):
-        """Mark peers stale as offline; prune dead route requests."""
+        """Mark peers stale as offline; prune dead route requests.
+
+        Offline transitions are netmap-visible -> netmap_seq bump (the
+        epoch is untouched: a timeout is not a policy mutation). A
+        STANDBY skips: it must not write the shared file; the writer's
+        own checker owns this mutation.
+        """
+        if self.is_standby:
+            return
         now = time.time()
         with self.lock:
             changed = False
@@ -683,6 +1094,7 @@ class PeersStore(RoutesStoreMixin):
                     changed = True
             if changed:
                 self._save_unlocked()
+                self._bump_seq_unlocked()
         self.prune_route_requests(now=now)
 
     def reload_acls(self):

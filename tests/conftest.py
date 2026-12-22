@@ -166,7 +166,7 @@ def clean_pg_dsn(pg_dsn):
     conn = store._connect()
     cur = conn.cursor()
     cur.execute("TRUNCATE keys, approvals, ip_leases, peers CASCADE")
-    cur.execute("UPDATE meta SET config_epoch = 0 WHERE id = 1")
+    cur.execute("UPDATE meta SET policy_epoch = 0, netmap_seq = 0 WHERE id = 1")
     conn.commit()
     cur.close()
     return pg_dsn

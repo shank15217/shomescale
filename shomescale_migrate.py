@@ -13,7 +13,7 @@ Postgres-backed authoritative store:
   peers are explicitly RE-KEYED (fresh keypair, generation bumped) so the
   client fetches a real keypair on its next ``get_keys`` poll; the mesh
   re-establishes with fresh keys, no manual step.
-* The persisted JSON epoch file, if any, floors ``config_epoch``.
+* The persisted JSON epoch file, if any, floors ``policy_epoch``.
 
 Usage:
     python3 shomescale_migrate.py --peers peers.json --dsn "host=... dbname=shomescale"

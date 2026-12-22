@@ -2,7 +2,7 @@
 
 The same acceptance behaviours must hold for the legacy JSON store and
 the Postgres HA store: unique IPs under sequential registration, pool
-exhaustion as an explicit typed error, monotonic config_epoch, and
+exhaustion as an explicit typed error, monotonic policy_epoch, and
 epoch-certified get_peers.
 """
 
@@ -149,7 +149,7 @@ def test_json_pool_exhaustion_explicit_error(tmp_path):
         s.register("overflow", "pub-x", "1.1.1.1:2")
 
 
-# -- acceptance: monotonic config_epoch --------------------------------------
+# -- acceptance: monotonic policy_epoch ---------------------------------------
 
 @pytest.mark.parametrize("backend", [JSON, PG])
 def test_epoch_monotonic_across_mutations(backend, tmp_path, clean_pg_dsn):
