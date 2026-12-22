@@ -167,7 +167,9 @@ is a one-time operator procedure:
      `keystore.json` while the server is stopped.
   3. `python3 client.py start --server <SERVER_IP> --bg`
 
-See `docs/THREAT_MODEL.md` for the full model and residual risks (no TLS yet).
+See `docs/THREAT_MODEL.md` for the full model and residual risks (the
+coordination port is TLS 1.3 with pinned server identity since R2.1; the
+server-side key-escrow residual closes in R2.2).
 
 ## Testing
 
