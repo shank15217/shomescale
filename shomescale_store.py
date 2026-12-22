@@ -491,6 +491,25 @@ class PeersStore(RoutesStoreMixin):
             self._save_unlocked()
         return True
 
+    def set_home_region(self, name_or_uuid, region_id):
+        """Store the node's MEASURED home relay region (S5a, report_home_
+        region). Validation against the map (unknown / STUN-only regions)
+        is the server layer's job — the store only persists ints.
+        Returns False for an unknown node."""
+        try:
+            region_id = int(region_id)
+        except (TypeError, ValueError):
+            return False
+        with self.lock:
+            uid = self.peers.get(name_or_uuid, {}).get("uuid")
+            if uid is None:
+                uid = self.name_index.get(name_or_uuid)
+            if uid is None:
+                return False
+            self.peers[uid]["home_region"] = region_id
+            self._save_unlocked()
+        return True
+
     def get_peers(self, source_name=None, source_uuid=None,
                   all_peers=False, include_self=False):
         """Return list of online peers the requesting peer is allowed to see.
@@ -583,6 +602,8 @@ class PeersStore(RoutesStoreMixin):
                     entry["approved_routes"] = ", ".join(approved)
                 # S4: NAT classification + fresh observed tuple (beacon).
                 entry["nat_type"] = info.get("nat_type")
+                # S5a: home relay region (peers know where to reach it).
+                entry["home_region"] = info.get("home_region")
                 observed = info.get("observed_endpoint")
                 if observed and time.time() - info.get("observed_last_seen", 0) \
                         > client_nat.OBSERVED_TTL:

@@ -28,6 +28,7 @@ from shomescale_store_pg import PgStore, PoolExhaustedError
 from shomescale_dns import DNSServer
 from shomescale_web import run_web_server
 import shomescale_auth as auth
+import shomescale_relaymap as relaymap
 
 logger = logging.getLogger("shomescale-server")
 
@@ -453,6 +454,49 @@ def _auth_admin(req, addr, store, limiter, conn, admins, scope):
     return rec
 
 
+# ---------------------------------------------------------------------------
+# S5a: the relay map — CONTROL-PLANE-OWNED object (design delta D3).
+# Operators publish it as JSON (SHOMESCALE_RELAY_MAP, or set_relay_map() for
+# embedded/test use). Clients FETCH it over the authenticated channel,
+# CACHE it on disk, and keep using the stale cache while this server is
+# down — so an empty/absent map here never strands existing clients.
+# ---------------------------------------------------------------------------
+_RELAY_MAP = None
+_RELAY_MAP_LOCK = threading.Lock()
+
+
+def set_relay_map(rmap):
+    """Install the authoritative RelayMap (or None to unset). Bumps a
+    fresh map_version so fetching clients notice the change."""
+    global _RELAY_MAP
+    with _RELAY_MAP_LOCK:
+        _RELAY_MAP = rmap
+
+
+def load_relay_map(path=None):
+    """Load/validate the operator map file into the control plane."""
+    path = path or os.environ.get("SHOMESCALE_RELAY_MAP", "")
+    if not path:
+        return None
+    with open(path) as f:
+        rmap = relaymap.RelayMap.parse(f.read())
+    rmap.validate()
+    set_relay_map(rmap)
+    return rmap
+
+
+def get_relay_map_object():
+    global _RELAY_MAP
+    with _RELAY_MAP_LOCK:
+        if _RELAY_MAP is None and os.environ.get("SHOMESCALE_RELAY_MAP"):
+            try:
+                load_relay_map()
+            except (OSError, ValueError, relaymap.RelayMapError) as e:
+                logger.error("relay map load failed: %s", e)
+                return None
+        return _RELAY_MAP
+
+
 def _dispatch_peer(action, req, ident, addr, store):
     """Peer actions; identity `ident['uuid']` is AUTHENTICATED, never
     client-claimed. `grace=True` means the peer authenticated with its
@@ -522,6 +566,46 @@ def _dispatch_peer(action, req, ident, addr, store):
             return {"status": "ok", "msg": "path telemetry not stored "
                     "by this backend"}
         if store.record_path(uid, req.get("paths") or {}):
+            return {"status": "ok"}
+        return {"status": "error", "msg": "Unknown node"}
+    if action == "get_relay_map":
+        # S5a AC5: the map + THIS node's stored home region (the one it
+        # last reported, not the map's own default). No map configured is
+        # an explicit signal — clients fall back to their on-disk cache.
+        rmap = get_relay_map_object()
+        if rmap is None:
+            return {"status": "error", "code": "no_relay_map",
+                    "msg": "control plane has no relay map configured; "
+                           "use the cached map"}
+        home = None
+        if hasattr(store, "peers"):
+            with store.lock:
+                home = store.peers.get(uid, {}).get("home_region")
+        else:  # PgStore: no home-region column yet (S6b carries it)
+            get_hr = getattr(store, "get_home_region", None)
+            if get_hr is not None:
+                home = get_hr(uid)
+        return {"status": "ok", "relay_map": rmap.as_dict(),
+                "map_version": rmap.map_version, "home_region": home}
+    if action == "report_home_region":
+        # Stored per-node and redistributed in get_peers, so peers know
+        # where to REACH each other (home region = relay preference).
+        try:
+            region = int(req.get("region_id"))
+        except (TypeError, ValueError):
+            return {"status": "error", "msg": "bad region_id"}
+        rmap = get_relay_map_object()
+        if rmap is not None:
+            try:
+                rmap.check_home_region(region)  # unknown/STUN-only rejected
+            except relaymap.RelayMapError as e:
+                return {"status": "error", "msg": str(e)}
+        elif region <= 0:
+            return {"status": "error", "msg": "bad region_id"}
+        if not hasattr(store, "set_home_region"):
+            return {"status": "ok", "msg": "home region not stored "
+                    "by this backend"}
+        if store.set_home_region(uid, region):
             return {"status": "ok"}
         return {"status": "error", "msg": "Unknown node"}
     if action == "get_keys":
