@@ -69,8 +69,9 @@ def make_store(backend, tmp_path, dsn, prefix=None, netmask=None):
         p = unittest.mock.patch("shomescale_rotation.generate_keypair",
                                 new=_fake_keygen())
         p.start()
-        s = PeersStore(str(tmp_path / "peers.json"),
-                       str(tmp_path / "acls.json"))
+        # acls=None => allow-all (same as _make_json_store): a
+        # configured-but-missing acls.json fails closed (deny-all).
+        s = PeersStore(str(tmp_path / "peers.json"), None)
         _LivePatches.append(p)
         return s
     p = unittest.mock.patch("shomescale_store_pg.generate_keypair",
@@ -132,10 +133,18 @@ def test_pool_exhaustion_explicit_error(tmp_path, clean_pg_dsn):
 
 def test_json_pool_exhaustion_explicit_error(tmp_path):
     s = make_store(JSON, tmp_path, None)
-    # exhaust the /24 host pool (existing counter reaches .254 max)
+    # Exhaust the /24 host pool. Capacity is NOT assumed: S4 reserves the
+    # observer-beacon address inside the pool, so drain until the store
+    # itself signals exhaustion, then confirm it is sticky.
+    allocated = 0
     for i in range(1, 255):
-        ok, resp = s.register(f"fill-{i}", f"pub-{i}", "1.1.1.1:1")
+        try:
+            ok, resp = s.register(f"fill-{i}", f"pub-{i}", "1.1.1.1:1")
+        except PoolExhaustedError:
+            break
         assert ok, resp
+        allocated += 1
+    assert allocated == s._max_octet - s._min_octet + 1 - 1  # beacon reserved
     with pytest.raises(PoolExhaustedError):
         s.register("overflow", "pub-x", "1.1.1.1:2")
 
