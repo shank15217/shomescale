@@ -307,9 +307,9 @@ class PgStore:
         # LOCKED cannot lock a row that does not exist yet). We never let
         # the duplicate reach the wire — the loser retries and picks the
         # next free address.
-        for attempt in range(_ALLOC_RETRIES):
+        for _attempt in range(_ALLOC_RETRIES):
             with self.lock:
-                conn = self._connect()
+                self._connect()
                 try:
                     with self._begin() as cur:
                         cur.execute("SELECT 1 FROM peers WHERE name = %s",
@@ -399,7 +399,7 @@ class PgStore:
         staggered; kept for API compatibility). Returns rotated entries."""
         rotated = []
         with self.lock:
-            conn = self._connect()
+            self._connect()
             try:
                 with self._begin() as cur:
                     cur.execute(
@@ -455,7 +455,7 @@ class PgStore:
     def create_keypair(self, peer_uuid):
         privkey, pubkey = generate_keypair()
         with self.lock:
-            conn = self._connect()
+            self._connect()
             try:
                 with self._begin() as cur:
                     cur.execute(
@@ -477,7 +477,7 @@ class PgStore:
                     last_rotated_at=None, revoked=False):
         """Direct keyset (migration path)."""
         with self.lock:
-            conn = self._connect()
+            self._connect()
             try:
                 with self._begin() as cur:
                     cur.execute(
@@ -504,7 +504,7 @@ class PgStore:
         """
         privkey, pubkey = generate_keypair()
         with self.lock:
-            conn = self._connect()
+            self._connect()
             try:
                 with self._begin() as cur:
                     cur.execute(
@@ -576,7 +576,7 @@ class PgStore:
 
     def _set_revoked(self, peer_uuid, value):
         with self.lock:
-            conn = self._connect()
+            self._connect()
             try:
                 with self._begin() as cur:
                     cur.execute("UPDATE keys SET revoked=%s "
@@ -624,7 +624,7 @@ class PgStore:
             self._connect()
             rows = self._peer_rows(online_only=True)
             candidates = []
-            for (uid, name, pubkey, endpoint, local_endpoint, online,
+            for (uid, name, pubkey, endpoint, local_endpoint, _online,
                  _lh, _ra, _meta, ip, kpub, kgen) in rows:
                 uid = str(uid)
                 if not include_self:
@@ -715,7 +715,7 @@ class PgStore:
 
     def get_status(self):
         with self.lock:
-            conn = self._connect()
+            self._connect()
             rows = self._peer_rows()
             epoch = self.current_epoch()
         peers = []
@@ -770,7 +770,7 @@ class PgStore:
     def ensure_epoch(self, floor):
         """Raise config_epoch to at least ``floor`` (migration import)."""
         with self.lock:
-            conn = self._connect()
+            self._connect()
             try:
                 with self._begin() as cur:
                     cur.execute(
@@ -793,7 +793,7 @@ class PgStore:
         """
         now = time.time()
         with self.lock:
-            conn = self._connect()
+            self._connect()
             try:
                 with self._begin() as cur:
                     cur.execute(
@@ -836,7 +836,7 @@ class PgStore:
         now = time.time()
         detail = json.dumps(detail or {})
         with self.lock:
-            conn = self._connect()
+            self._connect()
             try:
                 with self._begin() as cur:
                     cur.execute(
@@ -855,7 +855,7 @@ class PgStore:
 
     def decide_approval(self, approval_id, approve):
         with self.lock:
-            conn = self._connect()
+            self._connect()
             try:
                 with self._begin() as cur:
                     cur.execute(

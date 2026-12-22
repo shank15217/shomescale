@@ -9,7 +9,6 @@ import os
 import socket
 import subprocess
 import sys
-import threading
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -51,7 +50,6 @@ class ApiServer:
 
     def __init__(self, dsn, read_only=False):
         import json
-        import select
         s = socket.socket()
         s.bind(("127.0.0.1", 0))
         self.port = s.getsockname()[1]

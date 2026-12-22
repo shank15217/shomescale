@@ -177,7 +177,7 @@ def migrate(peers_file, dsn, keystore_file=None, acls_file=None,
                 import shomescale_store_pg as _ssp
                 priv, pub = _ssp.generate_keypair()
                 store.set_keypair(uid, priv, pub, max(old_gen, 1))
-                new_pub, gen = pub, max(old_gen, 1)
+                gen = max(old_gen, 1)
             entry_report["key_generation"] = gen
             entry_report["previous_generation"] = old_gen
             entry_report["was_corrupt_backfill"] = corrupt

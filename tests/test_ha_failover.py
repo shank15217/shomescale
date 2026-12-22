@@ -4,11 +4,9 @@ import json
 import os
 import random
 
-import pytest
-
-from shomescale_ha import (EpochGuard, FailoverManager, StaleEpochError,
+from shomescale_ha import (EpochGuard, FailoverManager,
                            backoff_with_jitter, load_peer_cache,
-                           peers_digest, save_peer_cache, servers_from_config)
+                           save_peer_cache, servers_from_config)
 
 
 # -- staleness guard (acceptance: 4711 vs 4700) ------------------------------

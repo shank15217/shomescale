@@ -8,13 +8,10 @@ driver are absent so the JSON-only suite stays green anywhere.
 
 import os
 import pwd
-import random
 import shutil
-import signal
 import socket
 import subprocess
 import tempfile
-import time
 from pathlib import Path
 
 import pytest

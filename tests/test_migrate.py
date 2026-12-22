@@ -8,8 +8,6 @@ RE-KEYED, never carried over.
 import json
 import unittest.mock
 
-import pytest
-
 from shomescale_migrate import migrate, normalize_peers, is_old_format
 from shomescale_store_pg import PgStore
 
@@ -134,7 +132,7 @@ def test_migration_idempotent_second_run(tmp_path, clean_pg_dsn):
     _legacy_state(tmp_path)
     with unittest.mock.patch("shomescale_store_pg.generate_keypair",
                              new=_fake_keygen_seq()):
-        r1 = migrate(str(tmp_path / "peers.json"), clean_pg_dsn)
+        migrate(str(tmp_path / "peers.json"), clean_pg_dsn)
         store = PgStore(clean_pg_dsn)
         priv1, _, gen1 = store.get_keypair(
             "bbbbbbbb-0000-0000-0000-000000000002")

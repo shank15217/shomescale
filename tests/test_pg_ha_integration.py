@@ -11,7 +11,6 @@ Acceptance criteria exercised here (design §4.6):
 """
 
 import concurrent.futures
-import time
 
 import pytest
 
@@ -122,7 +121,6 @@ def test_leader_kill_mid_batch_no_duplicates_under_30s(clean_pg_dsn):
 # -- wire-level error contract -------------------------------------------------
 
 def test_pool_exhaustion_wire_error(clean_pg_dsn, tmp_path):
-    from shomescale_store_pg import PgStore
     # Shrink the pool by pre-leasing .1..6 in a private /29-style check:
     # easiest honest route — register the whole /24 is too slow; instead
     # drive PgStore directly with a /29 and the wire path for the error

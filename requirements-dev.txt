@@ -7,3 +7,9 @@ pytest>=7.0
 dnspython>=2.0
 ruff>=0.6
 mypy>=1.8
+# Postgres HA store family (tests/test_pg_ha_integration.py, PG half of
+# tests/test_store_backends.py, test_migrate.py) runs against a real
+# ephemeral cluster; it self-skips when this driver or Postgres
+# binaries are absent. Server runtime for --backend pg needs this too
+# (see docs/HA-OPERATIONS.md).
+psycopg[binary]>=3.1

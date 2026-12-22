@@ -241,7 +241,7 @@ def handle_client(conn, addr, api_or_store, admins=None, limiter=None,
             send_json(conn, {"status": "error", "msg": f"Missing field: {e}"})
         except Exception:
             pass
-    except Exception as e:
+    except Exception:
         logger.exception("Error handling client %s", addr)
         try:
             # Error contract §5.3: do not leak internal exception text.
@@ -748,12 +748,6 @@ def start_observer(store, ledger_host, observe_port, observer_token,
     return obs, ledger
 
 
-def start_server(host, port, bg, log_file, pid_file, peers_file, web_port, dns_port, acls_file,
-                 web_host=shared.DEFAULT_WEB_HOST,
-                 web_allow_public=False, web_token=None,
-                 observe_port=0, observer_token=None, stun_port=0):
-
-    store = PeersStore(peers_file, acls_file)
 def start_server(host, port, bg, log_file, pid_file, peers_file, web_port, dns_port, acls_file,
                  web_host=shared.DEFAULT_WEB_HOST,
                  web_allow_public=False, web_token=None,
