@@ -250,6 +250,96 @@ def run(config, config_file, server_host=None, server_port=None):
         _TLS_OPTS = {}
 
 
+# ---------------------------------------------------------------------------
+# P7 observability: /metrics endpoint, health object, snapshot files
+# ---------------------------------------------------------------------------
+
+def _state_dir(config_file):
+    return os.path.dirname(os.path.abspath(config_file)) or "."
+
+
+def _wg_transfer_snapshot(interface):
+    """{pubkey: (rx, tx)} from `wg show` — empty when wg is absent/down."""
+    import client_path
+    rc, text = client_path.default_runner(
+        ["wg", "show", interface, "transfer"])
+    if rc != 0:
+        return {}
+    return client_path.parse_transfer(text)
+
+
+def _init_observability(config, config_file):
+    """Build the P7 registries and (when configured) start /metrics.
+
+    ``metrics_port`` in config.json enables the scrape endpoint; the bind
+    is guarded to loopback or the reserved CGNAT range (G4) — a bad bind
+    disables metrics with an error, never kills the mesh. Health is
+    restored from the last snapshot so a restart does not erase an
+    active condition.
+    """
+    import shomescale_health
+    import shomescale_metrics
+    metrics = shomescale_metrics.get_default_registry()
+    health = shomescale_health.HealthRegistry()
+    state = _state_dir(config_file)
+    paths = {
+        "health": os.path.join(state, "health.json"),
+        "metrics": os.path.join(state, "metrics.prom"),
+    }
+    health.load(paths["health"])
+    port = int(config.get("metrics_port") or 0)
+    if port > 0:
+        try:
+            bind = config.get("metrics_bind", "127.0.0.1")
+            shomescale_metrics.MetricsHTTPServer(
+                metrics, host=bind, port=port).serve_in_thread()
+            logger.info("P7 /metrics listening on http://%s:%d%s",
+                        bind, port, shomescale_metrics.METRICS_PATH)
+        except ValueError as e:
+            logger.error("metrics endpoint disabled: %s", e)
+    return metrics, health, paths
+
+
+def _obs_tick(metrics, health, paths, nat_mgr, apply_state):
+    """One observability refresh: gauges, health sync, snapshot files."""
+    import shomescale_metrics
+    if is_up():
+        health.clear_code("interface_down")
+    else:
+        health.add("interface_down")
+    try:
+        transfer = _wg_transfer_snapshot(shared.WG_INTERFACE)
+        if nat_mgr is not None:
+            path_of = nat_mgr.path_labels()
+        else:
+            path_of = {pub: "direct_ipv4" for pub in transfer}
+        metrics.update_transfer(transfer, path_of)
+    except Exception as e:
+        logger.debug("wg transfer snapshot failed: %s", e)
+    peers = apply_state.get("peers")
+    if peers is not None:
+        blocked = 0
+        if nat_mgr is not None:
+            try:
+                blocked = sum(
+                    1 for s in nat_mgr.state_snapshot().values()
+                    if s.get("state") == "blocked")
+            except Exception:
+                blocked = 0
+        online = max(0, len(peers) - blocked)
+        metrics.set("shomescaled_peer_connections", online,
+                    {"state": "online"})
+        metrics.set("shomescaled_peer_connections", blocked,
+                    {"state": "offline"})
+    health.publish_to(metrics)
+    try:
+        shomescale_metrics.write_textfile(paths["metrics"],
+                                          metrics.render())
+        health.save(paths["health"])
+    except OSError as e:
+        logger.warning("observability snapshot write failed: %s", e)
+
+
 def _run_daemon(config, config_file, server_host=None, server_port=None):
     """Main daemon: heartbeat + peer sync + DNS + key rotation, with HA.
 
@@ -395,6 +485,10 @@ def _run_daemon(config, config_file, server_host=None, server_port=None):
     last_peer_check = 0
     consecutive_failures = 0
     wg_conf_file = os.path.join(os.path.dirname(config_file), "wg0.conf")
+    # P7: registries + (optional) /metrics server + snapshot file paths.
+    obs_metrics, obs_health, obs_paths = _init_observability(config,
+                                                             config_file)
+    obs_apply = {"peers": None}
 
     def _apply_peers(peers, nat=None, apply_epoch=True):
         """Push a peer set into WireGuard + dnsmasq + disk cache.
@@ -502,6 +596,10 @@ def _run_daemon(config, config_file, server_host=None, server_port=None):
 
             failover.mark_success(response)  # keeps epoch bookkeeping warm
             consecutive_failures = 0
+            obs_health.remove("coordination_unreachable",
+                              {"server": active_host})
+            obs_metrics.set("shomescaled_advertised_routes",
+                            len(req.get("advertised_routes", [])))
 
             now = time.time()
             if now - last_peer_check > shared.PEER_CHECK_INTERVAL:
@@ -581,6 +679,10 @@ def _run_daemon(config, config_file, server_host=None, server_port=None):
                                    "aims": nat_mgr.aims()}
 
                         _apply_peers(peers, nat=nat)
+                        obs_apply["peers"] = peers
+                        obs_metrics.set(
+                            "shomescaled_approved_routes",
+                            len(peers_resp.get("routes_self") or []))
 
                         # Router-role reconcile runs EVERY peer check: a
                         # revocation changes routes_self without necessarily
@@ -637,6 +739,8 @@ def _run_daemon(config, config_file, server_host=None, server_port=None):
         except (ConnectionRefusedError, ConnectionError, OSError, RuntimeError) as e:
             consecutive_failures += 1
             idx, delay = failover.mark_failure()
+            obs_health.add("coordination_unreachable",
+                           {"server": active_host})
             logger.warning("Connection to server failed (%s). Trying server "
                            "%d/%d in %.1fs...", e, idx + 1,
                            len(failover.servers), delay)
@@ -648,6 +752,11 @@ def _run_daemon(config, config_file, server_host=None, server_port=None):
         except Exception as e:
             logger.exception("Unexpected daemon error: %s", e)
             consecutive_failures += 1
+
+        try:
+            _obs_tick(obs_metrics, obs_health, obs_paths, nat_mgr, obs_apply)
+        except Exception as e:
+            logger.debug("observability tick failed: %s", e)
 
         time.sleep(shared.HEARTBEAT_INTERVAL)
 

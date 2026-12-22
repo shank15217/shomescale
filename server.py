@@ -1020,7 +1020,8 @@ def start_server(host, port, bg, log_file, pid_file, peers_file, web_port, dns_p
                  backend="json", dsn=None,
                  read_only=False,
                  tls_cert=None, tls_key=None, allow_plaintext=False,
-                 server_name=None):
+                 server_name=None,
+                 metrics_port=0, metrics_bind="127.0.0.1"):
     if backend == "pg":
         if not dsn:
             print("--pg requires --dsn")
@@ -1144,6 +1145,28 @@ def start_server(host, port, bg, log_file, pid_file, peers_file, web_port, dns_p
         # A degraded replica has no store to attribute into.
         start_observer(store, host, observe_port, observer_token)
 
+    if metrics_port > 0:
+        # P7: /metrics scrape surface. The bind guard inside refuses every
+        # address outside loopback + the CGNAT reserved range (G4) — there
+        # is no flag to override it. Gauges refresh per scrape.
+        import shomescale_health
+        import shomescale_metrics
+        server_metrics = shomescale_metrics.get_default_registry()
+        server_health = shomescale_health.HealthRegistry()
+
+        def _server_collector(registry):
+            srv_store = api.get_store()
+            if srv_store is not None:
+                server_health.clear_code("store_unavailable")
+                shomescale_metrics.collect_server_gauges(registry, srv_store)
+            else:
+                server_health.add("store_unavailable")
+            server_health.publish_to(registry)
+
+        shomescale_metrics.MetricsHTTPServer(
+            server_metrics, host=metrics_bind, port=metrics_port,
+            collector=_server_collector).serve_in_thread()
+
     if stun_port > 0:
         threading.Thread(target=run_stun_responder, args=(stun_port,),
                          daemon=True).start()
@@ -1234,6 +1257,12 @@ def main():
                     help=f"Dashboard access token (or set ${shared.WEB_TOKEN_ENV_VAR}; "
                          "mandatory for public binds)")
     sp.add_argument("--dns-port", type=int, default=0, help="DNS server port (0=disabled)")
+    sp.add_argument("--metrics-port", type=int, default=0,
+                    help="Prometheus /metrics port (0=disabled; loopback "
+                         "or reserved CGNAT bind only — G4)")
+    sp.add_argument("--metrics-bind", default="127.0.0.1",
+                    help="/metrics bind address: loopback or 100.64.0.0/10 "
+                         "only; a public address is refused at startup (G4)")
     sp.add_argument("--acls", default=None, help="Path to acls.json")
     sp.add_argument("--observe-port", type=int, default=0,
                     help="Passive NAT tuple recorder (UDP, 0=disabled; use 3478)")
@@ -1417,6 +1446,8 @@ def main():
             tls_cert=args.tls_cert, tls_key=args.tls_key,
             allow_plaintext=args.allow_plaintext,
             server_name=args.server_name,
+            metrics_port=getattr(args, "metrics_port", 0),
+            metrics_bind=getattr(args, "metrics_bind", "127.0.0.1"),
         )
     elif args.command == "cert":
         cert_path = args.cert or os.path.join(

@@ -27,6 +27,9 @@ def _resolve_paths():
         "wg_conf": os.path.join(d, "wg0.conf"),
         "pid":     os.path.join(d, "client.pid"),
         "log":     os.path.join(d, "client.log"),
+        # P7 snapshot files maintained by the daemon (atomic writes)
+        "health":  os.path.join(d, "health.json"),
+        "metrics": os.path.join(d, "metrics.prom"),
     }
 
 
@@ -260,14 +263,53 @@ def cmd_stop(paths):
         os.remove(paths["pid"])
 
 
-def cmd_status(server_host, server_port, paths):
+def cmd_status(server_host, server_port, paths, as_json=False):
     from client_wireguard import is_up
     from client_daemon import daemonize_check_stale, load_config as load_conf
 
     config = load_conf(paths["config"])
     running = daemonize_check_stale(paths["pid"])
+    iface_up = is_up()
+
+    if as_json:
+        # P7: machine-readable status. The health array is the SAME
+        # object the daemon's gauge is computed from (health.json),
+        # plus locally observed conditions. No server round-trip —
+        # `status --json` must work during a control-plane outage.
+        import shomescale_health
+        health_msgs = []
+        if os.path.exists(paths["health"]):
+            try:
+                with open(paths["health"]) as f:
+                    health_msgs = json.load(f).get("messages", [])
+            except (OSError, ValueError):
+                health_msgs = []
+        seen = {m.get("code") for m in health_msgs}
+        for code, active in (("daemon_stopped", not running),
+                             ("interface_down", not iface_up),
+                             ("not_registered", not config)):
+            if active and code not in seen:
+                meta = shomescale_health.HEALTH_CODES[code]
+                health_msgs.append({"code": code,
+                                    "severity": meta["severity"],
+                                    "title": meta["title"],
+                                    "since": None, "ids": {},
+                                    "fields": {"observed_by": "cli"}})
+                seen.add(code)
+        print(json.dumps({
+            "daemon_running": running,
+            "interface_up": iface_up,
+            "name": config["name"] if config else None,
+            "internal_ip": config["internal_ip"] if config else None,
+            "listen_port": config["listen_port"] if config else None,
+            "health": health_msgs,
+            "metrics_file": paths["metrics"]
+                            if os.path.exists(paths["metrics"]) else None,
+        }, indent=2))
+        return
+
     print(f"Daemon running: {running}")
-    print(f"WireGuard interface up: {is_up()}")
+    print(f"WireGuard interface up: {iface_up}")
     if config:
         print(f"Name: {config['name']}")
         print(f"Internal IP: {config['internal_ip']}")
@@ -317,6 +359,30 @@ def cmd_status(server_host, server_port, paths):
                 print(f"Peer fetch failed: {resp.get('msg', resp.get('code'))}")
     else:
         print("Provide --server to fetch online peers.")
+
+
+def cmd_metrics(operation, args, paths):
+    """P7: expose the daemon's Prometheus snapshot (print | write <file>).
+
+    The daemon publishes metrics.prom atomically every tick; this command
+    either shows it or copies it into the node-exporter textfile
+    directory — also atomically (tmp + rename), so a collector never
+    reads a torn file.
+    """
+    import shomescale_metrics
+    source = paths["metrics"]
+    if not os.path.exists(source):
+        print("No metrics snapshot yet (daemon not running with "
+              "metrics_port configured?).")
+        sys.exit(1)
+    with open(source, encoding="utf-8") as f:
+        text = f.read()
+    if operation == "print":
+        sys.stdout.write(text)
+        return
+    # "write": re-publish atomically at the requested path
+    shomescale_metrics.write_textfile(args.file, text)
+    print(f"Metrics written to {args.file}")
 
 
 def cmd_diag(paths):
@@ -399,6 +465,18 @@ def main():
     p_stat = subparsers.add_parser("status")
     p_stat.add_argument("--server")
     p_stat.add_argument("--server-port", type=int, default=shared.DEFAULT_PORT)
+    p_stat.add_argument("--json", action="store_true",
+                        help="machine-readable status incl. the P7 health "
+                             "array (local only; works offline)")
+
+    p_metrics = subparsers.add_parser(
+        "metrics", help="P7 metrics snapshot (node-exporter textfile)")
+    metrics_sub = p_metrics.add_subparsers(dest="metrics_command",
+                                           required=True)
+    metrics_sub.add_parser("print", help="Print current Prometheus text")
+    m_write = metrics_sub.add_parser(
+        "write", help="Atomically publish for the textfile collector")
+    m_write.add_argument("file", help="Target .prom file path")
 
     subparsers.add_parser("diag", help="read-only dataplane diagnostics")
 
@@ -421,7 +499,10 @@ def main():
     elif args.command == "stop":
         cmd_stop(paths)
     elif args.command == "status":
-        cmd_status(args.server, args.server_port, paths)
+        cmd_status(args.server, args.server_port, paths,
+                   as_json=args.json)
+    elif args.command == "metrics":
+        cmd_metrics(args.metrics_command, args, paths)
     elif args.command == "diag":
         cmd_diag(paths)
 
