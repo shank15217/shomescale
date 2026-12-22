@@ -60,13 +60,21 @@ All coordination uses a simple binary protocol over TCP:
 ```
 
 **Client actions:**
-- `register` — get UUID, IP, and server-generated keypair
+- `register` — enroll: key-hierarchy v2 sends client-generated
+  `device_pub`+`node_pub` (signed by the device key); the legacy form
+  (name+pubkey) still works during the dual-accept window and gets a
+  server-minted keypair back
 - `hello` — heartbeat with current endpoint
 - `get_peers` — fetch peer list (filtered by ACL)
-- `get_keys` — fetch current keypair after rotation
+- `get_keys` — LEGACY only: fetch server-minted keypair after rotation
+  (v2 peers get `rotation_required` and rotate client-side)
+- `rotate` — v2 node-key rotation: proves possession of the current
+  node key (auth envelope) AND the device key (signature over the
+  canonical rotate message bound to the connection's server nonce)
 
 **Server actions:**
-- `rotate_keys` — rotate all online peers, bump generation counter
+- `rotate_keys` — bump generation for all online peers (legacy peers get
+  a server-minted keypair; v2 peers must prove a client-side rotation)
 - `reload_acls` — reload ACL configuration from disk
 - `get_status` — server uptime and peer statistics
 
@@ -139,32 +147,96 @@ All coordination actions require authentication (`shomescale-auth-v1`):
   rejected outright; after rotation an old key may only fetch its new keypair
   for a 10-minute grace window.
 
+### Key hierarchy v2: client-generated keys (no server escrow)
+
+Every node now holds its own keys; the coordination host only ever sees
+PUBLIC halves (the Tailscale model):
+
+| File (on the node)   | Type                    | Purpose |
+|----------------------|-------------------------|---------|
+| `state/device.key`   | Ed25519 (0600)          | machine identity; signs enroll/rotate. Sent: public half only. |
+| `state/node.key`     | X25519 = WireGuard (0600) | data-plane identity; NEVER transmitted — public half only. |
+
+`state/` here is the directory holding `config.json`. The durable subject
+is `device_id = base32(sha256(device_pub)[:16])`: node-key rotations keep
+the node's uuid (kept as an alias of `device_id`), IP, name, ACL position
+and history. Server-side, `keystore.json` (bulk private-key escrow) is
+migrated on first start into:
+
+* `pubkeys.json` — public material, generations, revocation flags;
+* `devices.json` — signed device records (public only);
+* `escrow.json` — **quarantine** for private keys of peers that have NOT
+  yet migrated. Every entry is a migration TODO: deleted when that peer
+  proves a client-side rotation, or when it is revoked. When it empties,
+  the file is removed — a fully migrated fleet's server holds zero
+  private keys.
+
+**Rotating:** a client authenticates with its CURRENT node key (auth-v1
+wg-keyproof) and delivers an Ed25519 device signature over the canonical
+rotate message bound to the connection's server nonce — possession of
+BOTH keys, mirroring Tailscale's key replacement. `rotate` is peer-gated;
+there is no server-side way to mint keys for v2 peers.
+
+#### Operator migration steps (the 10 Raspberry Pis)
+
+Protocol is dual-accept in both directions: an upgraded server still
+answers legacy `register`/`get_keys`, and an upgraded client still speaks
+legacy auth. Ordering is safe:
+
+1. **Upgrade the coordination host first.** On first start it splits the
+   old `keystore.json` into `pubkeys.json` + `escrow.json` and DELETES
+   the bulk file. Nothing else changes for the old clients — they keep
+   heartbeating and fetching keys as before.
+2. **Upgrade each node's software, then restart its daemon.** On startup
+   the daemon generates `device.key`, performs its one-time migration
+   `rotate` (proving the old escrowed key + the new device key), keeps
+   its uuid/IP/name/ACL entry, and deletes its local copy of the old key.
+   The server simultaneously deletes that peer's `escrow.json` entry.
+3. Repeat until `escrow.json` is gone — that file's absence is the
+   migration-complete signal. `server.py status` shows each peer's
+   `legacy_escrow` flag meanwhile.
+4. Newly enrolled nodes are v2 from day one (`client.py register`). Only
+   pass `--legacy` when deliberately pointing at a pre-R2.2 coordinator.
+
+**Backout:** old clients keep working against the new server for as long
+as `escrow.json` holds their keys, so a node can be rolled back simply by
+restoring its previous software; re-run `register --legacy` only if its
+local state was wiped.
+
+#### Design decision: the `sshcert` envelope (drift item D3)
+
+The device record schema is FROZEN as-is — the SSH certificate path
+(R5.1, `t_6fc75154`) does NOT add fields to it. Signed statements share
+one canonical format (`SCHEMA_TAG|type|sorted-JSON`); an `sshcert`
+statement will be its own signed type keyed by the same `device_id`.
+R5.1 can therefore ship without any device-record migration.
+
 ### Recovering a revoked node
 
-A revoked client wipes its local WireGuard state (private key from
-`config.json`, plus `wg0.conf`) and exits. `server.py unrevoke <peer>`
-restores **server-side access only** — the daemon never re-registers by
-itself, and its credentials are never re-created automatically. Recovery
-is a one-time operator procedure:
+A revoked client wipes its local WireGuard state (private key material
+from `config.json`, plus `wg0.conf`, plus v2 `device.key`/`node.key`)
+and exits. `server.py unrevoke <peer>` restores **server-side access
+only** — the daemon never re-registers by itself, and its credentials
+are never re-created automatically. Recovery is a one-time operator
+procedure:
 
-* **Path A — restore the same identity (recommended).** The server is a
-  key escrow: `keystore.json` (next to `peers.json` on the server) still
-  holds the node's current keypair.
-  1. `python3 server.py unrevoke <name> --admin-id <id> --admin-secret <secret>`
-  2. On the server, read the node's entry from `keystore.json`
-     (`privkey`, `pubkey`, `key_generation`).
-  3. On the peer, write those values back into `config.json` (keep its
-     existing `uuid`/`name`) and run `python3 client.py start`.
-* **Path B — fresh enrollment (new identity).** Credentials are only ever
+* **No escrow restore (R2.2).** The old Path A — reading the node's
+  private key back out of the server's `keystore.json` — is GONE by
+  design: revocation deletes any remaining quarantined private key
+  (`escrow.json` entry), and for migrated v2 nodes the server never
+  held the private half in the first place. A revoked-then-unrevoked
+  peer keeps its registered PUBLIC key (so its identity/IP/ACL entry
+  can serve again), but a node that lost its local keys must re-enroll.
+* **Fresh enrollment (new identity).** Credentials are only ever
   re-created through the normal enrollment gate:
-  1. On the peer, delete the wiped state: `rm config.json wg0.conf`
-     (next to `client.py`).
+  1. On the peer, delete the wiped state: `rm config.json wg0.conf
+     device.key node.key` (next to `client.py`).
   2. `SHOMESCALE_ENROLL_TOKEN=<token> python3 client.py register --server
      <SERVER_IP> --name <name> --listen-port 51820`. The revoked node's old
      name stays occupied by its store entry, so either pick a new name (the
      revoked entry remains excluded from the mesh) or have an operator
      unrevoke first and remove the stale entry from `peers.json` +
-     `keystore.json` while the server is stopped.
+     `pubkeys.json` + `devices.json` while the server is stopped.
   3. `python3 client.py start --server <SERVER_IP> --bg`
 
 See `docs/THREAT_MODEL.md` for the full model and residual risks (the

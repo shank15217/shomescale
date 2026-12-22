@@ -68,16 +68,26 @@ def _send_request(host, port, req, timeout=10, pin=None,
 # ---------------------------------------------------------------------------
 
 def cmd_register(server_host, server_port, name, listen_port, paths,
-                 server_fingerprint=None, insecure_plaintext=False):
+                 server_fingerprint=None, insecure_plaintext=False,
+                 legacy=False):
     import shomescale_transport
     from client_wireguard import ensure, get_local_ip
     ensure()
+    state_dir = os.path.dirname(paths["config"]) or "."
     config = _load_config(paths["config"])
     if config:
+        v2_installed = os.path.exists(os.path.join(state_dir, "node.key")) \
+            or config.get("key_schema") == 2
+        if v2_installed and config.get("uuid"):
+            logger.warning("Already registered as %s (%s) with "
+                           "client-generated keys", config["name"],
+                           config.get("internal_ip", "?"))
+            return
         if not config.get("privkey"):
             # Revocation wipe (client_daemon.handle_revocation): config keeps
-            # name/uuid but holds no credentials. Unrevoking server-side does
-            # NOT restore them; recovery is a manual operator step.
+            # name/uuid but holds no credentials AND no local key files
+            # survive. Unrevoking server-side does NOT restore them;
+            # recovery is a manual operator step.
             logger.error(
                 "config.json exists but holds no credentials (node was "
                 "revoked?). Unrevoking on the server does not restore them. "
@@ -94,15 +104,64 @@ def cmd_register(server_host, server_port, name, listen_port, paths,
     local_ip = get_local_ip()
     local_endpoint = f"{local_ip}:{listen_port}" if local_ip else None
 
-    # Server generates keypair and returns privkey+pubkey.
     # Registration is the bootstrap trust anchor; if the server sets
     # SHOMESCALE_ENROLL_TOKEN, present it from our environment (never in
     # source or config on disk).
-    req = {
-        "action": "register", "name": name, "pubkey": "", "port": listen_port,
-    }
     from shomescale_auth import ENROLL_TOKEN_ENV
     enroll = os.environ.get(ENROLL_TOKEN_ENV)
+
+    if legacy:
+        # LEGACY path (pre-R2.2 coordinator): the server generates the
+        # keypair and hands back the private half. Only needed when the
+        # coordination host predates key-hierarchy v2; the private key
+        # lands in config.json and the node stays in the escrow
+        # quarantine until it migrates.
+        req = {
+            "action": "register", "name": name, "pubkey": "",
+            "port": listen_port,
+        }
+        if enroll:
+            req["enroll_token"] = enroll
+        if local_endpoint:
+            req["local_endpoint"] = local_endpoint
+        resp = _send_request(server_host, server_port, req)
+        if resp["status"] == "ok":
+            config = {
+                "name": name,
+                "uuid": resp.get("uuid", ""),
+                "privkey": resp.get("privkey", ""),
+                "pubkey": resp.get("pubkey", ""),
+                "key_generation": 1,
+                "internal_ip": resp["internal_ip"],
+                "listen_port": listen_port,
+                "server_host": server_host, "server_port": server_port,
+            }
+            if local_ip:
+                config["local_ip"] = local_ip
+            _save_config(paths["config"], config)
+            logger.info("Registered (LEGACY escrow) as %s (ID: %s) with IP %s",
+                        name, config["uuid"], config["internal_ip"])
+            logger.warning("This node holds a SERVER-generated private key; "
+                           "upgrade the coordinator and restart the daemon "
+                           "to migrate to client-generated keys.")
+        else:
+            logger.error("Registration failed: %s", resp.get("msg", "Unknown error"))
+        return
+
+    # KEY-HIERARCHY v2 (R2.2): the client generates EVERYTHING. The
+    # device key (Ed25519) is this machine's durable identity; the node
+    # key (X25519 = WireGuard key) never leaves this host — only its
+    # public half is transmitted, signed by the device key.
+    import shomescale_identity as ident
+    device_pub, device_seed = ident.load_or_create_device_key(state_dir)
+    node_priv, node_pub = ident.load_or_create_node_key(state_dir)
+    enroll_msg, device_sig = ident.sign_enroll(device_seed, device_pub,
+                                               node_pub, name)
+    req = {
+        "action": "register", "name": name, "port": listen_port,
+        "device_pub": device_pub, "node_pub": node_pub,
+        "enroll": enroll_msg, "device_sig": device_sig,
+    }
     if enroll:
         req["enroll_token"] = enroll
     if local_endpoint:
@@ -120,9 +179,10 @@ def cmd_register(server_host, server_port, name, listen_port, paths,
         config = {
             "name": name,
             "uuid": resp.get("uuid", ""),
-            "privkey": resp.get("privkey", ""),
-            "pubkey": resp.get("pubkey", ""),
-            "key_generation": 1,
+            "device_id": resp.get("device_id", ""),
+            "key_schema": 2,
+            "pubkey": node_pub,
+            "key_generation": resp.get("key_generation", 1),
             "internal_ip": resp["internal_ip"],
             "listen_port": listen_port,
             "server_host": server_host, "server_port": server_port,
@@ -136,9 +196,11 @@ def cmd_register(server_host, server_port, name, listen_port, paths,
         if local_ip:
             config["local_ip"] = local_ip
         _save_config(paths["config"], config)
-        logger.info("Registered as %s (ID: %s) with IP %s",
-                     name, config["uuid"], config["internal_ip"])
-        if config["server_fingerprint"]:
+        logger.info("Registered as %s (device %s) with IP %s — node key is "
+                     "local-only (state/node.key)", name,
+                     config.get("device_id") or config["uuid"],
+                     config["internal_ip"])
+        if config.get("server_fingerprint"):
             logger.info("Server identity pinned: sha256:%s "
                         "(stored in %s as server_fingerprint)",
                         config["server_fingerprint"], paths["config"])
@@ -217,8 +279,19 @@ def cmd_status(server_host, server_port, paths):
         # callers get auth_required (ACL bypass via anonymous name is gone).
         from shomescale_auth import authed_request
         peer_auth = None
-        if config and config.get("uuid") and config.get("privkey"):
-            peer_auth = {"uuid": config["uuid"], "privkey": config["privkey"]}
+        if config and config.get("uuid"):
+            if config.get("privkey"):
+                peer_auth = {"uuid": config["uuid"],
+                             "privkey": config["privkey"]}
+            else:
+                # v2 node: the private node key lives in state/node.key.
+                import shomescale_identity as ident
+                state_dir = os.path.dirname(paths["config"]) or "."
+                if os.path.exists(os.path.join(state_dir,
+                                               ident.NODE_KEY_FILE)):
+                    node_priv, _ = ident.load_or_create_node_key(state_dir)
+                    peer_auth = {"uuid": config["uuid"],
+                                 "privkey": node_priv}
         if peer_auth is None:
             print("Register first: get_peers requires an authenticated identity.")
         else:
@@ -307,6 +380,12 @@ def main():
                        help="DEPRECATED one-release hatch: talk plaintext "
                             "instead of TLS (logged loudly; requires the "
                             "server to run --allow-plaintext)")
+    p_reg.add_argument("--legacy", action="store_true",
+                       help="use the pre-R2.2 protocol where the SERVER "
+                            "mints the WireGuard keypair and hands back the "
+                            "private half (only for coordinators that "
+                            "predate key-hierarchy v2; the node will sit in "
+                            "the escrow quarantine until it migrates)")
 
     p_start = subparsers.add_parser("start")
     p_start.add_argument("--server", required=True)
@@ -330,7 +409,8 @@ def main():
         cmd_register(args.server, args.server_port, args.name,
                      args.listen_port, paths,
                      server_fingerprint=args.server_fingerprint,
-                     insecure_plaintext=args.insecure_plaintext)
+                     insecure_plaintext=args.insecure_plaintext,
+                     legacy=args.legacy)
     elif args.command == "start":
         if args.safe_mode:
             cfg = _load_config(paths["config"])
