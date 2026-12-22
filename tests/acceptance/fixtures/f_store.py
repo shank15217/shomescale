@@ -87,6 +87,32 @@ def narrow_rule_acl_mirror(dest_dir):
     return dst
 
 
+def _extend_allocator_for_scale_smoke(store):
+    """Fixture-only overflow band for >254-device scale smokes.
+
+    The merged train raises PoolExhaustedError past 100.64.0.254 BY DESIGN
+    (S6/T10 typed exhaustion; the server maps it to a 409). The 500-device
+    variant is display-only (loopback endpoints, no socket ever opens), so
+    the fixture opts into 100.64.1.x — a band inside 100.64.0.0/10 that the
+    real allocator never hands out (pool is /24; BEACON_MESH_IP .0.254 is
+    outside it). The store's production contract is left untouched.
+    """
+    original = store._allocate_ip_unlocked
+
+    def _allocate():
+        ip = original()
+        if ip is not None:
+            return ip
+        used = {info.get("internal_ip") for info in store.peers.values()}
+        for octet in range(1, 255):
+            cand = "100.64.1.%d" % octet
+            if cand not in used:
+                return cand
+        raise AssertionError("fixture overflow band exhausted")
+
+    store._allocate_ip_unlocked = _allocate
+
+
 def build_store(tmpdir, variant="ten", acls_file=None):
     """Return a real PeersStore seeded with fixture devices.
 
@@ -98,6 +124,9 @@ def build_store(tmpdir, variant="ten", acls_file=None):
     if acls_file is None:
         acls_file, _legacy = legacy_acl_mirror(str(tmpdir))
     store = PeersStore(peers_file, acls_file)
-    for i, name in enumerate(_names(variant)):
+    names = _names(variant)
+    if len(names) > 254:
+        _extend_allocator_for_scale_smoke(store)
+    for i, name in enumerate(names):
         store.register(name, _fake_key(name), "127.0.0.1:%d" % (49152 + i))
     return store
