@@ -474,6 +474,15 @@ def _dispatch_peer(action, req, ident, addr, store):
                                    nat_type=req.get("nat_type"),
                                    observed_udp_endpoint=req.get(
                                        "observed_udp_endpoint"))
+        # S4c (R1 D6): RECORD the netcheck self-report for diagnosis
+        # ("why is this pair relayed?"). It MUST NOT drive path
+        # selection — path evidence is the WireGuard handshake, and the
+        # report is unauthenticated self-assertion. Sanitized by the
+        # store (whitelisted scalars only); never echoed to other peers.
+        netcheck = req.get("netcheck")
+        if isinstance(netcheck, dict) and ok and \
+                hasattr(store, "record_netcheck"):
+            store.record_netcheck(uid, netcheck)
         response["epoch"] = store.epoch
         # S2: heartbeat may carry/refresh route ADVERTISEMENTS (T3: the
         # admin approve gate makes them effective, never the client).

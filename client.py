@@ -218,6 +218,21 @@ def cmd_diag(paths):
                                           "features.json"))
     print("features: %s" % effective_feature_set(features, safe_mode))
 
+    # S4c: netcheck-equivalent report (daemon-cached; read-only here) and
+    # the port-mapping posture. The report is a SELF-REPORT for diagnosis.
+    nc_path = os.path.join(os.path.dirname(paths["config"]),
+                           "netcheck.json")
+    try:
+        with open(nc_path) as f:
+            print("netcheck: %s" % json.dumps(json.load(f), sort_keys=True))
+    except (OSError, ValueError):
+        print("netcheck: no cached report (run the daemon with "
+              "nat_traversal or port_mapping on)")
+    pm = features.get("port_mapping") or {}
+    print("port_mapping: enabled=%s upnp=%s gateway=%s"
+          % (pm.get("enabled", False), pm.get("upnp", False),
+             pm.get("gateway") or "default-gw"))
+
     wg_text = ""
     if os.path.exists(paths["wg_conf"]):
         with open(paths["wg_conf"]) as f:

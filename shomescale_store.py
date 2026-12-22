@@ -491,6 +491,44 @@ class PeersStore(RoutesStoreMixin):
             self._save_unlocked()
         return True
 
+    # Fields accepted from a client netcheck self-report (S4c, R1 D6).
+    # Anything else is dropped: the payload is untrusted client output
+    # and must not become a store-growth or log-injection channel.
+    NETCHECK_FIELDS = ("udp", "udp_blocked", "ipv6_supported",
+                       "mapping_varies_by_dest", "hairpin")
+    NETCHECK_STRINGS = ("ipv4", "ipv6", "port_mapping", "nat_type",
+                        "port_mapping_endpoint")
+
+    def record_netcheck(self, name_or_uuid, report):
+        """Store the sanitized netcheck-equivalent self-report (S4c).
+
+        DIAGNOSIS ONLY: path selection reads handshake state (record_path),
+        never this field — a client may claim anything about its NAT.
+        Returns False for unknown nodes; True when stored.
+        """
+        clean = {}
+        for key in self.NETCHECK_FIELDS:
+            value = report.get(key)
+            if isinstance(value, bool) or value is None:
+                clean[key] = value
+        for key in self.NETCHECK_STRINGS:
+            value = report.get(key)
+            if value is None:
+                clean[key] = None
+            elif isinstance(value, str) and len(value) <= 64 and \
+                    "\n" not in value and "\r" not in value:
+                clean[key] = value
+        with self.lock:
+            uid = self.peers.get(name_or_uuid, {}).get("uuid")
+            if uid is None:
+                uid = self.name_index.get(name_or_uuid)
+            if uid is None:
+                return False
+            self.peers[uid]["netcheck"] = clean
+            self.peers[uid]["netcheck_updated"] = time.time()
+            self._save_unlocked()
+        return True
+
     def get_peers(self, source_name=None, source_uuid=None,
                   all_peers=False, include_self=False):
         """Return list of online peers the requesting peer is allowed to see.

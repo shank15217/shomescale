@@ -250,3 +250,19 @@ def classify_nat(responders, port=BEACON_PORT, timeout=2.0,
 
     evidence["reason"] = "responders saw different mapped addresses: %s" % sorted(answers.values())
     return NAT_EDM, evidence
+
+
+# ---------------------------------------------------------------------------
+# netcheck-equivalent report (S4c / R1 D6) — façade
+# ---------------------------------------------------------------------------
+
+def netcheck(**kwargs):
+    """netcheck-shaped report over this module's classifier.
+
+    The struct and probes live in ``shomescale_netcheck`` (kept out of
+    this hot module); imported lazily to avoid an import cycle. The
+    report is a DIAGNOSTIC SELF-REPORT: recorded by the control plane,
+    never consumed by path selection (R1 D6).
+    """
+    import shomescale_netcheck
+    return shomescale_netcheck.netcheck(**kwargs)

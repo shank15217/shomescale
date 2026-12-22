@@ -285,6 +285,7 @@ def run(config, config_file, server_host=None, server_port=None):
     nat_mgr = None
     nat_type = None
     beacon_endpoint = None
+    responders = []
     if features.get("nat_traversal"):
         responders = config.get("stun_responders") or []
         if responders:
@@ -300,6 +301,39 @@ def run(config, config_file, server_host=None, server_port=None):
                            or client_nat.beacon_endpoint_for(server_host))
         nat_mgr = PathManager(interface=shared.WG_INTERFACE)
 
+    # S4c (R1 D7): router port mapping for the WireGuard listen port.
+    # port_mapping.enabled defaults OFF — the router protocols it drives
+    # "can allow in and forward all traffic" — and with it off no
+    # PortMapper object exists at all, so nothing can touch UDP 5351/1900.
+    # The mapping is recorded as a CANDIDATE endpoint for a stable direct
+    # path; path evidence remains the WireGuard handshake.
+    port_mapper = None
+    netcheck_report = None
+    pm_features = features.get("port_mapping") or {}
+    if pm_features.get("enabled"):
+        from client_portmap import PortMapper
+        port_mapper = PortMapper.from_features(
+            pm_features, wg_listen_port=config["listen_port"])
+        if port_mapper is not None:
+            port_mapper.map_internal(internal_port=config["listen_port"],
+                                     external_port=config["listen_port"])
+            logger.info("port_mapping on: PCP/NAT-PMP MAP requested for WG "
+                        "listen port %d (candidate endpoint only)",
+                        config["listen_port"])
+
+    # S4c (R1 D6): one netcheck-equivalent report per daemon start. The
+    # control plane records it (hello.netcheck) for diagnosis ONLY.
+    if responders or port_mapper is not None:
+        try:
+            import shomescale_netcheck
+            netcheck_report = shomescale_netcheck.netcheck(
+                servers=responders, timeout=1.5, source_ip=local_ip,
+                port_mapper=port_mapper)
+            _cache_netcheck(config_file, netcheck_report)
+            logger.info("netcheck: %s", netcheck_report)
+        except Exception as e:  # diagnostics must never gate the daemon
+            logger.warning("netcheck failed: %s", e)
+
     while not _stop_requested:
         active_host, active_port = _server()
         try:
@@ -314,6 +348,10 @@ def run(config, config_file, server_host=None, server_port=None):
                     c["cidr"] for c in candidate_routes(enumerate_interfaces())]
             if nat_mgr:
                 req["nat_type"] = nat_type
+            # S4c (R1 D6): diagnostic SELF-REPORT. The server records it;
+            # path selection is driven by handshake evidence elsewhere.
+            if netcheck_report is not None:
+                req["netcheck"] = netcheck_report.to_dict()
             response = send_request(active_host, active_port, req,
                                     peer_auth=peer_auth)
             if response.get("revoked"):
@@ -464,7 +502,23 @@ def run(config, config_file, server_host=None, server_port=None):
 
         time.sleep(shared.HEARTBEAT_INTERVAL)
 
+    if port_mapper is not None:
+        try:
+            port_mapper.close()
+        except Exception as e:
+            logger.warning("port_mapper close failed: %s", e)
     logger.info("Daemon loop exited.")
+
+
+def _cache_netcheck(config_file, report):
+    """Persist the latest NetcheckReport next to the client config so
+    `shomescale diag` is a read-only operation (no live probes needed)."""
+    path = os.path.join(os.path.dirname(config_file), "netcheck.json")
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(report.to_dict(), f, sort_keys=True)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
 
 def stop(config_file):
     """Bring down WireGuard, clean DNS config."""
