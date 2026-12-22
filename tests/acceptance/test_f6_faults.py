@@ -4,7 +4,6 @@ Matrix constraint: the 100-iteration loops stay < 60 s (asserted below).
 """
 
 import json
-import os
 import random
 import time
 

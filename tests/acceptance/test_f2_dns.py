@@ -32,7 +32,8 @@ def _ask(port, name="node.mesh.test", rdtype="A"):
 
 def test_two_upstreams_differ():
     a, b = FakeUpstream(ZONE_A, "up-A"), FakeUpstream(ZONE_B, "up-B")
-    a.start(); b.start()
+    a.start()
+    b.start()
     try:
         ra, rb = _ask(a.port), _ask(b.port)
         aa = str(ra.answer[0][0]) if ra.answer else None
@@ -42,7 +43,8 @@ def test_two_upstreams_differ():
         assert _ask(b.port, rdtype="AAAA").answer
         assert _ask_wire(a.port, rdtype="AAAA")[1] == dns.rcode.NXDOMAIN
     finally:
-        a.stop(); b.stop()
+        a.stop()
+        b.stop()
 
 
 def test_decoy_dnsmasq_pid_survives_start_stop():

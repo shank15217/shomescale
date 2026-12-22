@@ -90,9 +90,9 @@ class NetnsTestbed:
             _ip("link", "set", "qahbr", "up", ns=MID)
             _ip("link", "set", "qahm0", "master", "qahbr", ns=MID)
             _ip("link", "set", "qahm1", "master", "qahbr", ns=MID)
-            mid_up, mid_gw = "qahbr", "qahbr"
+            mid_up, _mid_gw = "qahbr", "qahbr"
         else:
-            mid_up, mid_gw = None, None
+            mid_up, _mid_gw = None, None
             _ip("addr", "add", GW_C + "/24", "dev", "qahm0", ns=MID)
             _ip("link", "set", "qahm0", "up", ns=MID)
             _ip("addr", "add", GW_S + "/24", "dev", "qahm1", ns=MID)
