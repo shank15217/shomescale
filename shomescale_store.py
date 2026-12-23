@@ -64,6 +64,9 @@ class PeersStore(RoutesStoreMixin):
         self.start_time = time.time()
         self.audit_file = os.path.join(base_dir, "audit.jsonl")
         self.policy_manager = None
+        # Monotonic applied-policy counter (v3 has no engine-side counter;
+        # AclEngine keeps its own .version). Used for audit policy_version.
+        self._policy_version = 0
         # R2.8: raw policy text + path must be servable to edge proxies
         # (get_policy peer action); remember the configured path.
         self.acls_file = acls_file
@@ -1009,6 +1012,7 @@ class PeersStore(RoutesStoreMixin):
                 logger.error("policy reload rejected; previous policy keeps serving")
                 return False
             self.acls = engine
+            self._policy_version += 1
             self.next_epoch()
             return True
         self.acls.reload()
@@ -1071,6 +1075,28 @@ class PeersStore(RoutesStoreMixin):
             except ValueError:
                 continue
         return out
+
+    def try_reload_acls(self):
+        """Audit-friendly reload: (ok, result) with verbatim diff or the
+        exact rejection reason; never mutates on rejection. Handles BOTH
+        policy-v3 (PolicyManager, R2.3) and the legacy AclEngine
+        (AclEngine.reload_and_diff, R2.7)."""
+        mgr = self.policy_manager
+        if mgr is not None:
+            before = mgr.engine.raw_text if mgr.engine is not None else ""
+            try:
+                engine = mgr.apply()
+            except PolicyRejected:
+                return False, {"reason": mgr.last_error or "policy rejected"}
+            self.acls = engine
+            self._policy_version += 1
+            self.next_epoch()
+            return True, {
+                "diff": {"before": before or "", "after": engine.raw_text or ""},
+                "policy_version": self._policy_version,
+                "policy_hash": engine.policy_hash,
+            }
+        return self.acls.reload_and_diff()
 
     def get_topology(self):
         """Return nodes + edges for the ACL topology graph.

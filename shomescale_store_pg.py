@@ -896,6 +896,10 @@ class PgStore:
     def reload_acls(self):
         self.acls.reload()
 
+    def try_reload_acls(self):
+        """Audit-friendly reload (R2.7); see AclEngine.reload_and_diff."""
+        return self.acls.reload_and_diff()
+
     def get_topology(self):
         with self.lock:
             self._connect()
