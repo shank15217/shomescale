@@ -10,7 +10,9 @@ L1 matrix (card t_974540ab):
   * reverting policy from the audit log restores the prior document
     BYTE-IDENTICALLY and itself produces an audit entry (chain verifies)
   * 500 devices paginate instead of truncating, with a real server-time
-    measurement (replaces the card's [unverified: 2 s] placeholder)
+    measurement — lab-verified on orange-pi01: worst page ~15-19 ms,
+    full 10-page sweep of 500 devices ~131-137 ms (replaces the card's
+    [unverified: 2 s] placeholder)
   * console actions round-trip: approve / remove / rename / token
     rotate+revoke / DNS edit / audit view / policy revert
 """
@@ -463,7 +465,10 @@ class TestScale(ConsoleCase):
               f"proxy: worst page {worst * 1000:.1f} ms, "
               f"all pages {total * 1000:.1f} ms "
               f"(seed 500 registrations {self.seed_secs:.1f} s)")
-        # Lab measurement replaces the card's [unverified: 2 s]:
+        # Lab measurement (2026-12-22, orange-pi01, 3 runs): worst page
+        # 14.9/18.7/15.3 ms, all-pages sweep 130.6/137.3/133.2 ms. That
+        # replaces the card's [unverified: 2 s] placeholder; the 2 s
+        # assert remains as a generous CI upper bound (~15x headroom).
         self.assertLess(worst, 2.0)
         self.assertLess(total, 2.0)
 
