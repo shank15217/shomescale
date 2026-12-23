@@ -1273,7 +1273,10 @@ def main():
             print("Revoked." if ok else "Unknown admin id.")
     elif args.command == "ca":
         state_dir = os.path.dirname(peers_file)
-        ca = shomescale_ca.CertAuthority(state_dir, kind=args.kind)
+        # `ca issue` has no --kind flag (it always signs TLS leaves); default
+        # it there instead of crashing on the missing attribute.
+        kind = getattr(args, "kind", shomescale_ca.CA_KIND_TLS)
+        ca = shomescale_ca.CertAuthority(state_dir, kind=kind)
 
         def _fp():
             der = shomescale_ca.pem_decode(ca.ca_cert_pem(), "CERTIFICATE")
