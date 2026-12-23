@@ -2,16 +2,15 @@
 
 * Two in-process dnspython UDP stub resolvers on 127.0.0.1 ephemeral ports
   (upstream-A / upstream-B) serving tiny in-memory zones.
-* A decoy "dnsmasq": a python process launched with argv[0] == "dnsmasq"
-  (os.execv-style argv[0] spoof via Popen(args=[...], executable=...)),
+* A decoy "dnsmasq": a long-lived process launched with argv[0] ==
+  "dnsmasq" (argv[0] spoof via Popen(args=[...], executable=...)),
   whose PID must survive client start/stop assertions. Never the real
   dnsmasq binary; binds nothing.
 """
 
-import os
+import shutil
 import socket
 import subprocess
-import sys
 import threading
 import time
 
@@ -99,20 +98,23 @@ class FakeUpstream(threading.Thread):
 class DecoyDnsmasq:
     """A live process that looks like dnsmasq in /proc/<pid>/cmdline.
 
-    argv[0] is spoofed by passing args[0]="dnsmasq" with executable=python;
-    python then runs the sibling `_dnsmasq_sleeper.py` script. It serves no
-    traffic; it exists purely for PID-survival assertions.
+    argv[0] is spoofed by passing args[0]="dnsmasq" with executable=sleep.
+    The carrier must NOT be python: on Python <3.11 the interpreter derives
+    its stdlib prefix from argv[0], so a "python" launched as argv[0]=
+    "dnsmasq" resolves that name on PATH as its own executable and dies at
+    startup (fatal "Could not find platform independent libraries").
+    coreutils sleep ignores argv[0] entirely. It serves no traffic; it
+    exists purely for PID-survival assertions.
     """
 
     def __init__(self):
         self.proc = None
 
     def start(self):
-        sleeper = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                               "_dnsmasq_sleeper.py")
+        sleep_bin = shutil.which("sleep") or "/bin/sleep"
         self.proc = subprocess.Popen(
-            ["dnsmasq", sleeper],          # argv[0] spoof; python runs the script
-            executable=sys.executable,
+            ["dnsmasq", "3600"],           # argv[0] spoof; sleep ignores argv[0]
+            executable=sleep_bin,
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
         # cmdline is momentarily empty between fork and execve
