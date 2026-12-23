@@ -1016,6 +1016,7 @@ def start_observer(store, ledger_host, observe_port, observer_token,
 def start_server(host, port, bg, log_file, pid_file, peers_file, web_port, dns_port, acls_file,
                  web_host=shared.DEFAULT_WEB_HOST,
                  web_allow_public=False, web_token=None,
+                 web_allowed_hosts=None, web_use_tls=False,
                  observe_port=0, observer_token=None, stun_port=0,
                  backend="json", dsn=None,
                  read_only=False,
@@ -1129,25 +1130,6 @@ def start_server(host, port, bg, log_file, pid_file, peers_file, web_port, dns_p
         dns = DNSServer(api.get_store(), port=dns_port)
         threading.Thread(target=dns.run, daemon=True).start()
 
-    if web_port > 0:
-        threading.Thread(
-            target=run_web_server,
-            args=(api.get_store(), web_port),
-            kwargs={"host": web_host, "allow_public": web_allow_public,
-                    "token": web_token},
-            daemon=True,
-        ).start()
-
-    store = api.get_store()
-    if observe_port > 0 and store is not None:
-        # Passive tuple recorder (S4). Never replies; attributes directly.
-        # A degraded replica has no store to attribute into.
-        start_observer(store, host, observe_port, observer_token)
-
-    if stun_port > 0:
-        threading.Thread(target=run_stun_responder, args=(stun_port,),
-                         daemon=True).start()
-
     # P5 /api/v1: the HTTP route group of the SAME TLS listener. It is not
     # a second listener and has no separate port — connection_worker routes
     # ALPN shomescale-api/1 connections here after the R2.1 TLS gate, so
@@ -1161,6 +1143,33 @@ def start_server(host, port, bg, log_file, pid_file, peers_file, web_port, dns_p
                 "listener; API keys, OAuth client-credential tokens, "
                 "signed webhooks, audit chain %s)",
                 transport.ALPN_API_PROTOCOL, api_ctx.audit.path)
+
+    # P6 console: native TLS on the console listener when asked (the R2.1
+    # server cert/key pair; point --tls-cert/--tls-key at a real pair for
+    # production). Public binds without TLS are refused by make_server.
+    web_tls = (cert_path, key_path) if web_use_tls else None
+
+    if web_port > 0:
+        threading.Thread(
+            target=run_web_server,
+            args=(api.get_store(), web_port),
+            kwargs={"host": web_host, "allow_public": web_allow_public,
+                    "token": web_token,
+                    "api_ctx": api_ctx,
+                    "allowed_hosts": web_allowed_hosts,
+                    "tls": web_tls},
+            daemon=True,
+        ).start()
+
+    store = api.get_store()
+    if observe_port > 0 and store is not None:
+        # Passive tuple recorder (S4). Never replies; attributes directly.
+        # A degraded replica has no store to attribute into.
+        start_observer(store, host, observe_port, observer_token)
+
+    if stun_port > 0:
+        threading.Thread(target=run_stun_responder, args=(stun_port,),
+                         daemon=True).start()
 
     try:
         # P1-5 wiring: the ONLY accept path is the bounded loop — capped
@@ -1233,6 +1242,13 @@ def main():
     sp.add_argument("--web-token", default=None,
                     help=f"Dashboard access token (or set ${shared.WEB_TOKEN_ENV_VAR}; "
                          "mandatory for public binds)")
+    sp.add_argument("--web-allowed-host", action="append",
+                    metavar="NAME",
+                    help="extra Host name the console allowlist accepts "
+                         "(repeat for more; DNS-rebinding defence)")
+    sp.add_argument("--web-tls", action="store_true",
+                    help="serve the web console over TLS using the "
+                         "server cert/key (required for public binds)")
     sp.add_argument("--dns-port", type=int, default=0, help="DNS server port (0=disabled)")
     sp.add_argument("--acls", default=None, help="Path to acls.json")
     sp.add_argument("--observe-port", type=int, default=0,
@@ -1408,6 +1424,8 @@ def main():
             getattr(args, "web_host", shared.DEFAULT_WEB_HOST),
             getattr(args, "web_allow_public", False),
             getattr(args, "web_token", None),
+            web_allowed_hosts=getattr(args, "web_allowed_host", None),
+            web_use_tls=getattr(args, "web_tls", False),
             observe_port=getattr(args, "observe_port", 0),
             observer_token=getattr(args, "observer_token", None),
             stun_port=getattr(args, "stun_port", 0),

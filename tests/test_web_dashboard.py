@@ -1,179 +1,204 @@
-"""shomescale test suite - web dashboard tests."""
+"""shomescale test suite - console dashboard tests (P6 console contract).
 
+Ported from the legacy dashboard suite. Contract changes honoured here:
+  * the private read endpoints /api/status and /api/topology are retired:
+    they answer 404 "gone" and point at /api/v1 (Gone means GONE).
+  * the console page is a STATIC authenticated shell; every device value
+    renders client-side from the /api/v1 JSON API via textContent.
+  * auth is unconditional: anonymous visitors get 401 (JSON callers) or
+    302 -> /login (browsers), never data.
+"""
+
+import http.client
 import json
-import threading
-import time
-
-import sys
 import os
+import sys
+import tempfile
+import threading
+import unittest
+
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-from shomescale_web import DashboardHandler
-from http.server import HTTPServer
+import shomescale_api as api
+import shomescale_web as web
+from shomescale_store import PeersStore
+
+TOKEN = "dash-t...3456"
+PUB = "AAAA" + "A" * 40  # 44-char wg-key shape
 
 
-class MockPeersStore:
-    """Mock store for dashboard API testing."""
+class DashboardHarness:
+    """Real PeersStore + ApiContext + console server on loopback."""
 
     def __init__(self):
-        self.start_time = time.time()
-        self.peers_data = {
-            "uuid-1": {
-                "name": "node-a", "uuid": "uuid-1", "internal_ip": "100.64.0.1",
-                "pubkey": "AAAA", "endpoint": "1.1.1.1:51820", "online": True,
-                "last_hello": time.time() - 10, "time_since_hello": 10,
-                "key_generation": 1,
-            },
-            "uuid-2": {
-                "name": "node-b", "uuid": "uuid-2", "internal_ip": "100.64.0.2",
-                "pubkey": "BBBB", "endpoint": "2.2.2.2:51820", "online": False,
-                "last_hello": time.time() - 120, "time_since_hello": 120,
-                "key_generation": 1,
-            }
-        }
-        self.acls_data = {
-            "groups": {"group-a": ["node-a"]},
-            "isolations": [],
-        }
-        self.topology_edges = [
-            {"from": "uuid-1", "to": "uuid-2", "allowed": True},
-            {"from": "uuid-2", "to": "uuid-1", "allowed": True},
-        ]
-
-    def get_status(self):
-        return {
-            "uptime": time.time() - self.start_time,
-            "total_peers": len(self.peers_data),
-            "online": sum(1 for p in self.peers_data.values() if p["online"]),
-            "offline": sum(1 for p in self.peers_data.values() if not p["online"]),
-            "peers": list(self.peers_data.values()),
-        }
-
-    def get_topology(self):
-        return {
-            "nodes": [
-                {"_k": "uuid-1", "name": "node-a", "uuid": "uuid-1",
-                 "internal_ip": "100.64.0.1", "online": True},
-                {"_k": "uuid-2", "name": "node-b", "uuid": "uuid-2",
-                 "internal_ip": "100.64.0.2", "online": False},
-            ],
-            "edges": self.topology_edges,
-            "rules": self.acls_data,
-        }
-
-
-class TestDashboardAPI:
-    """Tests for JSON API endpoints using a real HTTP server + mock store."""
-
-    def setup_method(self):
-        self.store = MockPeersStore()
-        self.server = None
-        self.port = None
-
-    def _start_server(self):
-        """Start a real HTTP server bound to a random port."""
-        class Handler(DashboardHandler):
-            pass  # no need to override, store already set
-        self.server = HTTPServer(("127.0.0.1", 0), Handler)
-        self.server.RequestHandlerClass.store = self.store
-        self.port = self.server.server_address[1]
-        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.tmp = tempfile.TemporaryDirectory()
+        acls = os.path.join(self.tmp.name, "acls.json")
+        with open(acls, "w") as f:
+            json.dump({"groups": {}, "isolate": []}, f)
+        self.store = PeersStore(os.path.join(self.tmp.name, "peers.json"),
+                                acls)
+        self.ctx = api.ApiContext(get_store=lambda: self.store,
+                                  data_dir=self.tmp.name)
+        self.srv = web.make_server(self.store, port=0, host="127.0.0.1",
+                                   token=TOKEN, api_ctx=self.ctx)
+        self.port = self.srv.server_address[1]
+        self.thread = threading.Thread(target=self.srv.serve_forever,
+                                       daemon=True)
         self.thread.start()
-        time.sleep(0.2)
 
-    def teardown_method(self):
-        if self.server:
-            self.server.shutdown()
-            self.server.server_close()
+    def close(self):
+        self.srv.shutdown()
+        self.srv.server_close()
+        self.tmp.cleanup()
 
-    def _get_json(self, path):
-        """Make an HTTP GET request and parse JSON response."""
-        import urllib.request
-        url = f"http://127.0.0.1:{self.port}{path}"
-        req = urllib.request.Request(url)
-        with urllib.request.urlopen(req, timeout=5) as resp:
-            return json.loads(resp.read().decode()), resp.status
+    def req(self, method, path, body=None, cookie=None, accept=None):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        headers = {}
+        if cookie:
+            headers["Cookie"] = cookie
+        if accept:
+            headers["Accept"] = accept
+        data = None
+        if body is not None:
+            data = json.dumps(body).encode()
+            headers["Content-Type"] = "application/json"
+        try:
+            conn.request(method, path, body=data, headers=headers)
+            resp = conn.getresponse()
+            return resp.status, dict(resp.headers), resp.read().decode(
+                errors="replace")
+        finally:
+            conn.close()
 
-    def _get_html(self, path):
-        """Make an HTTP GET request and return raw HTML."""
-        import urllib.request
-        url = f"http://127.0.0.1:{self.port}{path}"
-        req = urllib.request.Request(url)
-        with urllib.request.urlopen(req, timeout=5) as resp:
-            return resp.read().decode(), resp.status
+    def login(self):
+        code, hdrs, _ = self.req("GET", f"/login?token={TOKEN}")
+        assert code == 200, code
+        return hdrs["Set-Cookie"].split(";")[0]
 
-    def test_status_endpoint_returns_json(self):
-        self._start_server()
-        data, status = self._get_json("/api/status")
-        assert status == 200
-        assert data["total_peers"] == 2
-        assert data["online"] == 1
-        assert data["offline"] == 1
+    def api(self, method, path, body=None):
+        code, _, payload = self.req(method, path, body=body,
+                                    cookie=self.cookie)
+        try:
+            data = json.loads(payload)
+        except ValueError:
+            data = None
+        return code, data, payload
 
-    def test_status_endpoint_has_peers(self):
-        self._start_server()
-        data, _ = self._get_json("/api/status")
-        names = [p["name"] for p in data["peers"]]
-        assert "node-a" in names
-        assert "node-b" in names
 
-    def test_topology_endpoint_returns_json(self):
-        self._start_server()
-        data, status = self._get_json("/api/topology")
-        assert status == 200
-        assert len(data["nodes"]) == 2
-        assert len(data["edges"]) == 2
-        assert "groups" in data["rules"]
-        assert "isolations" in data["rules"]
+class DashboardCase(unittest.TestCase):
 
-    def test_topology_nodes_have_required_fields(self):
-        self._start_server()
-        data, _ = self._get_json("/api/topology")
-        for node in data["nodes"]:
-            assert "name" in node
-            assert "uuid" in node
-            assert "internal_ip" in node
-            assert "online" in node
+    def setUp(self):
+        self.h = DashboardHarness()
+        self.h.cookie = self.h.login()
+        # two seeded devices replace the legacy MockPeersStore fixture
+        ok_a, ra = self.h.store.register("node-a", PUB, "1.1.1.1:51820")
+        ok_b, rb = self.h.store.register("node-b", PUB, "2.2.2.2:51820")
+        self.assertTrue(ok_a and ok_b)
+        self.addCleanup(self.h.close)
 
-    def test_dashboard_html_serves(self):
-        self._start_server()
-        html, status = self._get_html("/")
-        assert status == 200
-        assert "shomescale" in html
-        assert "auto-refreshes" in html
+    # -- the shell itself ---------------------------------------------------
 
-    def test_dashboard_has_tabs(self):
-        self._start_server()
-        html, _ = self._get_html("/")
-        assert "Peer List" in html
-        assert "ACL Topology" in html
-        assert "ACL Groups" in html
+    def test_console_page_requires_auth(self):
+        code, hdrs, _ = self.h.req("GET", "/", accept="text/html")
+        self.assertEqual(code, 302)
+        self.assertEqual(hdrs.get("Location"), "/login")
+        code, _, _ = self.h.req("GET", "/")
+        self.assertEqual(code, 401)
 
-    def test_dashboard_has_stats(self):
-        self._start_server()
-        html, _ = self._get_html("/")
-        assert "Total Peers" in html
-        assert "Online" in html
-        assert "Uptime" in html
-        assert "Isolations" in html
+    def test_console_html_serves(self):
+        code, _, html = self.h.req("GET", "/", cookie=self.h.cookie)
+        self.assertEqual(code, 200)
+        self.assertIn("shomescale console", html)
+
+    def test_console_has_tabs(self):
+        code, _, html = self.h.req("GET", "/", cookie=self.h.cookie)
+        self.assertEqual(code, 200)
+        for marker in ("Devices", "DNS", "Policy", "Audit", "Tokens",
+                       "tab-devices"):
+            self.assertIn(marker, html)
+
+    def test_console_has_stats(self):
+        code, _, html = self.h.req("GET", "/", cookie=self.h.cookie)
+        self.assertEqual(code, 200)
+        for marker in ("Total Peers", "Online", "Uptime",
+                       "totalPeers", "peerTable"):
+            self.assertIn(marker, html)
+
+    def test_console_page_is_static_no_device_data(self):
+        # Devices exist in the store, yet the page never embeds them: data
+        # can only arrive via the JSON API (stored-XSS defence).
+        code, _, html = self.h.req("GET", "/", cookie=self.h.cookie)
+        self.assertEqual(code, 200)
+        self.assertNotIn("node-a", html)
+        self.assertNotIn("1.1.1.1", html)
+
+    def test_appjs_requires_auth(self):
+        code, _, _ = self.h.req("GET", "/app.js")
+        self.assertEqual(code, 401)
+        code, hdrs, js = self.h.req("GET", "/app.js", cookie=self.h.cookie)
+        self.assertEqual(code, 200)
+        self.assertTrue(hdrs["Content-Type"].startswith(
+            "application/javascript"), hdrs["Content-Type"])
+        self.assertIn("loadDevices", js)
+
+    def test_login_assets_are_public(self):
+        for path, marker in (("/login", "Console token"),
+                             ("/login.js", "encodeURIComponent"),
+                             ("/style.css", "--bg")):
+            code, _, body = self.h.req("GET", path)
+            self.assertEqual(code, 200, path)
+            self.assertIn(marker, body)
+
+    # -- retired private endpoints -------------------------------------------
+
+    def test_legacy_read_endpoints_are_gone(self):
+        for path in ("/api/status", "/api/topology"):
+            code, _, body = self.h.req("GET", path, cookie=self.h.cookie)
+            self.assertEqual(code, 404, path)
+            data = json.loads(body)
+            self.assertEqual(data["error"], "gone")
+            self.assertIn("/api/v1/devices", data["msg"])
 
     def test_unknown_path_returns_404(self):
-        self._start_server()
-        import urllib.error
-        try:
-            self._get_html("/nonexistent")
-            assert False, "Should have raised 404"
-        except urllib.error.HTTPError as e:
-            assert e.code == 404
+        code, _, _ = self.h.req("GET", "/nonexistent",
+                                cookie=self.h.cookie)
+        self.assertEqual(code, 404)
 
-    def test_dashboard_has_graph_container(self):
-        self._start_server()
-        html, _ = self._get_html("/")
-        assert "graphSvg" in html
-        assert "ACL Topology" in html
+    def test_no_private_mutation_paths(self):
+        code, _, body = self.h.req("POST", "/approve",
+                                   body={}, cookie=self.h.cookie)
+        self.assertEqual(code, 405)
+        self.assertIn("/api/v1", json.loads(body)["msg"])
 
-    def test_dashboard_has_acl_tab(self):
-        self._start_server()
-        html, _ = self._get_html("/")
-        assert "tab-acls" in html
-        assert "aclContent" in html
+    # -- the sanctioned data surface -----------------------------------------
+
+    def test_devices_endpoint_lists_seeded(self):
+        code, data, _ = self.h.api("GET", "/api/v1/devices")
+        self.assertEqual(code, 200)
+        self.assertEqual(data["total"], 2)
+        names = sorted(d["name"] for d in data["devices"])
+        self.assertEqual(names, ["node-a", "node-b"])
+
+    def test_devices_have_required_fields(self):
+        code, data, _ = self.h.api("GET", "/api/v1/devices")
+        self.assertEqual(code, 200)
+        for dev in data["devices"]:
+            for field in ("name", "id", "internal_ip", "online"):
+                self.assertIn(field, dev)
+
+    def test_metrics_totals(self):
+        code, data, _ = self.h.api("GET", "/api/v1/metrics")
+        self.assertEqual(code, 200)
+        self.assertEqual(data["peers"]["total"], 2)
+
+    def test_device_view_carries_no_key_material(self):
+        code, _, payload = self.h.req("GET", "/api/v1/devices",
+                                      cookie=self.h.cookie)
+        self.assertEqual(code, 200)
+        low = payload.lower()
+        for needle in ("privkey", "private_key", "psk", '"pubkey"'):
+            self.assertNotIn(needle, low)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

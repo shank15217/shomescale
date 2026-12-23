@@ -142,16 +142,28 @@ def _fixture_tables(h):
     mutating route. SINGLE source shared by the matrix and the audit
     completeness tests."""
     tok_rec, _ = h.ctx.tokens.create("rev-me", ["logs:read"], 1)
+    rot_rec, _ = h.ctx.tokens.create("rot-me", ["logs:read"], 1)
     cli_rec, _ = h.ctx.clients.create("rev-cli", ["logs:read"])
     wh_rec, _ = h.ctx.webhooks.add("http://127.0.0.1:9/audit", ["none"],
                                    "audit")
     tok_id, cli_id, wh_id = tok_rec["id"], cli_rec["id"], wh_rec["id"]
+    rot_id = rot_rec["id"]
+    # P6 revert fixture: snapshot the live policy document so the revert
+    # target exists (restoring it byte-identically is the AC we gate on).
+    store = h.ctx.get_store()
+    h.ctx.policy_versions.snapshot_file(
+        store.acls.acls_file,
+        {"type": "console", "id": "fixture", "name": "fixture"},
+        "fixture-baseline")
+    revert_version = h.ctx.policy_versions.list(1, 0)[0][0]["id"]
     ids = {
         ("GET", "/devices/{id}"): h.uid_a,
         ("PATCH", "/devices/{id}"): h.uid_a,
         ("DELETE", "/devices/{id}"): h.uid_del,
         ("PUT", "/devices/{id}/dns"): h.uid_a,
+        ("POST", "/devices/{id}/approve"): h.uid_a,
         ("POST", "/tokens/{id}/revoke"): tok_id,
+        ("POST", "/tokens/{id}/rotate"): rot_id,
         ("POST", "/oauth/clients/{id}/revoke"): cli_id,
         ("DELETE", "/webhooks/{id}"): wh_id,
     }
@@ -170,6 +182,9 @@ def _fixture_tables(h):
         # Revoke endpoints ignore the body; {} keeps the completeness
         # fixture table total over the router table.
         ("POST", "/tokens/{id}/revoke"): {},
+        ("POST", "/tokens/{id}/rotate"): {},
+        ("POST", "/devices/{id}/approve"): {},
+        ("POST", "/policy/revert"): {"version": revert_version},
         ("POST", "/oauth/clients/{id}/revoke"): {},
     }
     return ids, bodies

@@ -18,7 +18,11 @@ THIRD type owned by that card; do not merge them):
                  verify; revoking the CLIENT stops new tokens at once,
                  in-flight tokens age out within <=1 h — documented).
 
-Scopes: ``devices|dns|policy|logs|metrics : read|write``.
+Scopes: ``devices|dns|policy|logs|metrics : read|write`` plus the P6
+``devices:keys`` scope — WITHOUT it no device view carries ``pubkey``
+("peer pubkey out of the default payload", R4 §6 W5). The browser console
+session holds every scope EXCEPT ``devices:keys``; operator API keys can
+be issued with it when WireGuard key material is legitimately needed.
 Decision (P5): token/webhook MANAGEMENT rides the ``policy`` scope
 (credentials & integration config), webhook EVENT READ rides ``logs``.
 
@@ -64,7 +68,12 @@ API_KEY_MIN_DAYS, API_KEY_MAX_DAYS = 1, 90
 
 RESOURCES = ("devices", "dns", "policy", "logs", "metrics")
 MODES = ("read", "write")
-ALL_SCOPES = frozenset(f"{r}:{m}" for r in RESOURCES for m in MODES)
+# P6: privileged extra scope for WireGuard public-key material. Deliberately
+# NOT part of the resource x mode product so "read"/"write" listings can
+# never grow into it by accident.
+KEYS_SCOPE = "devices:keys"
+ALL_SCOPES = frozenset(f"{r}:{m}" for r in RESOURCES for m in MODES) | {
+    KEYS_SCOPE}
 
 MAX_HEADER_BYTES = 16 * 1024
 MAX_BODY_BYTES = 1 * 1024 * 1024
@@ -224,6 +233,29 @@ class ApiKeyStore(_JsonStore):
         if len(parts) != 3 or parts[0] != "ak" or not parts[1] or not parts[2]:
             raise _unauthorized("malformed_key", "bad API key format")
         return "ak_" + parts[1], parts[2]
+
+    def rotate(self, key_id: str, days: int) -> Tuple[dict, str]:
+        """In-place rotation: same id/name/scopes, fresh secret and
+        expiry window. The old secret dies with the save; 'revoke this
+        token id' kills the rotated key too (identity is the id)."""
+        with self.lock:
+            rec = self._find_unlocked(key_id)
+            if rec is None:
+                raise ApiError(404, {"error": "not_found",
+                                     "msg": "no such token"})
+            if rec.get("revoked_at"):
+                raise ApiError(409, {"error": "token_not_valid",
+                                     "msg": "revoked tokens cannot be "
+                                            "rotated"})
+            secret = (API_KEY_PREFIX + key_id + "_" +
+                      secrets.token_urlsafe(32))
+            now = time.time()
+            rec["secret_hash"] = _hash_secret(secret)
+            rec["key_hint"] = secret[:12] + "…"
+            rec["expires_at"] = round(now + int(days) * 86400, 3)
+            rec["last_used_at"] = None
+            self._save_unlocked()
+        return dict(rec), secret
 
     def revoke(self, key_id: str) -> dict:
         with self.lock:
@@ -794,6 +826,7 @@ class ApiContext:
         self.webhooks = WebhookStore(os.path.join(data_dir, WEBHOOKS_FILE))
         self.dispatcher = WebhookDispatcher(self.webhooks)
         self.dns = DnsDocument(os.path.join(data_dir, DNSDOC_FILE))
+        self.policy_versions = PolicyVersions(data_dir)
         self.audit = shomescale_audit.AuditChain(
             os.path.join(data_dir, shomescale_audit.AUDIT_FILENAME))
         self.requests_total = 0
@@ -833,22 +866,24 @@ def _store_or_503(ctx: ApiContext):
     return store
 
 
-def _device_public(uid: str, info: dict, store) -> dict:
+def _device_public(uid: str, info: dict, store,
+                   include_keys: bool = False) -> dict:
     """Device view. PRIVATE key material is never part of it (G1); the
-    WireGuard public key is operator-visible. CALLER MUST HOLD store.lock
-    (PeersStore.lock is non-reentrant; _is_revoked_unlocked is used)."""
+    WireGuard public key appears ONLY when the caller holds the
+    ``devices:keys`` scope (P6: pubkey is out of the default payload).
+    CALLER MUST HOLD store.lock (PeersStore.lock is non-reentrant;
+    _is_revoked_unlocked is used)."""
     rec: dict = {}
     try:
         if info.get("device_id"):
             rec = store.devices.get(info["device_id"]) or {}
     except Exception:
         rec = {}
-    return {
+    view = {
         "id": uid,
         "device_id": info.get("device_id") or "",
         "name": info.get("name"),
         "internal_ip": info.get("internal_ip"),
-        "pubkey": info.get("pubkey"),
         "endpoint": info.get("endpoint"),
         "online": bool(info.get("online")),
         "revoked": store._is_revoked_unlocked(uid),
@@ -857,16 +892,58 @@ def _device_public(uid: str, info: dict, store) -> dict:
         "registered_at": info.get("registered_at", 0),
         "last_seen": info.get("last_hello", 0),
     }
+    if include_keys:
+        view["pubkey"] = info.get("pubkey")
+    return view
+
+
+def _matches_filters(d: dict, q: str, tag: str, online: Optional[bool],
+                     revoked: Optional[bool]) -> bool:
+    if q:
+        hay = " ".join(str(d.get(k) or "") for k in
+                       ("name", "id", "device_id", "internal_ip",
+                        "endpoint")).lower()
+        if q.lower() not in hay:
+            return False
+    if tag and tag not in (d.get("tags") or []):
+        return False
+    if online is not None and bool(d.get("online")) != online:
+        return False
+    if revoked is not None and bool(d.get("revoked")) != revoked:
+        return False
+    return True
+
+
+def _tri(v) -> Optional[bool]:
+    """Parse an optional tri-state query flag ('true'/'false'/absent)."""
+    if v is None or v == "":
+        return None
+    s = str(v).lower()
+    if s in ("true", "1", "yes"):
+        return True
+    if s in ("false", "0", "no"):
+        return False
+    raise ApiError(400, {"error": "bad_request",
+                         "msg": "flag must be true or false"})
 
 
 @route("GET", "/devices", "devices:read", False)
 def h_devices_list(req, ctx, p, principal):
     store = _store_or_503(ctx)
+    keys = KEYS_SCOPE in principal["scopes"]
     with store.lock:
-        items = [_device_public(uid, dict(info), store)
+        items = [_device_public(uid, dict(info), store,
+                                include_keys=keys)
                  for uid, info in store.peers.items()]
     items.sort(key=lambda d: (d["revoked"], d["name"] or ""))
-    limit = min(int(req.q("limit", 500) or 500), 2000)
+    # P6: server-side filtering BEFORE pagination — a filtered page must
+    # never be silently short, and 'total' means 'matching this filter'.
+    items = [d for d in items
+             if _matches_filters(d, str(req.q("q", "") or ""),
+                                 str(req.q("tag", "") or ""),
+                                 _tri(req.q("online")),
+                                 _tri(req.q("revoked")))]
+    limit = min(int(req.q("limit", 200) or 200), 2000)
     offset = max(int(req.q("offset", 0) or 0), 0)
     return 200, {"devices": items[offset:offset + limit],
                  "total": len(items), "offset": offset, "limit": limit}
@@ -894,7 +971,9 @@ def h_devices_get(req, ctx, p, principal):
         if info is None:
             raise ApiError(404, {"error": "not_found",
                                  "msg": "no such device"})
-        return 200, _device_public(uid, dict(info), store)
+        return 200, _device_public(uid, dict(info), store,
+                                   include_keys=KEYS_SCOPE
+                                   in principal["scopes"])
 
 
 @route("PATCH", "/devices/{id}", "devices:write", True)
@@ -974,6 +1053,45 @@ def h_devices_delete(req, ctx, p, principal):
     return 200, {"revoked": True, "id": uid}
 
 
+@route("POST", "/devices/{id}/approve", "devices:write", True)
+def h_devices_approve(req, ctx, p, principal):
+    """Console 'approve device': the admin-side gate flip.
+
+    shomescale has no pending-enrolment device state (registration is
+    automatic; the ADMIN GATE is what makes power effective). Approving
+    therefore = (a) unrevoke if the device was removed, and (b) approve
+    every route advertisement the device has pending at the route gate
+    (shomescale_routes T2/T3 validation still applies per prefix — a
+    conflicting prefix is refused, not forced). This is the documented
+    answer for R4 §6 W5 'approve device'; it never invents a state the
+    coordination plane does not have.
+    """
+    store = _store_or_503(ctx)
+    uid = _find_uid(store, p["id"])
+    unrevoked = False
+    with store.lock:
+        was_revoked = store._is_revoked_unlocked(uid)
+    if was_revoked:
+        ok, resp = store.unrevoke_peer(uid)
+        if not ok:
+            raise ApiError(409, {"error": "unrevoke_failed", "detail": resp})
+        unrevoked = True
+    approved, refused = [], []
+    for row in store.list_routes():
+        if row["uuid"] != uid or row["approved"]:
+            continue
+        ok, resp = store.approve_route(uid, row["cidr"],
+                                       mode=row.get("mode") or "nat")
+        if ok:
+            approved.append(row["cidr"])
+        else:
+            refused.append({"cidr": row["cidr"],
+                            "reason": (resp or {}).get("error",
+                                                       "approval_refused")})
+    return 200, {"id": uid, "unrevoked": unrevoked,
+                 "approved_routes": approved, "refused_routes": refused}
+
+
 @route("GET", "/dns", "dns:read", False)
 def h_dns_get(req, ctx, p, principal):
     _store_or_503(ctx)
@@ -1025,18 +1143,179 @@ def h_policy_put(req, ctx, p, principal):
     if not path:
         raise ApiError(409, {"error": "policy_file_unconfigured",
                              "msg": "server has no --acls path"})
+    superseded = ctx.policy_versions.snapshot_file(
+        path, principal, "replaced-by-PUT")
     tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(doc, f, indent=2)
     os.replace(tmp, path)
     store.reload_acls()
-    return 200, {"updated": True, "epoch": store.epoch}
+    # Link the audit record to the version this write displaced, so the
+    # console audit view can offer "undo to here" (revert-from-audit).
+    req.audit_detail = {"superseded_version": (superseded or {}).get("id")}
+    return 200, {"updated": True, "epoch": store.epoch,
+                 "superseded_version": (superseded or {}).get("id")}
+
+
+# --- policy history & revert (P6) -------------------------------------------
+#
+# Model: every SUPERSEDED policy document is stored byte-exact before the
+# write that replaces it (content-addressed blob + JSONL-free JSON index).
+# The live file is the current state; history holds everything it grew out
+# of, including documents displaced by a revert itself — history is
+# append-only, so nothing is ever lost by reverting. Revert then restores
+# the stored bytes verbatim (no JSON re-serialisation: byte-identical is
+# the acceptance criterion) and, being a mutating route, audited exactly
+# like any other write.
+
+POLICY_VERSIONS_FILE = "policy_versions.json"
+
+
+class PolicyVersions:
+    """Byte-exact history of the policy document (P6 revert support)."""
+
+    def __init__(self, data_dir: str):
+        self.index_path = os.path.join(data_dir, POLICY_VERSIONS_FILE)
+        self.blob_dir = os.path.join(data_dir, "policy_versions")
+        self.lock = threading.Lock()
+        os.makedirs(self.blob_dir, exist_ok=True)
+        self._index: List[dict] = self._load()
+
+    def _load(self) -> List[dict]:
+        try:
+            with open(self.index_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            return data if isinstance(data, list) else []
+        except (OSError, ValueError):
+            return []
+
+    def _save_unlocked(self):
+        tmp = self.index_path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(self._index, f, indent=2)
+        os.replace(tmp, self.index_path)
+        try:
+            os.chmod(self.index_path, 0o600)
+        except OSError:
+            pass
+
+    def snapshot_bytes(self, data: bytes, principal: dict,
+                       cause: str) -> dict:
+        """Store one superseded document. Returns the version entry."""
+        sha = hashlib.sha256(data).hexdigest()
+        entry = {
+            "id": "pv_" + sha[:16],
+            "sha256": sha,
+            "size": len(data),
+            "saved_at": round(time.time(), 3),
+            "cause": cause,
+            "actor": (principal or {}).get("name")
+                     or (principal or {}).get("id"),
+        }
+        blob = os.path.join(self.blob_dir, sha)
+        with self.lock:
+            if not os.path.exists(blob):
+                with open(blob, "wb") as f:
+                    f.write(data)
+                try:
+                    os.chmod(blob, 0o600)
+                except OSError:
+                    pass
+            if not self._index or self._index[-1]["sha256"] != sha:
+                self._index.append(entry)
+                self._save_unlocked()
+            return entry
+
+    def snapshot_file(self, path: str, principal: dict,
+                      cause: str) -> Optional[dict]:
+        """Snapshot the on-disk document if it exists (first-ever write
+        records the genesis document as the first history entry)."""
+        try:
+            with open(path, "rb") as f:
+                data = f.read()
+        except OSError:
+            return None
+        return self.snapshot_bytes(data, principal, cause)
+
+    def get_entry(self, version_id: str) -> dict:
+        for e in reversed(self._index):
+            if e["id"] == version_id:
+                return e
+        raise ApiError(404, {"error": "version_not_found",
+                             "msg": f"no policy version {version_id!r}"})
+
+    def read_bytes(self, entry: dict) -> bytes:
+        with open(os.path.join(self.blob_dir, entry["sha256"]), "rb") as f:
+            data = f.read()
+        if hashlib.sha256(data).hexdigest() != entry["sha256"]:
+            raise ApiError(500, {"error": "version_corrupt",
+                                 "msg": "stored policy blob failed its "
+                                        "content hash"})
+        return data
+
+    def list(self, limit: int, offset: int) -> Tuple[List[dict], int]:
+        with self.lock:
+            newest_first = list(reversed(self._index))
+        total = len(newest_first)
+        return newest_first[offset:offset + limit], total
+
+
+@route("GET", "/policy/history", "policy:read", False)
+def h_policy_history(req, ctx, p, principal):
+    limit = min(int(req.q("limit", 50) or 50), 500)
+    offset = max(int(req.q("offset", 0) or 0), 0)
+    items, total = ctx.policy_versions.list(limit, offset)
+    return 200, {"versions": items, "total": total,
+                 "offset": offset, "limit": limit}
+
+
+@route("POST", "/policy/revert", "policy:write", True)
+def h_policy_revert(req, ctx, p, principal):
+    """Restore a prior policy document BYTE-EXACTLY, audited as its own
+    event (the mutating-route audit is this endpoint's audit entry)."""
+    store = _store_or_503(ctx)
+    body = req.json()
+    version_id = body.get("version")
+    if not isinstance(version_id, str) or not version_id:
+        raise ApiError(400, {"error": "bad_request",
+                             "msg": "body needs string 'version'"})
+    entry = ctx.policy_versions.get_entry(version_id)
+    restore = ctx.policy_versions.read_bytes(entry)
+    path = store.acls.acls_file
+    if not path:
+        raise ApiError(409, {"error": "policy_file_unconfigured",
+                             "msg": "server has no --acls path"})
+    no_op = False
+    try:
+        with open(path, "rb") as f:
+            no_op = f.read() == restore
+    except OSError:
+        pass
+    if not no_op:
+        # The document being displaced joins history first — a revert is
+        # itself reversible.
+        ctx.policy_versions.snapshot_file(path, principal,
+                                          "replaced-by-revert")
+        tmp = path + ".tmp"
+        with open(tmp, "wb") as f:
+            f.write(restore)
+        os.replace(tmp, path)
+        store.reload_acls()
+    req.audit_detail = {"restored_version": entry["id"], "no_op": no_op}
+    return 200, {"reverted_to": entry["id"], "sha256": entry["sha256"],
+                 "no_op": no_op, "epoch": store.epoch}
 
 
 @route("GET", "/logs", "logs:read", False)
 def h_logs(req, ctx, p, principal):
-    limit = min(int(req.q("limit", 100) or 100), 1000)
-    return 200, {"events": ctx.audit.tail(limit)}
+    # P6 console paging: cursor over seq (newest first) + action filter.
+    limit = min(int(req.q("limit", 50) or 50), 500)
+    before = req.q("before_seq")
+    before_seq = int(before) if before not in (None, "") else None
+    action = str(req.q("action", "") or "") or None
+    events, nxt = ctx.audit.window(before_seq=before_seq, limit=limit,
+                                   action=action)
+    return 200, {"events": events, "next_before_seq": nxt}
 
 
 @route("GET", "/logs/verify", "logs:read", False)
@@ -1096,6 +1375,35 @@ def h_tokens_revoke(req, ctx, p, principal):
     rec = ctx.tokens.revoke(p["id"])
     return 200, {"token": {k: v for k, v in rec.items()
                            if k != "secret_hash"}}
+
+
+@route("POST", "/tokens/{id}/rotate", "policy:write", True)
+def h_tokens_rotate(req, ctx, p, principal):
+    """Console 'rotate token': fresh secret and expiry window for the
+    SAME token id, in one audited action. The new secret is shown exactly
+    once, like /tokens POST."""
+    body = req.json() if req.body else {}
+    old = None
+    for t in ctx.tokens.list():
+        if t["id"] == p["id"]:
+            old = t
+            break
+    if old is None:
+        raise ApiError(404, {"error": "not_found", "msg": "no such token"})
+    if old.get("status") != "valid":
+        raise ApiError(409, {"error": "token_not_valid",
+                             "msg": "only a valid token can be rotated"})
+    try:
+        days = int(body.get("days", 30))
+    except (TypeError, ValueError):
+        raise ApiError(400, {"error": "bad_request",
+                             "msg": "days must be an integer"}) from None
+    rec, secret = ctx.tokens.rotate(p["id"], days)
+    return 201, {"token": {k: v for k, v in rec.items()
+                           if k != "secret_hash"},
+                 "rotated_from": p["id"],
+                 "api_key": secret,
+                 "note": "store this now; it cannot be retrieved later"}
 
 
 @route("GET", "/oauth/clients", "policy:read", False)
@@ -1199,7 +1507,8 @@ def handle_api_connection(conn: socket.socket, ctx: ApiContext,
         if req is None:
             return
         ctx.requests_total += 1
-        _dispatch(req, ctx, conn, addr)
+        status, body = dispatch_request(req, ctx, addr)
+        send_response(conn, status, body)
     except Exception:
         logger.exception("API handler failure from %s", addr)
         try:
@@ -1214,48 +1523,51 @@ def handle_api_connection(conn: socket.socket, ctx: ApiContext,
             pass
 
 
-def _dispatch(req: Request, ctx: ApiContext, conn: socket.socket,
-              addr: Tuple[str, int]):
-    # 401 BEFORE 404: an unauthenticated caller must not probe routes.
-    is_public = False
+def dispatch_request(req: Request, ctx: ApiContext, addr,
+                     principal: Optional[dict] = None,
+                     ) -> Tuple[int, dict]:
+    """Route+authorize one API request and return (status, body). Socket
+    agnostic: the TLS ALPN path and the P6 console's in-process proxy path
+    share EXACTLY this code, so the console has no private mutation path —
+    it runs the same router, scopes, audit and redaction.
+
+    ``principal``: pre-authenticated caller (console session). When None
+    the request authenticates from its own Bearer header."""
     try:
-        candidate, params = None, {}
-        for r in ROUTES:
-            m = r.regex.match(req.path)
-            if m and r.method == req.method:
-                candidate, params = r, m.groupdict()
-                break
-        is_public = bool(candidate and candidate.public)
-    except Exception:
         is_public = False
-
-    if not req.path.startswith(API_PREFIX + "/") and req.path != API_PREFIX:
-        # Never served on the coordination framing; a hard, data-free 404.
-        send_response(conn, 404, {"error": "not_found"})
-        return
-
-    principal: dict
-    if is_public:
-        principal = {"type": "public", "id": None, "scopes": set()}
-    else:
         try:
-            principal = authenticate(req, ctx)
-        except ApiError as e:
-            send_response(conn, e.status, e.body)
-            return
+            candidate, params = None, {}
+            for r in ROUTES:
+                m = r.regex.match(req.path)
+                if m and r.method == req.method:
+                    candidate, params = r, m.groupdict()
+                    break
+            is_public = bool(candidate and candidate.public)
+        except Exception:
+            is_public = False
 
-    try:
+        if not req.path.startswith(API_PREFIX + "/") and \
+                req.path != API_PREFIX:
+            # Never served on the coordination framing; a hard,
+            # data-free 404.
+            return 404, {"error": "not_found"}
+
+        if principal is None:
+            if is_public:
+                principal = {"type": "public", "id": None, "scopes": set()}
+            else:
+                principal = authenticate(req, ctx)
+
         r, params = _match(req.method, req.path)
         if r.scope:
             _require(principal, r.scope)
         status, body = r.handler(req, ctx, params, principal)
     except ApiError as e:
-        send_response(conn, e.status, e.body)
-        return
+        return e.status, e.body
 
     if r.mutating:
         _record_mutation(ctx, r, req, params, principal, addr, status, body)
-    send_response(conn, status, body)
+    return status, body
 
 
 def _require(principal: dict, scope: str):
@@ -1305,6 +1617,13 @@ def _record_mutation(ctx: ApiContext, r: Route, req: Request,
     event sharing the record's event id (G8)."""
     snapshot = _body_snapshot(req)
     event_id = None
+    # Handlers may attach structured, already-validated ids for the audit
+    # trail (e.g. the policy version superseded by a write).
+    extra = getattr(req, "audit_detail", None)
+    detail = {"scopes": sorted(principal.get("scopes", ())),
+              "path": req.path, "body": snapshot}
+    if isinstance(extra, dict):
+        detail["audit_detail"] = _redact(extra)
     try:
         record = ctx.audit.append({
             "actor": {"type": principal.get("type"),
@@ -1315,8 +1634,7 @@ def _record_mutation(ctx: ApiContext, r: Route, req: Request,
             "target": "/".join(f"{k}={v}" for k, v in sorted(params.items()))
                       or req.path,
             "result": f"http_{status}",
-            "detail": {"scopes": sorted(principal.get("scopes", ())),
-                       "path": req.path, "body": snapshot},
+            "detail": detail,
         })
         event_id = record["event_id"]
     except Exception:

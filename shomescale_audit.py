@@ -44,6 +44,30 @@ def record_hash(prev: str, record: dict) -> str:
         (prev + "|" + _canonical(body)).encode("utf-8")).hexdigest()
 
 
+def _action_forms(action: str):
+    """Matchable spellings of a recorded audit action: the raw string and
+    dotted event vocabularies, so the console can filter with
+    'policy.put' and find 'PUT /policy'."""
+    raw = str(action).strip()
+    out = {raw.lower()}
+    parts = raw.split(" ", 1)
+    if len(parts) == 2 and parts[1].startswith("/"):
+        method = parts[0].lower()
+        segs = [s for s in parts[1].strip("/").split("/") if s]
+        if segs:
+            dotted = ".".join(segs).lower()
+            out |= {dotted, dotted + "." + method, method + "." + dotted}
+    return out
+
+
+def _action_matches(record_action, needle) -> bool:
+    """Case-insensitive substring match against any accepted spelling."""
+    a = str(needle).strip().lower()
+    if not a:
+        return True
+    return any(a in form for form in _action_forms(str(record_action)))
+
+
 class AuditChain:
     """Thread-safe append-only hash-chained log (JSONL on disk)."""
 
@@ -132,6 +156,55 @@ class AuditChain:
                         out.pop(0)
         out.reverse()
         return out
+
+    def window(self, before_seq: Optional[int] = None,
+               limit: int = 50, action: Optional[str] = None
+               ) -> Tuple[List[dict], Optional[int]]:
+        """Paged window of the chain, newest first (P6 console/logs view).
+
+        Returns ``(records, next_before_seq)``: records have
+        ``seq < before_seq`` (or any seq when None), optionally filtered by
+        a substring of ``action``, capped at ``limit``; ``next_before_seq``
+        is the seq to pass on the following page, or None when exhausted.
+        Filtering happens BEFORE capping, so a page is never silently
+        short unless the chain is."""
+        limit = max(1, min(int(limit), 500))
+        out: List[dict] = []
+        nxt: Optional[int] = None
+        if not os.path.exists(self.path):
+            return out, None
+        with self.lock:
+            with open(self.path, "r", encoding="utf-8",
+                      errors="replace") as f:
+                for line in f:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        rec = json.loads(line)
+                    except ValueError:
+                        continue
+                    seq = rec.get("seq")
+                    if not isinstance(seq, int):
+                        continue
+                    if before_seq is not None and seq >= before_seq:
+                        continue
+                    if action:
+                        if not _action_matches(rec.get("action", ""),
+                                               action):
+                            continue
+                    out.append(rec)
+                    if len(out) > limit:
+                        out.pop(0)
+        if len(out) < limit:
+            nxt = None  # exhausted: no older page exists
+        elif out:
+            # out is in append (ascending-seq) order here: the OLDEST
+            # record of this page is out[0], NOT the last one.
+            oldest = out[0].get("seq")
+            nxt = int(oldest) if isinstance(oldest, int) else None
+        out.reverse()
+        return out, nxt
 
     def verify(self) -> Tuple[bool, int]:
         """Re-walk the chain. Returns (ok, bad_seq); bad_seq = 0 when the
