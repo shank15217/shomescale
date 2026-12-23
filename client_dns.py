@@ -34,6 +34,7 @@ import time
 
 import shared
 import client_resolvers
+import client_stub
 from shomescale_dns_policy import (DnsPolicy, PolicyError,
                                    render_resolver_config)
 
@@ -46,9 +47,17 @@ RESOLV_CONF_BACKUP = "/etc/resolv.conf.shomescale.bak"
 RESOLV_META = RESOLV_CONF_BACKUP + ".meta"
 MANAGED_MARKER = "# Managed by shomescale client"
 PEER_HOSTS = "/var/lib/shomescale/peer-hosts"
-# The address our dnsmasq answers on (P4 will add the reserved Quad100
-# address alongside it).
+# The address our dnsmasq answers on. P4 adds the reserved Quad100
+# address alongside it (client_stub places it /32 on loopback; the stub
+# binds BOTH while the system resolvers keep pointing at loopback — the
+# reserved address is the stable `dig @<reserved>` target, docs/
+# QUAD100-STUB.md).
 LISTEN_ADDRESS = "127.0.0.1"
+STUB_ADDRESS = shared.STUB_ADDRESS
+# Device-local address lifecycle (P4). Module attributes so the P3 fake
+# worlds retarget them; the recorders prove refusal paths place NOTHING.
+STUB_PLACER = client_stub.place
+STUB_REMOVER = client_stub.remove
 # Adapter lifecycle state (see client_resolvers / docs/DNS-RESOLVERS.md).
 ADAPTER_STATE = client_resolvers.ADAPTER_STATE
 # Prefix for manager-world probes (/run/systemd/resolve etc.). "" in
@@ -360,8 +369,21 @@ def setup_dns(server_ip, server_dns_port=53, accept_dns=None):
         return {"applied": False,
                 "reason": "no supported resolver adapter detected"}
 
+    # P4: place the reserved device-local address BEFORE starting our
+    # dnsmasq. Every refusal path above leaves the host untouched —
+    # placement happens here and nowhere earlier. A placement failure
+    # degrades to loopback-only service (loudly), it never aborts DNS.
+    stub = STUB_PLACER()
+    listen_addresses = [LISTEN_ADDRESS]
+    if stub.get("ok"):
+        listen_addresses.append(STUB_ADDRESS)
+    else:
+        logger.warning("stub address %s not placed (%s): serving loopback "
+                       "only", STUB_ADDRESS, stub.get("reason"))
+
     # Write our dnsmasq config and (re)start OUR instance only.
-    _write_dnsmasq_conf(server_ip, server_dns_port)
+    _write_dnsmasq_conf(server_ip, server_dns_port,
+                        listen_addresses=listen_addresses)
     _stop_own_dnsmasq()
     _start_dnsmasq()
 
@@ -375,6 +397,7 @@ def setup_dns(server_ip, server_dns_port=53, accept_dns=None):
         _stop_own_dnsmasq()
         if os.path.exists(DNSMASQ_CONF):
             os.remove(DNSMASQ_CONF)
+        STUB_REMOVER()
         client_resolvers.clear_state(paths)
         return {"applied": False, "adapter": adapter.name,
                 "reason": f"apply failed: {detail}"}
@@ -385,13 +408,16 @@ def setup_dns(server_ip, server_dns_port=53, accept_dns=None):
         _stop_own_dnsmasq()
         if os.path.exists(DNSMASQ_CONF):
             os.remove(DNSMASQ_CONF)
+        STUB_REMOVER()
         client_resolvers.clear_state(paths)
         return {"applied": False, "adapter": adapter.name,
                 "reason": "verify failed after apply"}
 
     logger.info("DNS setup complete via %s adapter. *.shomescale -> %s "
-                "(port %d)", adapter.name, server_ip, server_dns_port)
-    return {"applied": True, "adapter": adapter.name}
+                "(port %d). Stub listens on %s", adapter.name, server_ip,
+                server_dns_port, ", ".join(listen_addresses))
+    return {"applied": True, "adapter": adapter.name,
+            "listen_addresses": listen_addresses}
 
 
 def clean_dns():
@@ -414,11 +440,21 @@ def clean_dns():
         os.remove(DNSMASQ_CONF)
         logger.info("Removed dnsmasq config %s", DNSMASQ_CONF)
 
+    # P4: drop the reserved stub address, but only if WE recorded placing
+    # it (client_stub ownership rule).
+    STUB_REMOVER()
+
     changed = bool(state) or os.path.exists(RESOLV_CONF_BACKUP)
     client_resolvers.clear_state(paths)
     logger.info("DNS cleanup complete (adapter %s, preserved-rule aware)",
                 adapter.name)
     return {"changed": changed, "adapter": adapter.name}
+
+
+def _adapter_state_snapshot():
+    """Persisted adapter lifecycle state (or None) — the same crash-safe
+    source clean_dns() uses; read-only, for the settings UI."""
+    return client_resolvers.load_state(_adapter_paths())
 
 
 def resync_dns(server_ip=None, server_dns_port=53):
@@ -483,21 +519,29 @@ def _atomic_write(path, content):
     os.replace(tmp, path)
 
 
-def _write_dnsmasq_conf(server_ip, server_dns_port, hosts_file=None):
+def _write_dnsmasq_conf(server_ip, server_dns_port, hosts_file=None,
+                        listen_addresses=None):
     """Write dnsmasq config.
 
     Resolution order for *.shomescale (design §4.6.5):
       1. locally materialised peer records (addn-hosts) — works during a
          control-plane outage;
       2. directory-server DNS — fallback only.
+
+    P4: one ``listen-address`` line per bind target (loopback plus the
+    reserved stub address while placed). Mesh names are answered locally
+    from addn-hosts, so they resolve even with every upstream dead.
     """
     os.makedirs(os.path.dirname(DNSMASQ_CONF), exist_ok=True)
     upstream_lines = "\n".join(f"server={ns}" for ns in _upstream_ns)
     hosts_file = hosts_file if hosts_file is not None else PEER_HOSTS
+    listen_lines = "\n".join(
+        "listen-address=%s" % a
+        for a in (listen_addresses or [LISTEN_ADDRESS]))
     content = f"""
 # shomescale DNS forwarding config
 # Generated by shomescale client - DO NOT EDIT
-listen-address=127.0.0.1
+{listen_lines}
 no-resolv
 # Forward all queries to the gateway/upstream nameservers
 {upstream_lines}

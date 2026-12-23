@@ -33,6 +33,11 @@ ALLOWLIST = {
     "test_netns_s2.py": "bind() appears inside a quoted python -c script "
         "string executed INSIDE an isolated netns testbed (never a host "
         "listener); added on network-train stage D merge of S2",
+    "client_settings_ui.py": "P4 device-local settings UI: binds ONLY "
+        "127.0.0.1 plus the reserved Quad100 stub address while client_stub "
+        "has it placed /32 on loopback (bind_addresses() hard-filters every "
+        "other host; 100.64.0.100 is CGNAT device-local, never a routable "
+        "listener); landed on feat/quad100-stub-t_d5c2e80d",
     "test_dns_wire_conformance.py": "G4 client-source enforcement probes: "
         "bind((probe_ip, 0)) tests whether a candidate SOURCE address "
         "exists on this host (ephemeral port, outbound conformance probes), "

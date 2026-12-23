@@ -410,6 +410,20 @@ def dns_sandbox(tmp_path, monkeypatch):
     monkeypatch.setattr(client_dns, "_start_dnsmasq", fake_start)
     monkeypatch.setattr(client_dns, "_stop_own_dnsmasq", lambda timeout=5: calls.__setitem__("stop", calls["stop"] + 1))
 
+    # P4: never let the reserved-address placer touch host addressing
+    # from a unit test; count the calls so refusal paths can assert zero.
+    calls["stub_place"] = 0
+    calls["stub_remove"] = 0
+    monkeypatch.setattr(
+        client_dns, "STUB_PLACER",
+        lambda *a, **kw: (calls.__setitem__(
+            "stub_place", calls["stub_place"] + 1), {"ok": True})[1])
+    monkeypatch.setattr(
+        client_dns, "STUB_REMOVER",
+        lambda *a, **kw: (calls.__setitem__(
+            "stub_remove", calls["stub_remove"] + 1),
+            {"ok": True, "removed": True})[1])
+
     # Trap any subprocess use: the forbidden sweep token must never appear.
     # Built by concatenation so the G5 grep gate stays green.
     FORBIDDEN = "pk" + "ill"

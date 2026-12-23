@@ -31,6 +31,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 import client_daemon
 import client_dns
 import client_resolvers
+import shared
 
 ORIGINAL_RESOLV = "nameserver 192.168.1.1\nsearch lab.local\n"
 
@@ -187,6 +188,21 @@ def world(tmp_path, monkeypatch):
                         lambda timeout=5: calls.__setitem__(
                             "stop", calls["stop"] + 1))
 
+    # P4: fake the reserved-address placement (the real placer shells
+    # out to `ip`; a unit suite must never touch host addressing). The
+    # recorders also prove refusal paths place NOTHING.
+    calls["stub_place"] = 0
+    calls["stub_remove"] = 0
+    monkeypatch.setattr(
+        client_dns, "STUB_PLACER",
+        lambda *a, **kw: (calls.__setitem__(
+            "stub_place", calls["stub_place"] + 1), {"ok": True})[1])
+    monkeypatch.setattr(
+        client_dns, "STUB_REMOVER",
+        lambda *a, **kw: (calls.__setitem__(
+            "stub_remove", calls["stub_remove"] + 1),
+            {"ok": True, "removed": True})[1])
+
     old_path = os.environ.get("PATH", "")
     monkeypatch.setenv("PATH", str(bin_dir) + os.pathsep + old_path)
     monkeypatch.setenv("SHS_FAKE_STATE", str(tmp_path / "fake-state"))
@@ -275,7 +291,10 @@ class TestManagerAdapters:
         world["resolv"].symlink_to(stub)
 
         st = client_dns.setup_dns("100.64.0.10")
-        assert st == {"applied": True, "adapter": "systemd-resolved"}
+        # P4: status carries the dnsmasq bind set (loopback + reserved).
+        assert st == {"applied": True, "adapter": "systemd-resolved",
+                      "listen_addresses": [client_dns.LISTEN_ADDRESS,
+                                           client_dns.STUB_ADDRESS]}
         log = _tool_log(world)
         assert "resolvectl dns wg0 127.0.0.1" in log
         assert "resolvectl domain wg0 ~shomescale" in log
@@ -302,7 +321,9 @@ class TestManagerAdapters:
                        "ipv4.never-default": "no"}, f)
 
         st = client_dns.setup_dns("100.64.0.10")
-        assert st == {"applied": True, "adapter": "networkmanager"}
+        assert st == {"applied": True, "adapter": "networkmanager",
+                      "listen_addresses": [client_dns.LISTEN_ADDRESS,
+                                           client_dns.STUB_ADDRESS]}
         props = json.load(open(os.path.join(state_dir, "nm_props.json")))
         assert props["ipv4.dns"] == "127.0.0.1"
         assert "shomescale" in props["ipv4.dns-search"]
@@ -351,7 +372,9 @@ class TestManagerAdapters:
         world["resolv"].symlink_to(target)
 
         st = client_dns.setup_dns("100.64.0.100")
-        assert st == {"applied": True, "adapter": "openresolv"}
+        assert st == {"applied": True, "adapter": "openresolv",
+                      "listen_addresses": [client_dns.LISTEN_ADDRESS,
+                                           client_dns.STUB_ADDRESS]}
         log = _tool_log(world)
         assert "resolvconf -a -m 6 wg0.dnsmasq" in log
         assert "nameserver 127.0.0.1" in target.read_text()
@@ -438,12 +461,20 @@ class TestPlainAdapterContract:
             raise ConnectionError("blackhole 203.0.113.7")
 
         setup_spy = unittest.mock.Mock()
+        # P4: an unproven session must place NOTHING (no host addressing,
+        # no settings UI listener) — same zero-mutation contract as DNS.
+        place_spy = unittest.mock.Mock(return_value={"ok": False})
+        ui_spy = unittest.mock.Mock(return_value=None)
         orig_stop = client_daemon._stop_requested
         try:
             client_daemon._stop_requested = False
             with unittest.mock.patch.object(client_daemon, "ensure_wg"), \
                  unittest.mock.patch.object(client_daemon, "setup_dns",
                                             setup_spy), \
+                 unittest.mock.patch.object(client_daemon, "STUB_PLACER",
+                                            place_spy), \
+                 unittest.mock.patch.object(client_daemon, "STUB_UI_START",
+                                            ui_spy), \
                  unittest.mock.patch.object(client_daemon, "resync_dns"), \
                  unittest.mock.patch.object(client_daemon, "get_local_ip",
                                             return_value=None), \
@@ -466,6 +497,11 @@ class TestPlainAdapterContract:
         assert world["calls"]["start"] == 0, "dnsmasq started without " \
                                              "server connectivity"
         assert not (world["etc"] / "dnsmasq.d" / "shomescale.conf").exists()
+        # P4: the reserved stub surface is gated by the SAME proof —
+        # no address placement, no settings UI listener, zero mutations.
+        place_spy.assert_not_called()
+        ui_spy.assert_not_called()
+        assert world["calls"]["stub_place"] == 0
 
     def test_dns14b_dns_applied_after_accepted_payload(self, world,
                                                        monkeypatch):
@@ -487,12 +523,23 @@ class TestPlainAdapterContract:
 
         setup_spy = unittest.mock.Mock(
             return_value={"applied": True, "adapter": "resolv.conf"})
+        # P4 wiring spies: a proven tunnel + up interface must also
+        # drive the device-local stub surface exactly once.
+        place_spy = unittest.mock.Mock(return_value={"ok": True})
+        ui_spy = unittest.mock.Mock(return_value={"bound": ["127.0.0.1"],
+                                                  "servers": [],
+                                                  "threads": [],
+                                                  "refused": []})
         orig_stop = client_daemon._stop_requested
         try:
             client_daemon._stop_requested = False
             with unittest.mock.patch.object(client_daemon, "ensure_wg"), \
                  unittest.mock.patch.object(client_daemon, "setup_dns",
                                             setup_spy), \
+                 unittest.mock.patch.object(client_daemon, "STUB_PLACER",
+                                            place_spy), \
+                 unittest.mock.patch.object(client_daemon, "STUB_UI_START",
+                                            ui_spy), \
                  unittest.mock.patch.object(client_daemon, "resync_dns"), \
                  unittest.mock.patch.object(client_daemon, "is_up",
                                             return_value=True), \
@@ -520,6 +567,10 @@ class TestPlainAdapterContract:
         setup_spy.assert_called_once()
         kwargs = setup_spy.call_args.kwargs
         assert kwargs.get("accept_dns") is True
+        # P4: the SAME proven session drives the device-local surface:
+        # exactly one placement and one settings-UI start, at loop tail.
+        place_spy.assert_called_once()
+        ui_spy.assert_called_once()
 
     def test_dns15a_dhcp_rewrite_preserved_on_clean(self, world):
         dhcp_state = b"nameserver 192.0.2.53\nsearch dhcp.example\n"
@@ -603,3 +654,83 @@ def test_g5_gate_tree_clean():
         capture_output=True, text=True)
     assert rc.returncode != 0, \
         "G5: sweep tokens found in python sources:\n" + rc.stdout
+
+
+class TestP4StubBinding:
+    """P4 (t_d5c2e80d): dnsmasq binds the reserved device-local address
+    alongside loopback, and placement obeys the zero-mutation contract
+    on every refusal path."""
+
+    def test_setup_binds_both_addresses(self, world):
+        st = client_dns.setup_dns("100.64.0.10")
+        assert st["applied"] is True
+        assert st["listen_addresses"] == [client_dns.LISTEN_ADDRESS,
+                                          client_dns.STUB_ADDRESS]
+        conf = (world["etc"] / "dnsmasq.d" /
+                "shomescale.conf").read_text()
+        assert "listen-address=127.0.0.1\n" in conf
+        assert "listen-address=%s\n" % client_dns.STUB_ADDRESS in conf
+        assert world["calls"]["stub_place"] == 1
+
+    def test_placement_failure_degrades_to_loopback_only(self, world,
+                                                         monkeypatch):
+        monkeypatch.setattr(client_dns, "STUB_PLACER",
+                            lambda *a, **k: {"ok": False,
+                                             "reason": "no iproute2"})
+        st = client_dns.setup_dns("100.64.0.10")
+        assert st["applied"] is True
+        assert st["listen_addresses"] == [client_dns.LISTEN_ADDRESS]
+        conf = (world["etc"] / "dnsmasq.d" /
+                "shomescale.conf").read_text()
+        assert client_dns.STUB_ADDRESS not in conf, \
+            "conf must not claim an address that was never placed"
+
+    def test_declined_device_places_nothing(self, world):
+        st = client_dns.setup_dns("100.64.0.10", accept_dns=False)
+        assert st["applied"] is False
+        assert world["calls"]["stub_place"] == 0
+
+    def test_no_dnsmasq_refusal_places_nothing(self, world, monkeypatch):
+        monkeypatch.setattr(client_dns, "ensure_dnsmasq", lambda: False)
+        st = client_dns.setup_dns("100.64.0.10")
+        assert st["applied"] is False
+        assert world["calls"]["stub_place"] == 0
+
+    def test_apply_failure_rolls_back_the_stub_address(self, world,
+                                                       monkeypatch):
+        monkeypatch.setattr(
+            client_dns, "_detect_adapter",
+            lambda paths: unittest.mock.Mock(
+                name="broken",
+                apply=lambda p, s: (False, "simulated manager failure"),
+                rollback=lambda p: (True, "")))
+        st = client_dns.setup_dns("100.64.0.10")
+        assert st["applied"] is False
+        assert world["calls"]["stub_place"] == 1
+        assert world["calls"]["stub_remove"] >= 1, \
+            "rolled-back apply must undo its own address placement"
+
+    def test_clean_dns_removes_the_stub_address(self, world):
+        assert client_dns.setup_dns("100.64.0.10")["applied"] is True
+        client_dns.clean_dns()
+        assert world["calls"]["stub_remove"] >= 1
+
+
+class TestP4NoOffhostProgramming:
+    """The reserved address must never ride a WireGuard route/AllowedIPs
+    (the off-host half of 'device-local')."""
+
+    CFG = {"name": "victim", "internal_ip": "100.64.0.5",
+           "privkey": "PRIVV=", "listen_port": 51820}
+    PEERS = [{"name": "b", "pubkey": "PUBAAA=",
+              "allowed_ips": "100.64.0.2/32",
+              "endpoint": "203.0.113.9:51820", "local_endpoint": None},
+             {"name": "c", "pubkey": "PUBBBB=",
+              "allowed_ips": "100.64.0.0/24",
+              "endpoint": "203.0.113.10:51820", "local_endpoint": None}]
+
+    def test_generate_conf_never_mentions_the_stub_address(self):
+        import client_wireguard as cw
+        conf = cw.generate_conf(dict(self.CFG), list(self.PEERS),
+                                include_interface=True)
+        assert shared.STUB_ADDRESS not in conf

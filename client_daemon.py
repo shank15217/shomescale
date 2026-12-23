@@ -17,6 +17,9 @@ from client_wireguard import (ensure as ensure_wg, generate_conf, get_local_ip, 
 from client_dns import (setup_dns, clean_dns, resync_dns,
                         materialize_peer_dns,
                         apply_dns_policy, load_dns_policy, PEER_HOSTS)
+import client_dns
+import client_stub
+import client_settings_ui
 from client_features import load_features, log_effective_features
 from client_routes import RouteManager
 from client_router import RouterApplier, enumerate_interfaces, \
@@ -27,6 +30,13 @@ import client_nat
 logger = logging.getLogger("shomescale-daemon")
 
 _stop_requested = False
+
+# P4: device-local stub surface entry points as MODULE attributes (same
+# patchable convention as client_dns.STUB_PLACER): daemon-loop tests that
+# simulate a proven tunnel must never touch real host addressing.
+STUB_PLACER = client_stub.place
+STUB_UI_START = client_settings_ui.start
+STUB_UI_SHUTDOWN = client_settings_ui.shutdown
 
 # P3: how often the applied resolver state is re-asserted (DHCP-renew /
 # manager-restart drift recovery).
@@ -298,6 +308,73 @@ def run(config, config_file, server_host=None, server_port=None):
             except Exception as e:
                 logger.warning("dns resync failed: %s", e)
 
+    # --- P4: device-local stub surface (reserved Quad100 address) --------
+    # The stub address + settings UI are the mesh-address/settings plane,
+    # NOT the DNS-management plane: they run even when the device
+    # declined accept_dns (the UI is where the flip happens). They still
+    # ride the P3 connectivity gate — a daemon against an unreachable
+    # control plane mutates NOTHING on the host.
+    stub_gate = {"placed": None, "ui": None, "ui_retry_at": 0.0}
+
+    def _stub_state():
+        """State document for the settings UI (never raises)."""
+        st = {"device": {"name": config.get("name"),
+                         "uuid": (config.get("uuid") or "")[:8],
+                         "internal_ip": config.get("internal_ip")},
+              "accept_dns": bool(config.get("accept_dns", True)),
+              "last_good_epoch": guard.last_good_epoch}
+        for key, fn in (
+            ("tunnel_up", lambda: is_up()),
+            ("dns_applied", lambda: dns_gate["applied"]),
+            ("dns_adapter", lambda: (client_dns._adapter_state_snapshot()
+                                     or {}).get("adapter")),
+            ("dns_policy", lambda: (lambda d: {
+                "epoch": d.get("epoch"), "zone": d.get("zone"),
+                "magicdns": d.get("magicdns")} if d else None)(
+                    load_dns_policy())),
+            ("stub", lambda: {"address": shared.STUB_ADDRESS,
+                              "interface": client_stub.STUB_INTERFACE,
+                              "placed": client_stub.is_placed(),
+                              "ui_port": shared.STUB_UI_PORT,
+                              "ui_bound": (stub_gate["ui"] or {}).get(
+                                  "bound", [])}),
+        ):
+            try:
+                st[key] = fn()
+            except Exception as e:
+                st[key] = {"error": str(e)}
+        try:
+            with open(PEER_HOSTS) as f:
+                st["peers_resolvable"] = sum(
+                    1 for line in f if line.strip()
+                    and not line.startswith("#"))
+        except OSError:
+            st["peers_resolvable"] = 0
+        return st
+
+    def _ensure_stub_surface():
+        if stub_gate["placed"] is None:
+            if not payload_proven["ok"]:
+                return
+            try:
+                up = is_up()
+            except Exception:
+                up = False
+            if not up:
+                return
+            stub_gate["placed"] = bool(
+                STUB_PLACER().get("ok"))
+        if stub_gate["placed"] and stub_gate["ui"] is None:
+            now = time.time()
+            if now >= stub_gate["ui_retry_at"]:
+                stub_gate["ui_retry_at"] = now + DNS_RESYNC_INTERVAL
+                handle = STUB_UI_START(_stub_state, config_file)
+                if handle:
+                    stub_gate["ui"] = handle
+                else:
+                    logger.warning("stub settings UI start refused; retrying "
+                                   "in %ds", DNS_RESYNC_INTERVAL)
+
     # A device that DECLINED DNS management runs its rollback-only pass at
     # boot even if the server is never reached (cleanup never needs the
     # control plane; application does).
@@ -415,6 +492,18 @@ def run(config, config_file, server_host=None, server_port=None):
 
     while not _stop_requested:
         active_host, active_port = _server()
+        # P4: the settings UI flips accept_dns by rewriting config.json;
+        # notice it here and re-run the standard apply/rollback pass
+        # (resetting the applied gate is the ONLY re-entry point — no
+        # second DNS code path exists).
+        disk = load_config(config_file) or {}
+        if "accept_dns" in disk and bool(disk["accept_dns"]) != \
+                bool(config.get("accept_dns", True)):
+            logger.info("accept_dns changed on disk (%s -> %s, settings UI); "
+                        "re-evaluating DNS state",
+                        config.get("accept_dns", True), disk["accept_dns"])
+            config["accept_dns"] = bool(disk["accept_dns"])
+            dns_gate["applied"] = None
         try:
             req = {"action": "hello", "uuid": node_id,
                    "port": config["listen_port"]}
@@ -610,8 +699,10 @@ def run(config, config_file, server_host=None, server_port=None):
             consecutive_failures += 1
 
         _dns_resync()
+        _ensure_stub_surface()
         time.sleep(shared.HEARTBEAT_INTERVAL)
 
+    STUB_UI_SHUTDOWN(stub_gate["ui"])
     logger.info("Daemon loop exited.")
 
 def stop(config_file):

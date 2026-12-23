@@ -27,6 +27,13 @@ RESERVED_MESH_IPS = (
     "100.64.0.100",
 )
 
+# The device-local stub surface (P4): stub resolver + settings UI served
+# by EVERY node at the register's first address. The address is placed
+# /32 on loopback — it is deliberately NOT the node's mesh address and
+# is never programmed as a route off-host (docs/QUAD100-STUB.md).
+STUB_ADDRESS = RESERVED_MESH_IPS[0]
+STUB_UI_PORT = 41555         # per-device settings UI (device-local only)
+
 # ---------------------------------------------------------------------------
 # Server ports
 # ---------------------------------------------------------------------------
