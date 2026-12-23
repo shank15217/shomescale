@@ -93,8 +93,11 @@ ADMIN_ACTIONS = {
 }
 
 # Actions that REQUIRES an authenticated peer identity.
+# R2.8 Serve: ca_issue/get_ca drive per-node TLS material, get_policy
+# feeds the edge ACL re-check — all require a proven peer identity.
 PEER_ACTIONS = frozenset({"hello", "get_peers", "get_keys",
-                          "rotate", "report_path"})
+                          "rotate", "report_path",
+                          "ca_issue", "get_ca", "get_policy"})
 
 
 # Window during which a peer's PREVIOUS key may still authenticate, solely

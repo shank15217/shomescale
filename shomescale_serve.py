@@ -617,3 +617,230 @@ def load_identity_table_from_state(state_dir: str
                 peers = json.load(f).get("peers", [])
         return build_identity_table(peers, cfg.get("server_pub"))
     return provider
+
+
+# ---------------------------------------------------------------------------
+# cert lifecycle over the coordinator wire (client side; daemon-driven)
+# ---------------------------------------------------------------------------
+
+SERVE_STATUS_FILE = "serve_status.json"
+
+
+def fetch_ca(state_dir: str, server_host: str, server_port: int,
+             peer_auth: dict) -> Optional[str]:
+    """Pull + install (TOFU-pin) the CA cert. Returns the fingerprint.
+
+    None when the coordinator has no CA yet (ca_uninitialized): that is a
+    normal pre-`ca init` state, not an error. A PIN MISMATCH is loud and
+    fatal by design (install_ca_cert raises ServeError).
+    """
+    from shomescale_auth import authed_request
+    resp = authed_request(server_host, server_port, {"action": "get_ca"},
+                          peer=peer_auth, timeout=10)
+    if resp.get("code") in ("ca_uninitialized", "ca_unavailable"):
+        return None
+    if resp.get("status") != "ok":
+        raise ServeError("get_ca refused: %s" % resp.get("msg"))
+    return install_ca_cert(state_dir, resp["ca_cert"])
+
+
+def request_node_cert(state_dir: str, name: str, server_host: str,
+                      server_port: int, peer_auth: dict) -> dict:
+    """(Re)issue the node TLS cert via the authenticated ca_issue action.
+
+    The subject name is chosen by the SERVER from the authenticated uuid;
+    the local `name` is only used to pre-validate we hold the matching TLS
+    keypair. Returns the issue response (cert_pem, not_before, not_after).
+    """
+    from shomescale_auth import authed_request
+    _, tls_pub = load_or_create_node_tls_key(state_dir)
+    resp = authed_request(server_host, server_port,
+                          {"action": "ca_issue", "tls_pub": tls_pub},
+                          peer=peer_auth, timeout=15)
+    if resp.get("status") != "ok":
+        raise ServeError("ca_issue refused: %s"
+                         % (resp.get("msg") or resp.get("code")))
+    install_node_cert(state_dir, resp["cert_pem"],
+                      float(resp["not_before"]), float(resp["not_after"]))
+    if resp.get("ca_cert"):
+        install_ca_cert(state_dir, resp["ca_cert"])
+    return resp
+
+
+def renew_node_cert_if_needed(state_dir: str, server_host: str,
+                              server_port: int, peer_auth: dict
+                              ) -> Optional[dict]:
+    """Renew at 2/3 lifetime (card item 1). No material/no cert -> None."""
+    meta_path = os.path.join(state_dir, NODE_TLS_META_FILE)
+    if not os.path.exists(meta_path):
+        return None
+    with open(meta_path) as f:
+        meta = json.load(f)
+    if not _needs_renewal(meta.get("not_before", 0),
+                          meta.get("not_after", 0)):
+        return None
+    return request_node_cert(state_dir, "", server_host, server_port,
+                             peer_auth)
+
+
+def _needs_renewal(not_before: float, not_after: float) -> bool:
+    """Renewal predicate: >= 2/3 of the cert lifetime elapsed."""
+    return shomescale_ca.CertAuthority.needs_renewal(not_before, not_after)
+
+
+def node_cert_status(state_dir: str) -> dict:
+    """For `serve status`: installed cert window + renewal urgency."""
+    meta_path = os.path.join(state_dir, NODE_TLS_META_FILE)
+    if not os.path.exists(meta_path):
+        return {"installed": False}
+    with open(meta_path) as f:
+        meta = json.load(f)
+    import time as _t
+    return {"installed": True,
+            "not_before": meta.get("not_before"),
+            "not_after": meta.get("not_after"),
+            "expires_in_days": round(
+                (meta.get("not_after", 0) - _t.time()) / 86400, 1),
+            "renew_due": _needs_renewal(meta.get("not_before", 0),
+                                        meta.get("not_after", 0))}
+
+
+# ---------------------------------------------------------------------------
+# ServeManager: keep live proxies in sync with serve.json (daemon-side)
+# ---------------------------------------------------------------------------
+
+class ServeManager:
+    """Reconciles ServeProxy instances against serve.json on every tick.
+
+    * bind address comes ONLY from ``tailnet_ip_provider`` — the daemon
+      feeds it config['internal_ip'], i.e. the tailnet IP the coordinator
+      allocated in the netmap. A LAN/wildcard bind is structurally
+      impossible here (ServeProxy._assert_bind_allowed is the hard stop).
+    * per-service failures are isolated: one bad backend never takes the
+      manager down; the error lands in serve_status.json and the service
+      is retried on the next tick.
+    * identity/policy refresh per request via the injected providers.
+    """
+
+    def __init__(self, state_dir: str, tailnet_ip_provider: Callable[[], str],
+                 policy_provider_factory: Callable[[Dict[str, Any]],
+                                                   PolicyGate],
+                 ssl_ctx_factory: Optional[
+                     Callable[[], ssl.SSLContext]] = None):
+        self.state_dir = state_dir
+        self.tailnet_ip_provider = tailnet_ip_provider
+        self._gate_factory = policy_provider_factory
+        self._ssl_factory = (ssl_ctx_factory
+                             if ssl_ctx_factory is not None
+                             else lambda: build_server_ssl_context(state_dir))
+        self._proxies: Dict[str, ServeProxy] = {}
+        self._errors: Dict[str, str] = {}
+        self._stamp: Optional[str] = None
+
+    # -- reconciliation ------------------------------------------------------
+
+    def _desired(self) -> Tuple[str, List[dict]]:
+        raw = ""
+        path = os.path.join(self.state_dir, SERVE_FILE)
+        if os.path.exists(path):
+            with open(path) as f:
+                raw = f.read()
+        try:
+            services = load_serve_config(self.state_dir)["services"]
+        except (ServeError, ValueError) as e:
+            return "invalid:" + raw, [{"__invalid__": str(e)}]
+        # Cert meta is part of the stamp: a renewal restarts listeners so
+        # they serve the fresh chain.
+        meta_path = os.path.join(self.state_dir, NODE_TLS_META_FILE)
+        meta = ""
+        if os.path.exists(meta_path):
+            with open(meta_path) as f:
+                meta = f.read()
+        import hashlib
+        return hashlib.sha256((raw + "\0" + meta).encode()).hexdigest(), \
+            services
+
+    def tick(self) -> None:
+        stamp, desired = self._desired()
+        if desired and "__invalid__" in (desired[0] if desired else {}):
+            self._stamp = stamp
+            self._errors = {"serve.json": desired[0]["__invalid__"]}
+            self.stop_all()
+            self._write_status(desired)
+            return
+        wanted = {s["name"]: s for s in desired}
+        healthy = (stamp == self._stamp and not self._errors
+                   and set(self._proxies) == set(wanted)
+                   and all(p.httpd is not None
+                           for p in self._proxies.values()))
+        if healthy:
+            self._write_status(desired)
+            return
+        self._stamp = stamp
+        # Stop removed/renamed services.
+        for name in list(self._proxies):
+            if name not in wanted:
+                try:
+                    self._proxies.pop(name).stop()
+                except ServeError as e:
+                    self._errors[name] = "stop failed: %s" % e
+        # Start (or RETRY failed/dead) services: a backend that comes up
+        # after the config lands must be picked up on a later tick.
+        for name, spec in wanted.items():
+            proxy = self._proxies.get(name)
+            if proxy is not None and proxy.httpd is not None:
+                continue
+            if proxy is not None:  # dead listener: drop and re-create
+                self._proxies.pop(name)
+            try:
+                proxy = ServeProxy(spec, self.tailnet_ip_provider(),
+                                   self.state_dir,
+                                   load_identity_table_from_state(
+                                       self.state_dir),
+                                   self._gate_factory(spec),
+                                   ssl_ctx=self._ssl_factory())
+                proxy.start()
+                self._proxies[name] = proxy
+                self._errors.pop(name, None)
+            except (ServeError, OSError, ssl.SSLError) as e:
+                self._errors[name] = str(e)
+        self._write_status(desired)
+
+    # -- status ---------------------------------------------------------------
+
+    def status(self) -> List[dict]:
+        rows = []
+        try:
+            services = load_serve_config(self.state_dir)["services"]
+        except (ServeError, ValueError):
+            services = []
+        for s in services:
+            proxy = self._proxies.get(s["name"])
+            running = proxy is not None and proxy.httpd is not None
+            bound = ("%s:%d" % (proxy.tailnet_ip, proxy.port)
+                     if proxy is not None and proxy.httpd is not None
+                     else None)
+            rows.append({
+                "name": s["name"],
+                "local_port": s["local_port"],
+                "tailnet_port": s["tailnet_port"],
+                "running": running,
+                "bound": bound,
+                "error": self._errors.get(s["name"]),
+            })
+        return rows
+
+    def stop_all(self) -> None:
+        for name, proxy in list(self._proxies.items()):
+            try:
+                proxy.stop()
+            except ServeError as e:
+                self._errors[name] = "stop failed: %s" % e
+        self._proxies.clear()
+        self._stamp = None
+
+    def _write_status(self, desired: List[dict]) -> None:
+        shared.write_private_json(
+            os.path.join(self.state_dir, SERVE_STATUS_FILE),
+            {"updated_at": time.time(), "services": self.status(),
+             "cert": node_cert_status(self.state_dir)})

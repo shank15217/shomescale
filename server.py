@@ -19,6 +19,7 @@ import socket
 import sys
 import threading
 import time
+from typing import Tuple
 
 import shared
 from shomescale_protocol import send_json, recv_json
@@ -28,6 +29,8 @@ from shomescale_store_pg import PgStore, PoolExhaustedError
 from shomescale_dns import DNSServer
 from shomescale_web import run_web_server
 import shomescale_auth as auth
+import shomescale_ca
+import shomescale_identity as ident
 
 logger = logging.getLogger("shomescale-server")
 
@@ -39,6 +42,93 @@ def _default_admins(store):
     """AdminEngine colocated with peers.json / keystore.json."""
     base_dir = os.path.dirname(os.path.abspath(store.keys.store_file))
     return auth.AdminEngine(os.path.join(base_dir, auth.ADMINS_FILE))
+
+
+# ---------------------------------------------------------------------------
+# R2.8 Serve: internal CA + per-node TLS issuance (card t_b654dff2 L2)
+# ---------------------------------------------------------------------------
+
+_CA_LOCK = threading.Lock()
+_CA_CACHE: "dict[Tuple[str, str], shomescale_ca.CertAuthority]" = {}
+
+
+def _ca_base_dir(store):
+    """Directory holding authoritative state (peers/keystore colocated).
+
+    The CA private key lives ONLY here, on the coordinator (design §11.2).
+    A store with no local state path (a store-less replica) gets None and
+    every CA route answers `ca_unavailable` — never a guess.
+    """
+    path = getattr(store, "peers_file", None) \
+        or getattr(getattr(store, "keys", None), "store_file", None)
+    return os.path.dirname(os.path.abspath(path)) if path else None
+
+
+def _ca_for(store, kind=None):
+    base = _ca_base_dir(store)
+    if base is None:
+        return None
+    key = (base, kind or shomescale_ca.CA_KIND_TLS)
+    with _CA_LOCK:
+        ca = _CA_CACHE.get(key)
+        if ca is None:
+            ca = shomescale_ca.CertAuthority(base, kind=key[1])
+            _CA_CACHE[key] = ca
+        return ca
+
+
+def _issue_node_cert(store, uid, tls_pub):
+    """Issue/renew the node cert for AUTHENTICATED peer `uid`.
+
+    Returns (ok, response). The certificate subject is derived from the
+    store's CANONICAL name for the authenticated uuid — a client-claimed
+    name is never an input (same identity discipline as get_peers).
+    """
+    ca = _ca_for(store)
+    if ca is None:
+        return False, {"status": "error", "code": "ca_unavailable",
+                       "msg": "no local state directory for the CA on this "
+                              "coordinator"}
+    try:
+        ident.require_pub_b64(tls_pub, "tls_pub")
+    except Exception:
+        return False, {"status": "error", "code": "bad_key",
+                       "msg": "tls_pub must be a 32-byte ed25519 public key"}
+    with store.lock:
+        info = store.peers.get(uid)
+        name = info.get("name") if info else None
+    if name is None:
+        return False, {"status": "error", "msg": "Unknown peer"}
+    ca.ensure_init()  # lazy root: `ca init` pre-creates it, but first
+    # issuance works too (TOFU: clients pin the CA cert they first receive)
+    out = ca.issue(name, tls_pub)
+    out["status"] = "ok"
+    out["ca_cert"] = ca.ca_cert_pem()
+    if not store.set_tls_pub(uid, tls_pub):
+        return False, {"status": "error", "msg": "Unknown peer"}
+    logger.info("Serve: issued node cert for %s (SAN %s, not_after %s)",
+                uid[:8], out["subject"],
+                time.strftime("%Y-%m-%d", time.gmtime(out["not_after"])))
+    return True, out
+
+
+def _get_policy_response(store):
+    """Raw policy text + hash + device records for the edge re-check.
+
+    The edge compiles THIS text (shomescale_serve.PolicyGate), so the two
+    enforcement layers provably share one policy file (design §11.4). No
+    configured file -> empty text: the edge fails closed on compile, which
+    is the same deny-by-default posture the coordinator takes.
+    """
+    text = ""
+    path = getattr(store, "acls_file", None)
+    if path and os.path.exists(path):
+        with open(path) as f:
+            text = f.read()
+    devices = store.devices.all_records() if hasattr(store, "devices") else []
+    return {"status": "ok", "policy_text": text,
+            "policy_hash": hashlib.sha256(text.encode()).hexdigest(),
+            "devices": devices}
 
 
 # ---------------------------------------------------------------------------
@@ -211,6 +301,28 @@ def handle_client(conn, addr, api_or_store, admins=None, limiter=None,
                 if uid and adv is not None and hasattr(store, "advertise"):
                     _, adv_resp = store.advertise(uid, adv)
                     response["routes"] = adv_resp
+                # R2.8 auto-issue at enrollment: the node generated its own
+                # TLS keypair and sends only the public half; the CA signs
+                # the CANONICAL name of the just-registered identity.
+                if uid and req.get("tls_pub"):
+                    cert_ok, cert_resp = _issue_node_cert(
+                        store, uid, req["tls_pub"])
+                    if cert_ok:
+                        for k in ("cert_pem", "subject", "not_before",
+                                  "not_after", "ca_fingerprint", "ca_cert"):
+                            response[k] = cert_resp[k]
+                    else:
+                        # Enrollment must not fail because Serve material
+                        # could not be issued; the daemon retries via
+                        # ca_issue on its next peer check.
+                        response["tls_issue_error"] = cert_resp.get("msg",
+                                                                    "unknown")
+                else:
+                    ca = _ca_for(store)
+                    if uid and ca is not None and ca.initialized:
+                        # No TLS key offered (pre-Serve client): hand out
+                        # the CA anyway so the node can pin it early.
+                        response["ca_cert"] = ca.ca_cert_pem()
         elif action == "report_observed":
             # S4: relay observer -> control plane. Internal action with
             # its OWN token gate (deny when the server has none
@@ -607,6 +719,26 @@ def _dispatch_peer(action, req, ident, addr, store):
                        if store.keys.provenance(uid) != "escrow" else
                        "legacy key not held by server; "
                        "trigger key rotation to migrate"}
+    if action == "ca_issue":
+        # R2.8 Serve cert issuance/renewal. Identity is the AUTHENTICATED
+        # uuid; the cert subject comes from the store's canonical name,
+        # never from anything the client claims here.
+        ok, resp = _issue_node_cert(store, uid, req.get("tls_pub", ""))
+        return resp
+    if action == "get_ca":
+        ca = _ca_for(store)
+        if ca is None:
+            return {"status": "error", "code": "ca_unavailable",
+                    "msg": "no local state directory for the CA"}
+        if not ca.initialized:
+            return {"status": "error", "code": "ca_uninitialized",
+                    "msg": "run `server ca init` on the coordinator"}
+        import hashlib as _hl
+        der = shomescale_ca.pem_decode(ca.ca_cert_pem(), "CERTIFICATE")
+        return {"status": "ok", "ca_cert": ca.ca_cert_pem(),
+                "ca_fingerprint": _hl.sha256(der).hexdigest()}
+    if action == "get_policy":
+        return _get_policy_response(store)
     return {"status": "error", "msg": f"Unknown action: {action}"}
 
 
@@ -1091,6 +1223,30 @@ def main():
     a_revoke = admin_sub.add_parser("revoke", help="Revoke an admin credential")
     a_revoke.add_argument("--id", required=True)
 
+    cp = subparsers.add_parser(
+        "ca", help="Internal certificate authority (R2.8 Serve)")
+    ca_sub = cp.add_subparsers(dest="ca_command", required=True)
+    c_init = ca_sub.add_parser("init", help="Create the CA (idempotent)")
+    c_init.add_argument(
+        "--kind", choices=sorted(shomescale_ca.CA_KINDS),
+        default=shomescale_ca.CA_KIND_TLS,
+        help="tls = mesh node certs (R2.8); ssh = OpenSSH user-cert CA "
+             "(R5.1). SEPARATE key pairs by design (drift D3): different "
+             "lifetimes/principals/revocation (a KRL is not a CRL).")
+    c_status = ca_sub.add_parser("status", help="CA status + fingerprint")
+    c_status.add_argument("--kind", choices=sorted(shomescale_ca.CA_KINDS),
+                          default=shomescale_ca.CA_KIND_TLS)
+    c_issue = ca_sub.add_parser("issue",
+                                help="Sign a node TLS cert for --name")
+    c_issue.add_argument("--name", required=True,
+                         help="Registered peer name (canonical, on the CA host)")
+    c_issue.add_argument("--tls-pub", default=None,
+                         help="base64 ed25519 TLS public key; defaults to "
+                              "the tls_pub the node sent at enrollment")
+    c_issue.add_argument("--out", default=None,
+                         help="Write the cert PEM to this file (default: "
+                              "stdout)")
+
     args = parser.parse_args()
 
     pid_file = os.path.abspath("server.pid")
@@ -1115,6 +1271,65 @@ def main():
         elif args.admin_command == "revoke":
             ok = admins.revoke(args.id)
             print("Revoked." if ok else "Unknown admin id.")
+    elif args.command == "ca":
+        state_dir = os.path.dirname(peers_file)
+        ca = shomescale_ca.CertAuthority(state_dir, kind=args.kind)
+
+        def _fp():
+            der = shomescale_ca.pem_decode(ca.ca_cert_pem(), "CERTIFICATE")
+            return hashlib.sha256(der).hexdigest()
+
+        if args.ca_command == "init":
+            ca.init()
+            print("CA kind:      %s" % args.kind)
+            print("cert file:    %s" % ca.cert_file)
+            print("key file:     %s (0600, coordinator-only)" % ca.key_file)
+            print("fingerprint:  sha256:%s" % _fp())
+            print("Nodes pin THIS cert, never individual node leaves.")
+        elif args.ca_command == "status":
+            if not ca.initialized:
+                print("CA (%s) not initialized — run: server ca init"
+                      % args.kind)
+                sys.exit(1)
+            nb, na = shomescale_ca.parse_validity(
+                shomescale_ca.pem_decode(ca.ca_cert_pem(), "CERTIFICATE"))
+            print("CA kind:      %s" % args.kind)
+            print("initialized:  yes")
+            print("fingerprint:  sha256:%s" % _fp())
+            print("valid until:  %s"
+                  % time.strftime("%Y-%m-%d", time.gmtime(na)))
+            _ = nb
+        elif args.ca_command == "issue":
+            tls_pub = args.tls_pub
+            store = PeersStore(peers_file)  # read-only: name/tls_pub lookup
+            with store.lock:
+                uid = store.name_index.get(args.name)
+                stored = store.peers.get(uid or "", {}).get("tls_pub")
+            if uid is None:
+                print("Unknown peer name %r on this coordinator."
+                      % args.name)
+                sys.exit(2)
+            tls_pub = tls_pub or stored
+            if not tls_pub:
+                print("No tls_pub stored for %r and none passed via "
+                      "--tls-pub. The node's TLS private key never leaves "
+                      "the node; give its public half to the CA host "
+                      "(state/node_tls key), or re-run enrollment so "
+                      "register can carry it." % args.name)
+                sys.exit(2)
+            ok, resp = _issue_node_cert(store, uid, tls_pub)
+            if not ok:
+                print("Issue failed: %s" % resp.get("msg"))
+                sys.exit(1)
+            if args.out:
+                with open(args.out, "w") as f:
+                    f.write(resp["cert_pem"])
+                print("wrote %s" % args.out)
+            else:
+                print(resp["cert_pem"], end="")
+            print("subject:     %s" % resp["subject"], file=sys.stderr)
+            print("valid until: %s" % time.strftime(
+                "%Y-%m-%d", time.gmtime(resp["not_after"])), file=sys.stderr)
     elif args.command == "start":
         start_server(
             args.host, args.port, args.bg,

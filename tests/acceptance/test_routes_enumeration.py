@@ -37,6 +37,11 @@ ALLOWLIST = {
         "in test_check_backend_refuses_wildcard_listener — it EXISTS to "
         "assert check_backend REFUSES wildcard backends; the ephemeral "
         "listener is closed in the same test (fixture-scoped, no daemon)",
+    "test_serve_integration.py": "R2.8 L2: ONE deliberate wildcard listen "
+        "in test_add_refuses_wildcard_backend (same pattern as test_serve: "
+        "exists ONLY to assert the CLI refuses wildcard backends; closed "
+        "in the same test). All other binds here are 127.0.0.1/8 loopback "
+        "aliases standing in for tailnet IPs.",
 }
 
 LOOPBACK_TOKENS = ("127.0.0.1", "localhost", "LOOPBACK", "::1")

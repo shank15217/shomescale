@@ -143,14 +143,19 @@ def cmd_register(server_host, server_port, name, listen_port, paths,
     # key (X25519 = WireGuard key) never leaves this host — only its
     # public half is transmitted, signed by the device key.
     import shomescale_identity as ident
+    import shomescale_serve as serve
     device_pub, device_seed = ident.load_or_create_device_key(state_dir)
     node_priv, node_pub = ident.load_or_create_node_key(state_dir)
     enroll_msg, device_sig = ident.sign_enroll(device_seed, device_pub,
                                                node_pub, name)
+    # R2.8 Serve: the node TLS keypair is generated HERE; only the public
+    # half goes on the wire (the CA never sees a TLS private key).
+    _, tls_pub = serve.load_or_create_node_tls_key(state_dir)
     req = {
         "action": "register", "name": name, "port": listen_port,
         "device_pub": device_pub, "node_pub": node_pub,
         "enroll": enroll_msg, "device_sig": device_sig,
+        "tls_pub": tls_pub,
     }
     if enroll:
         req["enroll_token"] = enroll
@@ -169,9 +174,30 @@ def cmd_register(server_host, server_port, name, listen_port, paths,
             "listen_port": listen_port,
             "server_host": server_host, "server_port": server_port,
         }
+        # Identity-proof anchor for the Serve edge: pinned server signing
+        # public key (verifies signed device records in peer entries).
+        if resp.get("server_pub"):
+            config["server_pub"] = resp["server_pub"]
         if local_ip:
             config["local_ip"] = local_ip
         _save_config(paths["config"], config)
+        # R2.8 auto-issue at enrollment: install the signed node cert and
+        # TOFU-pin the CA. Serve material failing must NEVER fail the mesh
+        # enrollment — the daemon retries via ca_issue/get_ca.
+        try:
+            if resp.get("cert_pem"):
+                serve.install_node_cert(state_dir, resp["cert_pem"],
+                                        float(resp["not_before"]),
+                                        float(resp["not_after"]))
+            ca_pem = resp.get("ca_cert")
+            if ca_pem:
+                serve.install_ca_cert(state_dir, ca_pem)
+        except serve.ServeError as e:
+            logger.error("Serve TLS material not installed: %s "
+                         "(mesh enrollment itself succeeded)", e)
+        if resp.get("tls_issue_error"):
+            logger.warning("Coordinator did not issue a Serve cert: %s",
+                           resp["tls_issue_error"])
         logger.info("Registered as %s (device %s) with IP %s — node key is "
                      "local-only (state/node.key)", name,
                      config["device_id"] or config["uuid"],
@@ -319,6 +345,110 @@ def cmd_diag(paths):
 
 
 # ---------------------------------------------------------------------------
+# R2.8 Serve: publish a local service to the tailnet (client side)
+# ---------------------------------------------------------------------------
+
+def cmd_serve(args, paths):
+    """`serve <port> [--https-port N]` / `serve status` / `serve --remove`.
+
+    The CLI only WRITES config (serve.json) and reports; the DAEMON's
+    ServeManager reconciles live listeners against it. That split keeps a
+    crashed CLI from orphaning a TLS listener and keeps one owner for the
+    tailnet-IP-only bind policy.
+    """
+    import shomescale_serve as serve
+    from client_daemon import daemonize_check_stale
+
+    state_dir = os.path.dirname(paths["config"]) or "."
+    daemon_running = daemonize_check_stale(paths["pid"])
+
+    if args.target == "status":
+        return _serve_status(state_dir, daemon_running)
+
+    config = _load_config(paths["config"])
+    if not config:
+        logger.error("Not registered. Run 'register' first.")
+        return
+
+    if args.remove:
+        cfg = serve.load_serve_config(state_dir)
+        before = len(cfg["services"])
+        cfg["services"] = [s for s in cfg["services"]
+                           if s["name"] != args.remove]
+        if len(cfg["services"]) == before:
+            logger.error("No published service named %r.", args.remove)
+            return
+        serve.save_serve_config(state_dir, cfg)
+        print("Removed %r; the daemon drops the listener on its next tick."
+              % args.remove)
+        return
+
+    try:
+        local_port = int(args.target)
+    except ValueError:
+        logger.error("serve takes a LOCAL PORT, 'status', or --remove NAME")
+        return
+    tailnet_port = args.https_port or local_port
+    name = args.name or "svc-%d" % local_port
+
+    # Fail fast on the two classic footguns BEFORE the daemon has to say
+    # it (S13 trap): backend not running, and backend on a wildcard bind
+    # (directly reachable = identity headers forgeable).
+    try:
+        serve.check_backend(local_port, args.allow_public_backend)
+    except serve.ServeError as e:
+        logger.error("%s", e)
+        return
+
+    svc = serve.upsert_service(state_dir, {
+        "name": name, "local_port": local_port,
+        "tailnet_port": tailnet_port})
+    print("Published %s: tailnet %s:%d -> 127.0.0.1:%d"
+          % (svc["name"], config["internal_ip"], svc["tailnet_port"],
+             svc["local_port"]))
+    if not daemon_running:
+        logger.warning("Daemon is NOT running — no listener yet. Start it "
+                       "('client.py start --bg'); Serve picks the service "
+                       "up when the daemon next ticks.")
+    else:
+        print("Daemon will bring the listener up on its next tick "
+              "('serve status' to confirm).")
+
+
+def _serve_status(state_dir, daemon_running):
+    import shomescale_serve as serve
+    cfg = serve.load_serve_config(state_dir)
+    status_path = os.path.join(state_dir, serve.SERVE_STATUS_FILE)
+    live = {}
+    if os.path.exists(status_path):
+        with open(status_path) as f:
+            data = json.load(f)
+        for row in data.get("services", []):
+            live[row["name"]] = row
+    cert = serve.node_cert_status(state_dir)
+    print("Daemon running: %s" % daemon_running)
+    if cert.get("installed"):
+        print("Node TLS cert: expires in %s days%s"
+              % (cert["expires_in_days"],
+                 "  (RENEWAL DUE — daemon renews automatically)"
+                 if cert["renew_due"] else ""))
+    else:
+        print("Node TLS cert: none (enroll with a Serve-aware client; "
+              "the CA issues at enrollment)")
+    if not cfg["services"]:
+        print("Published services: none")
+        return
+    print("Published services:")
+    for s in cfg["services"]:
+        row = live.get(s["name"], {})
+        state = "UP   %s" % row.get("bound") if row.get("running") \
+            else "DOWN %s" % (("— " + str(row.get("error")))
+                              if row.get("error") else "")
+        print("  %-16s tailnet :%-5d -> local :%-5d  %s"
+              % (s["name"], s["tailnet_port"], s["local_port"], state))
+
+
+# ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
 
@@ -353,6 +483,26 @@ def main():
 
     subparsers.add_parser("diag", help="read-only dataplane diagnostics")
 
+    p_serve = subparsers.add_parser(
+        "serve", help="publish a LOCAL service to the tailnet over HTTPS "
+                      "(R2.8; tailnet-IP-only listener, identity headers, "
+                      "edge ACL)")
+    p_serve.add_argument("target",
+                         help="local port to publish (e.g. 8080), or "
+                              "'status'")
+    p_serve.add_argument("--https-port", type=int, default=None,
+                         help="tailnet listener port (default: same as the "
+                              "local port)")
+    p_serve.add_argument("--name", default=None,
+                         help="service name (default: svc-<port>)")
+    p_serve.add_argument("--remove", metavar="NAME", default=None,
+                         help="remove a published service by name")
+    p_serve.add_argument("--allow-public-backend", action="store_true",
+                         help="accept a WILDCARD-bound backend: anyone who "
+                              "can reach it bypasses TLS and forges "
+                              "identity headers (S13). Bind the backend to "
+                              "127.0.0.1 instead.")
+
     args = parser.parse_args()
     paths = _resolve_paths()
 
@@ -372,6 +522,8 @@ def main():
         cmd_status(args.server, args.server_port, paths)
     elif args.command == "diag":
         cmd_diag(paths)
+    elif args.command == "serve":
+        cmd_serve(args, paths)
 
 
 if __name__ == "__main__":

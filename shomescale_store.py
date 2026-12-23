@@ -64,6 +64,9 @@ class PeersStore(RoutesStoreMixin):
         self.start_time = time.time()
         self.audit_file = os.path.join(base_dir, "audit.jsonl")
         self.policy_manager = None
+        # R2.8: raw policy text + path must be servable to edge proxies
+        # (get_policy peer action); remember the configured path.
+        self.acls_file = acls_file
         self.acls = self._build_policy_engine(acls_file)
         self.keys = KeyEngine(base_dir)
         self.signer = ident.ServerSigningKey(
@@ -884,7 +887,33 @@ class PeersStore(RoutesStoreMixin):
         if device_id:
             # v2 provenance: the durable subject behind this pubkey.
             entry["device_id"] = device_id
+            # R2.8 identity binding (card item 2): the SIGNED device record
+            # rides the peer entry so every node can verify pubkey/tailnet-IP
+            # -> device_id/tags/owner itself. Public material + server sig
+            # only; the edge refuses unverified records (fail-closed).
+            rec = self.devices.get(device_id)
+            if rec:
+                entry["device_record"] = rec
+        # R2.8 Serve: the node's self-generated TLS public key, so `ca
+        # issue` can re-sign after expiry without the node being online.
+        if info.get("tls_pub"):
+            entry["tls_pub"] = info["tls_pub"]
         return entry
+
+    def set_tls_pub(self, uid, tls_pub):
+        """Record the node's self-generated TLS public key (R2.8 Serve).
+
+        Validation lives at the trust boundary (server dispatch); this is
+        the authoritative store-side write of the value the CA signs for.
+        """
+        with self.lock:
+            info = self.peers.get(uid)
+            if info is None:
+                return False
+            if info.get("tls_pub") != tls_pub:
+                info["tls_pub"] = tls_pub
+                self._save_unlocked()
+            return True
 
     def get_peer_keys(self, peer_uuid):
         """Get the current keypair for a peer (privkey + pubkey + generation).
