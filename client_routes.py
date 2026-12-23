@@ -24,10 +24,14 @@ Rules baked in (design §4.1, §7.1):
   commands are issued, so the dataplane stays byte-identical to pre-S1.
 """
 
+import hashlib
 import ipaddress
 import json
 import logging
+import os
 import subprocess
+import threading
+import time
 
 import shared
 
@@ -441,8 +445,12 @@ class RouteManager:
         cur = self.current_blackholes()
         self._bh_seen |= cur
         for cidr in sorted(self.blackholes - cur):
-            rc, out = self._run(["ip", "route", "replace", cidr, "blackhole",
-                                 "proto", "static"])
+            # iproute2 demands the TYPE keyword BEFORE the destination
+            # ('ip route replace blackhole <cidr> proto static'); the
+            # '<cidr> blackhole' order fails rc=255 '"to" is duplicate'
+            # (verified on the runner 2026-12-22).
+            rc, out = self._run(["ip", "route", "replace", "blackhole",
+                                 cidr, "proto", "static"])
             if rc != 0:
                 raise RouteError("ip route replace %s blackhole failed "
                                  "(rc=%d): %s" % (cidr, rc, str(out).strip()))
@@ -548,17 +556,30 @@ def route_diff(wg_conf_text, interface=WG_INTERFACE, runner=None):
 #   host aliases for LAN probes)
 # =====================================================================
 
-import os
-import threading
-import time
-
 FABRIC_DIR = "/tmp/s2b-fabric"
+# AppArmor profile for /usr/bin/wg on this runner allows fopen only
+# under /etc/wireguard/** (verified 2026-12-22) — private-key files
+# for the rig live there, keyed by namespace name.
+RIG_KEY_DIR = "/etc/wireguard/s2b-rig"
 _RTR_NS = "qah-rtr-"
 _UNDERLAY_BASE = 10          # router i -> 10.240.(10+i).0/24
 
 
 class RigError(RuntimeError):
     """The netns rig could not reach a state the test asserts on."""
+
+
+def _veth_names(name):
+    """IFNAMSIZ-safe (<=15 chars) veth pair names for router `name`.
+
+    's2bm-'/'s2br-' + a long router name (e.g. 'router-wide' = 16 chars)
+    exceeds the kernel's 15-char interface-name limit, so long names fall
+    back to a deterministic 6-hex digest the teardown can re-derive."""
+    m_if, r_if = "s2bm-%s" % name, "s2br-%s" % name
+    if len(m_if) <= 15 and len(r_if) <= 15:
+        return m_if, r_if
+    digest = hashlib.sha1(("qahveth:" + name).encode()).hexdigest()[:6]
+    return "s2bmv-%s" % digest, "s2brv-%s" % digest
 
 
 _IP_SUBCMDS = ("netns", "link", "addr", "route", "-j", "rule")
@@ -617,7 +638,7 @@ class _Fabric:
         if rc != 0:
             raise RigError("ip netns add %s: %s" % (ns, out))
         _sh(["link", "set", "lo", "up"], ns=ns)
-        m_if, r_if = "s2bm-%s" % name, "s2br-%s" % name
+        m_if, r_if = _veth_names(name)
         rc, out = _sh(["link", "add", m_if, "type", "veth", "peer",
                        "name", r_if])
         if rc != 0:
@@ -635,6 +656,13 @@ class _Fabric:
         if rc != 0:
             raise RigError("router addr: %s" % out)
         _sh(["link", "set", r_if, "up"], ns=ns)
+        # the router needs a return path into the client underlay /24 too —
+        # without it the wg handshake never completes (probe 2026-12-22:
+        # client shows 'latest handshake = off')
+        rc, out = _sh(["route", "add", "default", "via", "%s.1" % subnet],
+                      ns=ns)
+        if rc != 0:
+            raise RigError("router default via %s.1: %s" % (subnet, out))
         _sh(["sysctl", "-qw", "net.ipv4.conf.%s.rp_filter=0" % m_if],
             ns=self.mid_ns)
         subprocess.run(["ip", "netns", "exec", ns, "sysctl", "-qw",
@@ -653,13 +681,18 @@ class _Fabric:
         return ns, "%s.2" % subnet
 
     def _detach_mid(self, name):
-        _sh(["link", "del", "s2bm-%s" % name], ns=self.mid_ns)
+        m_if, _r_if = _veth_names(name)
+        _sh(["link", "del", m_if], ns=self.mid_ns)
 
     def teardown(self, names):
         for name in names:
             ns = _RTR_NS + name
             _sh(["netns", "del", ns])
             self._detach_mid(name)
+            try:                    # rig key file lives under /etc/wireguard
+                os.unlink(os.path.join(RIG_KEY_DIR, "%s.key" % ns))
+            except OSError:
+                pass
 
     # ---------------------------------------------------------- keys/conf
     def my_keys(self, store, name):
@@ -683,23 +716,87 @@ class _Fabric:
             raise RigError("hello(%s) failed: %r" % (name, resp))
 
     def ensure_wg(self, ns, conf_text):
-        """Product-shaped apply: first time wg-quick up, then syncconf —
-        but always from a clean interface (rigs recreate their world)."""
+        """Product-shaped apply with an AppArmor-safe program path.
+
+        This runner's AppArmor profile for /usr/bin/wg denies fopen on
+        every path except /etc/wireguard/** (EACCES even as root), and
+        this wg build has NO '-' stdin support (both verified on the
+        runner 2026-12-22: syncconf/`private-key <base64>` fall through
+        to fopen of the literal argument). So we program with `wg set`
+        using inline peer arguments and a private-key FILE under
+        /etc/wireguard — kernel-equivalent to syncconf for the product's
+        conf shape (generate_conf emits no PSK). The conf text is still
+        written to FABRIC_DIR for diag/wg-quick parity. Steady-state
+        applies are idempotent deltas (skip re-set when the key already
+        matches; replace allowed-ips; drop peers absent from conf) —
+        exactly the daemon's syncconf semantics."""
         os.makedirs(os.path.join(FABRIC_DIR, ns), exist_ok=True)
         path = os.path.join(FABRIC_DIR, ns, "wg0.conf")
         with open(path, "w") as f:
             f.write(conf_text)
         os.chmod(path, 0o600)
+        iface, peers = _parse_wg_conf(conf_text)
+        if not iface["private_key"]:
+            raise RigError("ensure_wg %s: conf has no PrivateKey" % ns)
         rc, _ = _sh(["link", "show", "wg0"], ns=ns)
+        fresh = rc != 0
+        if fresh:
+            _sh(["link", "del", "wg0"], ns=ns)   # stale leftover guard
+            rc, out = _sh(["link", "add", "wg0", "type", "wireguard"], ns=ns)
+            if rc != 0:
+                raise RigError("ip link add wg0 type wireguard %s: %s"
+                               % (ns, out))
+            for addr in iface["addresses"]:
+                rc, out = _sh(["addr", "add", addr, "dev", "wg0"], ns=ns)
+                if rc != 0:
+                    raise RigError("addr add %s dev wg0 %s: %s"
+                                   % (addr, ns, out))
+            rc, out = _sh(["link", "set", "wg0", "up"], ns=ns)
+            if rc != 0:
+                raise RigError("link set wg0 up %s: %s" % (ns, out))
+        rc, cur = _sh(["wg", "show", "wg0", "private-key"], ns=ns)
+        if rc != 0 or cur.strip() != iface["private_key"]:
+            os.makedirs(RIG_KEY_DIR, exist_ok=True)
+            key_path = os.path.join(RIG_KEY_DIR, "%s.key" % ns)
+            with open(key_path, "w") as f:
+                f.write(iface["private_key"] + "\n")
+            os.chmod(key_path, 0o600)
+            rc, out = _sh(["wg", "set", "wg0", "private-key", key_path],
+                          ns=ns)
+            if rc != 0:
+                raise RigError("wg set private-key %s: %s" % (ns, out))
+        if fresh and iface["listen_port"]:
+            rc, out = _sh(["wg", "set", "wg0", "listen-port",
+                           iface["listen_port"]], ns=ns)
+            if rc != 0:
+                raise RigError("wg set listen-port %s: %s" % (ns, out))
+        want = []
+        for peer in peers:
+            pub = peer.get("public_key")
+            if not pub:
+                continue                          # unparseable [Peer]
+            argv = ["wg", "set", "wg0", "peer", pub]
+            if peer.get("endpoint"):
+                argv += ["endpoint", peer["endpoint"]]
+            if peer.get("allowed_ips"):
+                argv += ["allowed-ips", ",".join(peer["allowed_ips"])]
+            if peer.get("persistent_keepalive"):
+                argv += ["persistent-keepalive",
+                         peer["persistent_keepalive"]]
+            rc, out = _sh(argv, ns=ns)
+            if rc != 0:
+                raise RigError("wg set peer %s: %s" % (ns, out))
+            want.append(pub)
+        rc, out = _sh(["wg", "show", "wg0", "peers"], ns=ns)
         if rc != 0:
-            _sh(["wg-quick", "down", path], ns=ns)   # stale leftover guard
-            rc, out = _sh(["wg-quick", "up", path], ns=ns)
-            if rc != 0:
-                raise RigError("wg-quick up %s: %s" % (ns, out))
-        else:
-            rc, out = _sh(["wg", "syncconf", "wg0", path], ns=ns)
-            if rc != 0:
-                raise RigError("wg syncconf %s: %s" % (ns, out))
+            raise RigError("wg show wg0 peers %s: %s" % (ns, out))
+        for token in out.split():
+            stale = token.split("\t")[0].strip()
+            if stale and stale not in want:
+                rc, out = _sh(["wg", "set", "wg0", "peer", stale,
+                               "remove"], ns=ns)
+                if rc != 0:
+                    raise RigError("wg set peer remove %s: %s" % (ns, out))
         return path
 
     def wg_counters(self, ns):
@@ -710,9 +807,16 @@ class _Fabric:
             return counters
         for line in out.splitlines():
             parts = line.split()
-            if len(parts) >= 4:
+            # Two real-world formats (both verified on the runner
+            # 2026-12-22): this build's numeric rows
+            #   '<pubkey>\t<rx_bytes>\t<tx_bytes>'
+            # and upstream's textual rows
+            #   '<pubkey>\treceived <N> bytes, sent <M> bytes'.
+            if len(parts) >= 3 and parts[1].isdigit():
+                counters[parts[0]] = int(parts[1])
+            elif len(parts) >= 4 and parts[1] == "received":
                 try:
-                    counters[parts[0]] = int(parts[1])
+                    counters[parts[0]] = int(parts[2])
                 except ValueError:
                     pass
         return counters
@@ -721,15 +825,73 @@ class _Fabric:
         _sh(["link", "set", "wg0", "down"], ns=ns)
 
     def wg0_present_up(self, ns):
-        """Mirror of client_wireguard.is_up(): `wg show wg0` must succeed."""
+        """Mirror of the product's S2b presence gate (is_up): the device
+        must exist AND carry UP+LOWER_UP flags — `wg show` alone is not
+        up-evidence (it succeeds on an admin-down wg0; operstate reads
+        UNKNOWN on running P2P devices; both verified on the runner)."""
         rc, _ = _sh(["wg", "show", "wg0"], ns=ns)
-        return rc == 0
+        if rc != 0:
+            return False
+        rc, out = _sh(["ip", "-o", "link", "show", "wg0"], ns=ns)
+        if rc != 0:
+            return False
+        start, end = out.find("<"), out.rfind(">")
+        if start < 0 or end <= start:
+            return False
+        flags = {tok.strip() for tok in out[start + 1:end].split(",")}
+        return "UP" in flags and "LOWER_UP" in flags
 
     @staticmethod
     def ns_runner(ns):
         def runner(argv):
             return _sh(list(argv), ns=ns)
         return runner
+
+
+def _parse_wg_conf(conf_text):
+    """Parse wg-quick-style conf text (the exact shape the product's
+    client_wireguard.generate_conf emits) into
+    (iface, peers): iface = {addresses: [str], private_key,
+    listen_port}; peers = [{public_key?, allowed_ips?, endpoint?,
+    persistent_keepalive?}]."""
+    iface = {"addresses": [], "private_key": None, "listen_port": None}
+    peers = []
+    section = None
+    for line in str(conf_text or "").splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if stripped.lower().startswith("[interface]"):
+            section = iface
+            continue
+        if stripped.lower().startswith("[peer]"):
+            section = {}
+            peers.append(section)
+            continue
+        if section is None or "=" not in stripped:
+            continue
+        key, _, value = stripped.partition("=")
+        key = key.strip().lower().replace(" ", "")
+        value = value.strip()
+        if section is iface:
+            if key == "address":
+                iface["addresses"].extend(
+                    v.strip() for v in value.replace(",", " ").split())
+            elif key == "privatekey":
+                iface["private_key"] = value
+            elif key == "listenport":
+                iface["listen_port"] = value
+        else:
+            if key == "publickey":
+                section["public_key"] = value
+            elif key == "allowedips":
+                section["allowed_ips"] = [
+                    v.strip() for v in value.replace(",", " ").split()]
+            elif key == "endpoint":
+                section["endpoint"] = value
+            elif key == "persistentkeepalive":
+                section["persistent_keepalive"] = value
+    return iface, peers
 
 
 def _lan_host_on_router(lan_prefix):
@@ -822,6 +984,12 @@ class FailoverRig:
     def bring_up(self):
         store = self.store
         self.fabric.ensure_client()
+        # The client must exist in the netmap BEFORE any router conf is
+        # built: ensure_wg programs exactly the store's ACL-filtered peer
+        # view, and a router whose conf predates the client registration
+        # has zero peers — the handshake never completes (probe 2026-12-22:
+        # bring-up ping deadline with 'latest handshake = off').
+        _register_rig_client(store, self.client_ns)
         for i, name in enumerate(self.routers):
             ns, uip = self.fabric.create_router(name, i,
                                                 lan_prefix=self.prefix)
@@ -836,7 +1004,6 @@ class FailoverRig:
             self.fabric.set_endpoint(store, name, "%s:51820" % uip)
             conf, _ = _peer_conf(store, name, priv)
             self.fabric.ensure_wg(ns, conf)
-        _register_rig_client(store, self.client_ns)
         _sh(["wg-quick", "down", os.path.join(FABRIC_DIR, self.client_ns,
                                               "wg0.conf")],
             ns=self.client_ns)
@@ -877,6 +1044,15 @@ class FailoverRig:
         # flips eligibility and re-elects on the next netmap.
         up = self.fabric.wg0_present_up(ns)
         store.advertise(name, [self.prefix] if up else [])
+        # The daemon re-applies wg0 from the netmap whenever the map
+        # changes; mirror that so router-side peers track client
+        # registration and failover transitions. A withdrawn (killed)
+        # router must NOT resurrect its interface — skip while wg0 is
+        # down; ensure_wg never re-ups a present-but-down device anyway.
+        if up:
+            priv, _pub = self.fabric.my_keys(store, name)
+            conf, _ = _peer_conf(store, name, priv)
+            self.fabric.ensure_wg(ns, conf)
 
     def _client_beat(self):
         self.store.hello(self.client_ns, "10.240.0.1:51820")

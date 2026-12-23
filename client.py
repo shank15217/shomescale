@@ -152,9 +152,9 @@ def cmd_start(server_host, server_port, bg=False, paths=None):
 
 def cmd_stop(paths):
     from client_daemon import stop as daemon_stop
-    from client_wireguard import is_up, wg_down
+    from client_wireguard import is_configured, wg_down
 
-    if is_up():
+    if is_configured():
         wg_down(paths["wg_conf"])
 
     daemon_stop(paths["config"])

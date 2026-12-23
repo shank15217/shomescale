@@ -11,7 +11,7 @@ import time
 import shared
 from shomescale_ha import (EpochGuard, FailoverManager, load_peer_cache,
                            save_peer_cache, servers_from_config)
-from client_wireguard import (ensure as ensure_wg, generate_conf, get_local_ip, is_up,
+from client_wireguard import (ensure as ensure_wg, generate_conf, get_local_ip, is_configured, is_up,
                                verify_listening_port, restart as wg_restart,
                                update as wg_update, wg_down)
 from client_dns import setup_dns, clean_dns, materialize_peer_dns
@@ -105,7 +105,7 @@ def handle_revocation(config_file, wg_conf_file=None):
     if wg_conf_file is None:
         wg_conf_file = os.path.join(os.path.dirname(config_file), "wg0.conf")
     try:
-        if is_up():
+        if is_configured():
             wg_down(wg_conf_file)
     except Exception as e:
         logger.warning("WireGuard teardown failed: %s", e)
@@ -542,7 +542,7 @@ def run(config, config_file, server_host=None, server_port=None):
 
 def stop(config_file):
     """Bring down WireGuard, clean DNS config."""
-    if is_up():
+    if is_configured():
         wg_conf_file = os.path.join(os.path.dirname(config_file), "wg0.conf")
         wg_down(wg_conf_file)
     clean_dns()

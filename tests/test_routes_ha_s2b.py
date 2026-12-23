@@ -24,8 +24,6 @@ import unittest.mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-import pytest
-
 import client_routes
 import shomescale_routes
 from shomescale_store import PeersStore
@@ -371,7 +369,9 @@ class _FakeKernel:
                         if d == argv[argv.index("dev") + 1]]
             return 0, json.dumps(rows)
         if argv[:3] == ["ip", "route", "replace"] and "blackhole" in argv:
-            self.blackholes[argv[3]] = argv[argv.index("proto") + 1]
+            # real iproute2 order: ip route replace blackhole <cidr> proto <p>
+            self.blackholes[argv[argv.index("blackhole") + 1]] = \
+                argv[argv.index("proto") + 1]
             return 0, ""
         if argv[:3] == ["ip", "route", "replace"]:
             self.unicast[argv[3]] = argv[argv.index("dev") + 1]

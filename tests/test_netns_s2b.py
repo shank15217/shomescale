@@ -17,22 +17,18 @@ import json
 import logging
 import os
 import shutil
-import subprocess
 import sys
 import time
 
 import pytest
 
-ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-sys.path.insert(0, ROOT)
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from client_routes import (FailoverRig, RouterSide, RoutingTable,
                            ROUTE_FAILOVER_S, ROUTE_FAILOVER_WITHDRAW_S,
-                           _Fabric, _RTR_NS, _sh)
+                           _Fabric, _sh)
 from shomescale_store import PeersStore
 from tests.acceptance.fixtures import f_netns
-
-import unittest.mock
 
 pytestmark = pytest.mark.skipif(
     not (os.geteuid() == 0
@@ -41,8 +37,11 @@ pytestmark = pytest.mark.skipif(
          and shutil.which("wg") and shutil.which("wg-quick")),
     reason="needs root + ip/nft/wg/wg-quick + SHOMESCALE_NETNS_TESTS=1")
 
-KEYS = unittest.mock.patch("shomescale_rotation.generate_keypair",
-                           return_value=("A" * 43 + "=", "B" * 43 + "="))
+# NOTE: no keypair mock here — the kernel WireGuard dataplane demands real,
+# distinct Curve25519 keys (the unit-tier fake "B"*43+"=" is not strict
+# base64 and is shared by every peer; `wg set peer` rejects it). The store
+# generates genuine keypairs via `wg genkey`, which needs no file opens and
+# therefore runs fine under this runner's wg AppArmor profile.
 CLIENT_NS = "qah-client"
 P24 = "10.90.0.0/24"
 
@@ -51,15 +50,13 @@ def make_store(tmp_path):
     acls_file = str(tmp_path / "acls.json")
     with open(acls_file, "w") as f:
         json.dump({"rules": [{"from": "*", "to": "*", "action": "allow"}]}, f)
-    with KEYS:
-        return PeersStore(str(tmp_path / "peers.json"), acls_file)
+    return PeersStore(str(tmp_path / "peers.json"), acls_file)
 
 
 def mk_router(store, name, lan="192.168.77.1", online=True):
-    with KEYS:
-        ok, resp = store.register(name, "pubkey-" + name,
-                                  "%s:3478" % lan,
-                                  local_endpoint="%s:3478" % lan)
+    ok, resp = store.register(name, "pubkey-" + name,
+                              "%s:3478" % lan,
+                              local_endpoint="%s:3478" % lan)
     assert ok, resp
     with store.lock:
         store.peers[store.name_index[name]]["online"] = online

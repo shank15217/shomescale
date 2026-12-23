@@ -308,7 +308,8 @@ class TestRevokeTeardownE2E:
                 json.dump({"name": "victim", "privkey": "SECRETKEY"}, f)
             with open(wg, "w") as f:
                 f.write("[Interface]\nPrivateKey = SECRETKEY\n")
-            with unittest.mock.patch.object(client_daemon, "is_up", return_value=True), \
+            with unittest.mock.patch.object(client_daemon, "is_configured",
+                                            return_value=True), \
                  unittest.mock.patch.object(client_daemon, "wg_down") as m_down, \
                  unittest.mock.patch.object(client_daemon, "clean_dns"):
                 client_daemon.handle_revocation(cfg, wg_conf_file=wg)
@@ -337,7 +338,8 @@ class TestClientTeardown:
         config_file.write_text(json.dumps({"name": "m", "privkey": "SECRETKEY"}))
         wg_conf.write_text("[Interface]\nPrivateKey = SECRETKEY\n")
 
-        with unittest.mock.patch.object(client_daemon, "is_up", return_value=True), \
+        with unittest.mock.patch.object(client_daemon, "is_configured",
+                                        return_value=True), \
              unittest.mock.patch.object(client_daemon, "wg_down") as m_down, \
              unittest.mock.patch.object(client_daemon, "clean_dns"):
             client_daemon.handle_revocation(str(config_file), wg_conf_file=str(wg_conf))
@@ -388,7 +390,8 @@ class TestUnrevokeManualOnlyContract:
                   "internal_ip": "100.64.0.9", "listen_port": 51820}
         config_file = tmp_path / "config.json"
         config_file.write_text(json.dumps(config))
-        with unittest.mock.patch.object(client_daemon, "is_up", return_value=False), \
+        with unittest.mock.patch.object(client_daemon, "is_configured",
+                                        return_value=False), \
              unittest.mock.patch.object(client_daemon, "clean_dns"):
             client_daemon.handle_revocation(str(config_file))
         saved = json.loads(config_file.read_text())
