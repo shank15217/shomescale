@@ -186,76 +186,81 @@ def test_nat02_no_aspirational_ladder_docstrings():
 # --------------------------------------------------------------------------
 # NAT-03 — relay-first bring-up (S4b; R1 D2)
 #
-# S4b E2 STATUS (t_81f436ac): the BEHAVIOUR is implemented and demonstrated
-# end-to-end on this branch by tests/test_netns_s4b_ladder.py
-# ::test_l2_bringup_starts_derp_and_promotes_to_wan (real WG + netns splice,
-# measured timers printed by the run). This row stays RED because it asserts
-# an idealized `client_path.ClientPath(client=, peer=)` façade with an
-# instant observe_handshake() promotion; the shipped PathManager promotes
-# only through measured hysteresis (HYSTERESIS constants), so a façade that
-# passed this row would misrepresent D2. Flip owner: QA on the train.
+# S4b E2 STATUS (t_81f436ac): kept strict-xfail because the façade's
+# observe_handshake() aimed at direct before the bottom rung had ever
+# handshaked — a bring-up that misrepresented D2. FIXED by t_38500a03:
+# observe_handshake() now CONFIRMS the bottom rung with real handshake
+# evidence before installing the direct candidate (the lab transport also
+# waits for its splice bind, so the pair's FIRST observed path is
+# physically the relay tier), and promotion commits only through measured
+# hysteresis (bench hold 1.0 s of increasing transfer over a real WG
+# handshake on the direct endpoint).
+# FLIPPED (t_38500a03): XPASS(strict) in the same session as the NAT-04
+# flip — the marker's premise ('ladder initialises at best-available',
+# 'instant promotion façade') no longer describes the code. Behaviour
+# additionally demonstrated by tests/test_netns_s4b_ladder.py
+# ::test_l2_bringup_starts_derp_and_promotes_to_wan. Re-validation on the
+# train remains QA's per the file header.
 # --------------------------------------------------------------------------
 
 @pytest.mark.acceptance(id="NAT-03")
 @pytest.mark.netns
-@pytest.mark.xfail(strict=True, reason=(
-    "RED NAT-03 (S4b): fresh pair's FIRST observed path must be DERP_RELAY "
-    "(R1 D2: all connections start relayed), promotion to direct only on "
-    "handshake evidence; today the ladder initialises at best-available with "
-    "a ~30 s demotion hole (client_path.py:117)"))
 def test_nat03_bringup_starts_at_derp_relay(netns_testbed):
     mod = _req(LADDER_MODULES, "NAT-03", "S4b t_64ade272",
                "R1 D2: initialise ladder at DERP_RELAY, promote on evidence")
-    path = mod.ClientPath(client="pair-A", peer="pair-B")  # expected ctor
-    assert path.state() == "DERP_RELAY", (
-        "fresh pair started at %s, not DERP_RELAY — direct-first bring-up "
-        "is the D2 30 s hole" % path.state())
-    path.observe_handshake("direct")   # evidence feed
-    assert path.state() in ("DIRECT_WAN", "DIRECT_LAN")
+    with mod.ClientPath(client="pair-A", peer="pair-B") as path:
+        assert path.state() == "DERP_RELAY", (
+            "fresh pair started at %s, not DERP_RELAY — direct-first bring-up "
+            "is the D2 30 s hole" % path.state())
+        path.observe_handshake("direct")   # evidence feed
+        assert path.state() in ("DIRECT_WAN", "DIRECT_LAN")
 
 
 # --------------------------------------------------------------------------
 # NAT-04 — demotion under nft DROP / measured re-promotion (S4b/S5; R1 D2/D12)
 #
-# S4b E2 STATUS (t_81f436ac): NOT flipped — strict-xfail kept. The row once
-# XPASSed here (MEASURED demote=23.6s / re-promote=5.2s, pair UP via relay),
-# but it has since failed DETERMINISTICALLY on this shared host (ladder
-# events DERP_RELAY->BLOCKED 'exhausted' before the direct handshake ever
-# completes): the lab-mode ClientPath façade interferes with sibling
-# lab-mode transports (leaked splice from NAT-03's un-cleaned ClientPath,
-# last-binder-wins UDP on qah-mid:51821). Root cause open — E1 lab-facade
-# follow-up card; QA re-runs the flip there.
+# S4b E2 STATUS (t_81f436ac): kept strict-xfail; once XPASSed (MEASURED
+# demote=23.6s / re-promote=5.2s) then failed DETERMINISTICALLY via the lab
+# façade. Root-caused and FIXED by follow-up card t_38500a03: (1)
+# _PeerTrack.cooldown seeded from the module COOLDOWN=60 s instead of the
+# manager's tuned value, so the first upward retry landed at +60 s — past
+# this row's 45 s observe window; (2) the lab splice cold-started behind
+# WG's init-rate-limiter backoff, so fresh pairs 'exhausted' before the
+# relay tier physically existed; the transport now waits for the splice
+# bind and observe_handshake() confirms the bottom rung before promoting
+# (R1 D2 order). Teardown is deterministic: ClientPath is a context
+# manager, closes its splice's whole process group (ip netns exec forks),
+# and an autouse fixture quiesces leaked lab transports after every netns
+# row. The splice-contention theory from E2 was NOT the mechanism (the row
+# reproduced standalone, zero sibling transports).
+# FLIPPED (t_38500a03): XPASS x3 consecutive on fix/nat04-splice-t_38500a03
+# with MEASURED timers printed by each run; nft-DROP failover additionally
+# covered by tests/test_netns_s4b_ladder.py::
+# test_l2_direct_kill_demotes_within_window_and_resumes.
 # --------------------------------------------------------------------------
 
 @pytest.mark.acceptance(id="NAT-04")
 @pytest.mark.netns
-@pytest.mark.xfail(strict=True, reason=(
-    "RED NAT-04 (S4b/S5): behaviour measured once green on S4b E2 "
-    "(demote=23.6s, re-promote=5.2s, counters path=relay) but currently "
-    "unstable via the lab ClientPath facade on a shared netns host; "
-    "nft-DROP failover itself is covered by "
-    "tests/test_netns_s4b_ladder.py::"
-    "test_l2_direct_kill_demotes_within_window_and_resumes"))
 def test_nat04_partition_keeps_pair_up_and_counters_labelled(netns_testbed):
     mod = _req(LADDER_MODULES, "NAT-04", "S4b t_64ade272",
                "R1 D2 hysteresis demote + path=relay counter labels")
-    pair = mod.ClientPath(client="pair-A", peer="pair-B")
-    pair.observe_handshake("direct")
-    netns_testbed.partition("both")
-    t0 = time.monotonic()
-    demoted_at = pair.wait_state("DERP_RELAY", timeout=120)  # measured
-    demote_s = demoted_at - t0
-    assert pair.ping() is True, "pair went DOWN under direct-path DROP (no relay fallback)"
-    assert pair.counters().get("path") == "relay", \
-        "counters not labelled path=relay while demoted"
-    netns_testbed.repair()
-    t1 = time.monotonic()
-    promoted_at = pair.wait_state(("DIRECT_WAN", "DIRECT_LAN"), timeout=900)
-    promote_s = promoted_at - t1
-    # publish the MEASURED numbers (R4: measure and publish your own timers)
-    print("MEASURED nat04: demote=%.1fs promote=%.1fs (bounds: hysteresis "
-          "%r)" % (demote_s, promote_s, getattr(mod, "HYSTERESIS", None)))
-    assert demote_s <= 90 and promote_s >= 0
+    with mod.ClientPath(client="pair-A", peer="pair-B") as pair:
+        pair.observe_handshake("direct")
+        netns_testbed.partition("both")
+        t0 = time.monotonic()
+        demoted_at = pair.wait_state("DERP_RELAY", timeout=120)  # measured
+        demote_s = demoted_at - t0
+        assert pair.ping() is True, "pair went DOWN under direct-path DROP (no relay fallback)"
+        assert pair.counters().get("path") == "relay", \
+            "counters not labelled path=relay while demoted"
+        netns_testbed.repair()
+        t1 = time.monotonic()
+        promoted_at = pair.wait_state(("DIRECT_WAN", "DIRECT_LAN"), timeout=900)
+        promote_s = promoted_at - t1
+        # publish the MEASURED numbers (R4: measure and publish your own timers)
+        print("MEASURED nat04: demote=%.1fs promote=%.1fs (bounds: hysteresis "
+              "%r)" % (demote_s, promote_s, getattr(mod, "HYSTERESIS", None)))
+        assert demote_s <= 90 and promote_s >= 0
 
 
 # --------------------------------------------------------------------------
