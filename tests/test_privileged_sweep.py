@@ -31,7 +31,10 @@ PEER_ONLY = ("hello", "get_peers", "get_keys", "report_path")
 # R2.2: `rotate` is peer-gated but needs a signed payload beyond a bare
 # uuid, so it rides the DENIAL sweeps (all of them) and the gate
 # enumeration, while the bare-payload positive control keeps PEER_ONLY.
-PEER_GATED = PEER_ONLY + ("rotate",)
+# R2.8: get_ca/get_policy/ca_issue are likewise peer-gated with extra
+# payload needs (CA/auth context), so they join the denial sweeps +
+# enumeration only.
+PEER_GATED = PEER_ONLY + ("rotate", "get_ca", "get_policy", "ca_issue")
 ADMIN_ONLY = ("rotate_keys", "reload_acls", "get_status", "revoke",
               "unrevoke", "approve_route", "revoke_route", "list_routes")
 ALL_PRIVILEGED = PEER_GATED + ADMIN_ONLY
