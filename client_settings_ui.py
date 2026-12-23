@@ -23,7 +23,6 @@ Anything else: 404/405. Bodies are size-capped and strictly validated.
 
 import json
 import logging
-import os
 import socket
 import threading
 from http.server import BaseHTTPRequestHandler

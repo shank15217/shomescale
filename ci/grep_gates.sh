@@ -7,7 +7,8 @@ set -u
 cd "$(dirname "$0")/.."   # -> repo root
 
 echo "== G5: no pkill/killall in python sources =="
-if ! grep -rnE 'pkill|killall' --include='*.py' . ; then
+if ! grep -rnE 'pkill|killall' --include='*.py' \
+      --exclude-dir=.git --exclude-dir=.venv --exclude-dir=node_modules . ; then
   echo "G5 PASS (no matches)"
 else
   echo "G5 FAIL"; exit 1

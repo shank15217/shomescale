@@ -22,7 +22,13 @@ GREP5 = "pk" + "ill|kill" + "all"
 
 
 def test_g5_no_process_name_killing():
-    r = subprocess.run(["grep", "-rnE", GREP5, "--include=*.py", "."],
+    # Scope is *repo sources*: vendored interpreter trees are excluded like
+    # .git already is (a project-local uv/.venv shipped a mypyc module whose
+    # process-kill local variable matched the literal on any `uv run` gate
+    # box — t_478bb840).
+    r = subprocess.run(["grep", "-rnE", GREP5, "--include=*.py",
+                        "--exclude-dir=.git", "--exclude-dir=.venv",
+                        "--exclude-dir=node_modules", "."],
                        cwd=REPO_ROOT, capture_output=True, text=True)
     assert r.returncode == 1, ("G5 tripwire: process-name killing found:\n" +
                                r.stdout)

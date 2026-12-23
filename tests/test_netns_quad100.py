@@ -150,7 +150,7 @@ def topo():
         run(A, ["link", "set", "a0", "up"], check=True)
         run(B, ["addr", "add", UNDERLAY[1], "dev", "b0"], check=True)
         run(B, ["link", "set", "b0", "up"], check=True)
-        for ns, mesh_ip, port, peer_underlay, peer_port in (
+        for ns, mesh_ip, port, _peer_underlay, _peer_port in (
                 (A, MESH_A, 51821, UNDERLAY[1].split("/")[0], 51822),
                 (B, MESH_B, 51822, UNDERLAY[0].split("/")[0], 51821)):
             run(ns, ["link", "add", "wg0", "type", "wireguard"], check=True)
