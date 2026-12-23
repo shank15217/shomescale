@@ -21,6 +21,7 @@ from client_router import RouterApplier, enumerate_interfaces, \
     candidate_routes, filter_local_overlaps
 from client_path import PathManager
 import client_nat
+import shomescale_lock as lockmod
 
 logger = logging.getLogger("shomescale-daemon")
 
@@ -201,6 +202,29 @@ def handle_revocation(config_file, wg_conf_file=None):
                 os.chmod(config_file, 0o600)
     except Exception as e:
         logger.warning("Could not wipe private key from config: %s", e)
+
+def lock_filter_peers(engine, peers, state_dir):
+    """R2.6 data-path enforcement: split the netmap by node-key sig.
+
+    A peer whose node key does NOT carry a valid approval signature from
+    a TLK trusted at OUR local head never reaches wg0, dnsmasq or the
+    peer cache. Dropped peers are written to state/locked_out.json with
+    the EXACT approval command an operator must run on a signing node.
+    Pure over `peers`; the only side effect is the locked_out report.
+    """
+    kept, dropped = [], []
+    for p in peers:
+        (kept if engine.verify_peer(p) else dropped).append(p)
+    locked_out = [{"pubkey": p.get("pubkey"), "name": p.get("name"),
+                   "cmd": "client lock sign nodekey:%s tlpub:%s"
+                          % (p.get("pubkey"), engine.tlpub)}
+                  for p in dropped]
+    shared.write_private_json(
+        os.path.join(state_dir, lockmod.LOCKED_OUT_FILE),
+        {"updated": time.time(), "head": engine.head(),
+         "peers": locked_out})
+    return kept, locked_out
+
 
 def _persist_config(config, config_file):
     with open(config_file, "w") as f:
@@ -425,6 +449,26 @@ def run(config, config_file, server_host=None, server_port=None):
                            or client_nat.beacon_endpoint_for(server_host))
         nat_mgr = PathManager(interface=shared.WG_INTERFACE)
 
+    # --- R2.6 tailnet lock ------------------------------------------------
+    # The TLK is ALWAYS load-or-create (LockEngine ctor does it even when
+    # the lock is off) so this node can sign the moment a chain appears.
+    # Enforcement state lives in our own tka.json: the coordinator only
+    # relays opaque bytes. Adoption of a coordinator-advertised chain is
+    # TOFU-at-enablement (documented limitation, docs/THREAT_MODEL.md).
+    lock_engine = lockmod.LockEngine(state_dir,
+                                     no_state=bool(
+                                         config.get("lock_no_state")))
+    if lock_engine.enabled:
+        logger.info("lock: ENFORCING (head %s, %d signing key(s), "
+                    "can_sign=%s)", str(lock_engine.head())[:12],
+                    lock_engine.key_count(), lock_engine.can_sign())
+    lock_warned = set()   # log-once discipline per warning key
+
+    def _lock_warn_once(key, msg, *args):
+        if key not in lock_warned:
+            lock_warned.add(key)
+            logger.warning(msg, *args)
+
     while not _stop_requested:
         active_host, active_port = _server()
         try:
@@ -489,6 +533,90 @@ def run(config, config_file, server_host=None, server_port=None):
                         # Force WG update regardless of peer hash
                         last_peers_hash = None
 
+                # --- R2.6 lock: replicate chain + self-approval ----------
+                # Fetch (and TOFU-adopt) the AUM chain BEFORE enforcing,
+                # so verification runs against the freshest head we know.
+                if lock_engine.enabled or response.get("lock_head"):
+                    try:
+                        cs = send_request(active_host, active_port,
+                                          {"action": "lock_aum_since",
+                                           "head": lock_engine.head()},
+                                          peer_auth=peer_auth)
+                        if cs.get("status") == "ok":
+                            old_head = lock_engine.head()
+                            adopting = (old_head is None
+                                        and bool(cs.get("aums")))
+                            if cs.get("aums"):
+                                lock_engine.ingest(cs["aums"])
+                            if lock_engine.head() != old_head:
+                                logger.info("lock: chain head -> %s (%d "
+                                            "signing key(s))",
+                                            str(lock_engine.head())[:12],
+                                            lock_engine.key_count())
+                                if adopting:
+                                    logger.warning(
+                                        "lock: ADOPTED the coordinator's "
+                                        "chain (head %s) — first sight is "
+                                        "TOFU. Verify the hash out-of-band: "
+                                        "`client lock verify`",
+                                        str(lock_engine.head())[:12])
+                                # Head move can change who verifies: force
+                                # a wg0 re-sync this tick.
+                                last_peers_hash = None
+                        elif cs.get("code") == "not_supported":
+                            _lock_warn_once(
+                                "backend",
+                                "lock is ON locally but this coordinator's "
+                                "store backend carries no lock relay; the "
+                                "chain cannot replicate — nodes will "
+                                "diverge")
+                    except (ConnectionError, OSError, RuntimeError) as e:
+                        logger.warning("lock chain fetch failed (%s); "
+                                       "enforcing on local TKA state", e)
+                    # Our OWN node key must carry a valid sig too, else WE
+                    # are the peer everyone locks out. Auto self-approve
+                    # iff our TLK is trusted (covers post-rotation re-sig).
+                    if lock_engine.enforcing:
+                        own = config.get("pubkey", "")
+                        own_ok = lock_engine.verify_peer(
+                            {"pubkey": own,
+                             "node_key_sig":
+                                 response.get("own_node_key_sig") or {}})
+                        if not own_ok:
+                            own_sig = lock_engine.sign_own_node_key(own)
+                            if own_sig:
+                                try:
+                                    sig_resp = send_request(
+                                        active_host, active_port,
+                                        {"action": "nodekey_sig_publish",
+                                         "node_pub": own,
+                                         "tlpub": own_sig["tlpub"],
+                                         "sig": own_sig["sig"]},
+                                        peer_auth=peer_auth)
+                                    if sig_resp.get("status") == "ok":
+                                        logger.info(
+                                            "lock: self-approved own node "
+                                            "key under TLK %s",
+                                            own_sig["tlpub"][:24])
+                                    else:
+                                        logger.warning(
+                                            "lock: self-approval publish "
+                                            "failed: %s",
+                                            sig_resp.get("msg"))
+                                except (ConnectionError, OSError,
+                                        RuntimeError) as e:
+                                    logger.warning(
+                                        "lock: self-approval publish error:"
+                                        " %s", e)
+                            else:
+                                _lock_warn_once(
+                                    "own-unsigned",
+                                    "lock: own node key %s… is NOT approved "
+                                    "and local TLK %s… is not in the "
+                                    "signing set. On a signing node run: "
+                                    "`client lock sign nodekey:%s`",
+                                    own[:12], lock_engine.tlpub[:24], own)
+
                 # Fetch peer list. Identity rides the AUTH ENVELOPE
                 # (security-train wg-keyproof), so the server can compute
                 # per-viewer AllowedIPs (the prefix closure) and the
@@ -523,6 +651,23 @@ def run(config, config_file, server_host=None, server_port=None):
                             len(cached_peers), guard.last_good_epoch)
                     else:
                         peers = peers_resp["peers"]
+                        # R2.6 data-path enforcement BEFORE wg0/DNS/cache:
+                        # a peer without a valid node-key approval sig is
+                        # dropped into state/locked_out.json (with the
+                        # exact sign command) and never touches wg0.
+                        if lock_engine.enabled:
+                            peers, locked_out = lock_filter_peers(
+                                lock_engine, peers, state_dir)
+                            if lock_engine.enforcing:
+                                for ent in locked_out:
+                                    _lock_warn_once(
+                                        "drop:" + str(ent["pubkey"]),
+                                        "lock: dropped peer %s (%s…): node "
+                                        "key has no valid approval "
+                                        "signature. Approve it on a signing "
+                                        "node: %s",
+                                        ent["name"],
+                                        str(ent["pubkey"])[:12], ent["cmd"])
                         if features.get("subnet_routing"):
                             # Prefix-collision guard at APPLY time (two homes
                             # both on 192.168.1.0/24 must never install the

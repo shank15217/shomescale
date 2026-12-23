@@ -19,6 +19,10 @@ import pytest
 
 import shomescale_lock as lk
 from shomescale_identity import ed25519_pub_from_seed
+
+from client_daemon import lock_filter_peers
+from tests.test_auth import ServerHarness
+from tests.test_identity_v2 import EP, client_keys, register_v2  # noqa: F401
 from shomescale_lock import (LockEngine, LockError, LockRelay,
                              argon2id, build_aum, build_add_key,
                              build_remove_key, cbor_decode, cbor_encode,
@@ -388,3 +392,323 @@ def test_relay_roundtrip_and_cannot_forge(tmp_path):
     assert res["head"] == add["h"]          # forgery never applied
     assert node2.key_count() == 3           # genesis + tl_b + tl_c
     assert victim_tl not in node2.st["keys"]
+
+
+# =====================================================================
+# e2e (K2a): the whole lock through a REAL coordinator socket — the
+# length-prefixed wire protocol with a wg-keyproof handshake, the
+# OPAQUE relay sidecar, and daemon-side enforcement. The theme is what
+# a MALICIOUS coordinator can and cannot get a node to accept: it may
+# withhold (DoS, documented), forward garbage, or vouch for foreign
+# keys — nodes verify everything against their own TKA.
+# =====================================================================
+
+def register_client(h, tmp_path, name, tag):
+    """v2-enroll a client into the harness store: (client, uid).
+    Wire auth is uuid + node key (the wg-keyproof envelope)."""
+    client = client_keys(tmp_path, tag=tag)
+    resp = register_v2(h.store, name, client, endpoint=EP)
+    return client, resp["uuid"]
+
+
+def wire(h, req, client, uid):
+    return h.peer(req, uid, client["node_priv"])
+
+
+def e2e_engine(tmp_path, name):
+    eng, _aum, _d = init_engine(tmp_path, name)
+    return eng
+
+
+def wire_publish(h, client, uid, engine):
+    """Publish every AUM the engine holds (relay dedups repeats)."""
+    for aum in engine._aum_objs():
+        r = wire(h, {"action": "lock_aum_publish",
+                     "aum": lk._b64e(cbor_encode(aum))}, client, uid)
+        assert r["status"] == "ok", r
+
+
+def test_e2e_malicious_coordinator_signed_aum_rejected(tmp_path):
+    h = ServerHarness()
+    try:
+        a, uid_a = register_client(h, tmp_path, "node-a", "a")
+        eng = e2e_engine(tmp_path, "engine-a")
+        wire_publish(h, a, uid_a, eng)          # genesis reaches the relay
+        # A malicious coordinator (or any authenticated publisher —
+        # the carrier is open to all peers by design) adds an attacker
+        # TLK signed by a key the tailnet does NOT trust.
+        fake_tl, fake_seed = make_tlk()
+        victim_tl, _ = make_tlk()
+        forged = build_add_key(eng.head(), victim_tl, 1,
+                               [(fake_tl, fake_seed)])
+        r = wire(h, {"action": "lock_aum_publish",
+                     "aum": lk._b64e(cbor_encode(forged))}, a, uid_a)
+        assert r["status"] == "ok"              # opaque carrier accepts it
+        # every node replaying the fetched chain refuses to apply it
+        cs = wire(h, {"action": "lock_aum_since",
+                      "head": eng.head()}, a, uid_a)
+        assert cs["status"] == "ok" and len(cs["aums"]) == 2
+        node2 = LockEngine(str(tmp_path / "node2"))
+        res = node2.ingest(cs["aums"])
+        assert res["head"] == eng.head()        # forgery never applied
+        assert victim_tl not in res["keys"]
+        head0 = eng.head()
+        eng.ingest(cs["aums"])
+        assert eng.head() == head0
+        assert victim_tl not in eng.st["keys"]
+        # the ADVISORY head the coordinator advertises is public replay
+        # over ITS stored bytes — here the forgery changes nothing a
+        # node trusts; the advisory value itself is re-derived, never
+        # believed, by every node.
+        gp = wire(h, {"action": "get_peers"}, a, uid_a)
+        assert gp.get("lock_head") == eng.head()
+    finally:
+        h.stop()
+
+
+def test_e2e_foreign_and_unsigned_peers_stay_locked_out(tmp_path):
+    h = ServerHarness()
+    try:
+        a, uid_a = register_client(h, tmp_path, "node-a", "a")
+        b, _uid_b = register_client(h, tmp_path, "node-b", "b")
+        c, _uid_c = register_client(h, tmp_path, "node-c", "c")
+        eng = e2e_engine(tmp_path, "engine-a")
+        wire_publish(h, a, uid_a, eng)
+        # approve B's node key under OUR trusted TLK
+        sig = eng.sign_peer_node_key(b["node_pub"])
+        r = wire(h, {"action": "nodekey_sig_publish",
+                     "node_pub": b["node_pub"], "tlpub": sig["tlpub"],
+                     "sig": sig["sig"]}, a, uid_a)
+        assert r["status"] == "ok"
+        # the relay must not be usable as an oracle that vouches for
+        # keys belonging to NO registered peer
+        r = wire(h, {"action": "nodekey_sig_publish",
+                     "node_pub": rand_node_pub(), "tlpub": eng.tlpub,
+                     "sig": sig["sig"]}, a, uid_a)
+        assert r["status"] == "error"
+        assert r["code"] == "unknown_node_pub"
+        # a colluding signer vouches for C under a FOREIGN tlpub with a
+        # structurally VALID signature: stored opaquely, rejected by us
+        foreign_tl, foreign_seed = make_tlk()
+        r = wire(h, {"action": "nodekey_sig_publish",
+                     "node_pub": c["node_pub"], "tlpub": foreign_tl,
+                     "sig": lk.sign_node_key(foreign_seed,
+                                             c["node_pub"])}, a, uid_a)
+        assert r["status"] == "ok"
+        gp = wire(h, {"action": "get_peers"}, a, uid_a)
+        assert gp["status"] == "ok"
+        by_pub = {p["pubkey"]: p for p in gp["peers"]}
+        assert by_pub[b["node_pub"]]["node_key_sig"]["tlpub"] == eng.tlpub
+        assert by_pub[c["node_pub"]]["node_key_sig"]["tlpub"] == foreign_tl
+        assert eng.verify_peer(by_pub[b["node_pub"]]) is True
+        assert eng.verify_peer(by_pub[c["node_pub"]]) is False
+    finally:
+        h.stop()
+
+
+def test_e2e_lock_and_device_approval_are_mutually_exclusive(tmp_path):
+    h = ServerHarness()
+    try:
+        a, uid_a = register_client(h, tmp_path, "node-a", "a")
+        eng, _gen, displays = init_engine(tmp_path, "engine-a")
+        hello = wire(h, {"action": "hello", "port": 51820}, a, uid_a)
+        assert hello["status"] == "ok"
+        assert hello.get("approval_gate") is False
+        wire_publish(h, a, uid_a, eng)
+        gp = wire(h, {"action": "get_peers"}, a, uid_a)
+        assert gp.get("lock_head") == eng.head()
+        assert gp.get("approval_gate") is False
+        # gate ON while a live chain exists: REFUSED (two enrollment
+        # authorities must never co-rule the tailnet)
+        r = h.store.set_require_approval(True, actor="admin")
+        assert r["status"] == "error" and r["code"] == "lock_active"
+        # tailnet-wide disable (needs a recovery secret) releases the gate
+        dis = eng.disable(displays[0])
+        r = wire(h, {"action": "lock_aum_publish",
+                     "aum": lk._b64e(cbor_encode(dis))}, a, uid_a)
+        assert r["status"] == "ok"
+        r = h.store.set_require_approval(True, actor="admin")
+        assert r["status"] == "ok"
+        # reverse direction: with the gate ON the coordinator advertises
+        # approval_gate=true and `client lock init` refuses to start a
+        # competing chain (client.py cmd_lock init gate check)
+        hello = wire(h, {"action": "hello", "port": 51820}, a, uid_a)
+        assert hello.get("approval_gate") is True
+        assert hello.get("lock_disabled") is True
+    finally:
+        h.stop()
+
+
+def test_e2e_tofu_adoption_over_the_wire(tmp_path):
+    h = ServerHarness()
+    try:
+        a, uid_a = register_client(h, tmp_path, "node-a", "a")
+        b, uid_b = register_client(h, tmp_path, "node-b", "b")
+        eng_a = e2e_engine(tmp_path, "engine-a")
+        wire_publish(h, a, uid_a, eng_a)
+        # node B's daemon loop (client_daemon R2.6 block): hello shows an
+        # advertised head, lock_aum_since + ingest move B's head from
+        # NOTHING to the advertised chain — first sight = adoption under
+        # TOFU, logged loudly so the operator verifies out-of-band.
+        hello = wire(h, {"action": "hello", "port": 51821}, b, uid_b)
+        assert hello.get("lock_head") == eng_a.head()
+        eng_b = LockEngine(str(tmp_path / "engine-b"))
+        assert eng_b.head() is None and not eng_b.enabled
+        cs = wire(h, {"action": "lock_aum_since",
+                      "head": eng_b.head()}, b, uid_b)
+        assert cs["status"] == "ok"
+        adopting = eng_b.head() is None and bool(cs["aums"])
+        eng_b.ingest(cs["aums"])
+        assert adopting
+        assert eng_b.enabled and eng_b.head() == eng_a.head()
+        # second sync must be a no-op (idempotent replay, not re-adoption)
+        before = eng_b.head()
+        eng_b.ingest(cs["aums"])
+        assert eng_b.head() == before
+    finally:
+        h.stop()
+
+
+def test_e2e_lock_verify_flags_a_diverging_coordinator(tmp_path):
+    h = ServerHarness()
+    try:
+        a, uid_a = register_client(h, tmp_path, "node-a", "a")
+        eng = e2e_engine(tmp_path, "engine-a")
+        wire_publish(h, a, uid_a, eng)
+        # honest coordinator: local chain and advertised chain agree
+        cs = wire(h, {"action": "lock_aum_since",
+                      "head": eng.head()}, a, uid_a)
+        aums = [cbor_decode(lk._b64d(x)) for x in cs["aums"]]
+        res = eng.verify_against(aums, cs["head"],
+                                 bool(cs.get("disabled")))
+        assert res["consistent"] is True and res["head_now"] == eng.head()
+        # tampered coordinator: advertises a head no chain we can derive
+        # will ever reach -> `lock verify` exits nonzero with a warning
+        head = eng.head()
+        bad_head = ("a" if head[0] != "a" else "b") + head[1:]
+        res = eng.verify_against([], bad_head, False)
+        assert res["consistent"] is False
+        assert any("unknown head" in w for w in res["warnings"])
+    finally:
+        h.stop()
+
+
+def test_e2e_reload_never_creates_an_aum(tmp_path):
+    h = ServerHarness()
+    try:
+        a, uid_a = register_client(h, tmp_path, "node-a", "a")
+        eng = e2e_engine(tmp_path, "engine-a")
+        tl_b, _ = make_tlk()
+        eng.add_key(tl_b)
+        wire_publish(h, a, uid_a, eng)
+        chain_before = list(h.store.lock_relay.raw_aums())
+        assert len(chain_before) == 2
+        eng_dir = str(tmp_path / "engine-a")
+        digest = lambda p: __import__("hashlib").sha256(
+            open(p, "rb").read()).hexdigest()
+        tka = os.path.join(eng_dir, "tka.json")
+        tka_before = digest(tka)
+        relay_file = h.store.lock_relay.path
+        relay_before = digest(relay_file)
+        # a policy/state reload = construct fresh engine + relay over the
+        # SAME state. Chain-only growth: reloading must append nothing.
+        eng2 = LockEngine(eng_dir)
+        relay2 = LockRelay(relay_file)
+        assert eng2.head() == eng.head()
+        assert len(eng2._aum_objs()) == 2      # no new AUM locally
+        assert relay2.raw_aums() == chain_before   # nor on the carrier
+        assert digest(tka) == tka_before      # reload writes nothing
+        assert digest(relay_file) == relay_before
+        # and the reloaded engine still enforces identically
+        node_pub = rand_node_pub()
+        sig = eng2.sign_peer_node_key(node_pub)
+        assert eng.verify_peer({"pubkey": node_pub,
+                                "node_key_sig": sig}) is True
+    finally:
+        h.stop()
+
+
+class _RelaylessStore:
+    """The PgStore shape: a backend that carries NO lock relay. The
+    server must answer lock actions with an explicit not_supported —
+    never a silent no-op that would let nodes believe they replicated."""
+    _HIDDEN = {"lock_relay", "lock_advertisement", "lock_publish_aum",
+               "lock_chain", "lock_publish_sig", "lock_own_sig",
+               "lock_attach_sigs"}
+
+    def __init__(self, inner):
+        object.__setattr__(self, "_inner", inner)
+
+    def __getattr__(self, name):
+        if name in _RelaylessStore._HIDDEN:
+            raise AttributeError(name)
+        return getattr(object.__getattribute__(self, "_inner"), name)
+
+
+def test_e2e_relayless_backend_reports_not_supported(tmp_path):
+    h = ServerHarness()
+    try:
+        a, uid_a = register_client(h, tmp_path, "node-a", "a")
+        eng = e2e_engine(tmp_path, "engine-a")
+        aum_b64 = lk._b64e(cbor_encode(eng._aum_objs()[-1]))
+        h.store = _RelaylessStore(h.store)    # coordinator loses relay
+        hello = wire(h, {"action": "hello", "port": 51820}, a, uid_a)
+        assert hello["status"] == "ok"        # plain ops unaffected
+        assert "lock_head" not in hello       # advertises nothing fake
+        for action, extra in (
+                ("lock_aum_publish", {"aum": aum_b64}),
+                ("lock_aum_since", {"head": None}),
+                ("nodekey_sig_publish", {"node_pub": a["node_pub"],
+                                         "tlpub": eng.tlpub,
+                                         "sig": "x"})):
+            req = {"action": action}
+            req.update(extra)
+            r = wire(h, req, a, uid_a)
+            assert r["status"] == "error" and r["code"] == "not_supported",\
+                (action, r)
+    finally:
+        h.stop()
+
+
+def test_e2e_enforcement_drops_unapproved_peers_into_report(tmp_path):
+    h = ServerHarness()
+    try:
+        a, uid_a = register_client(h, tmp_path, "node-a", "a")
+        b, _uid_b = register_client(h, tmp_path, "node-b", "b")
+        c, _uid_c = register_client(h, tmp_path, "node-c", "c")
+        eng = e2e_engine(tmp_path, "engine-a")
+        wire_publish(h, a, uid_a, eng)
+        # daemon self-approval path: our OWN node key signed under the
+        # local TLK, else WE are the peer everyone locks out
+        own = eng.sign_own_node_key(a["node_pub"])
+        assert own
+        r = wire(h, {"action": "nodekey_sig_publish",
+                     "node_pub": a["node_pub"], "tlpub": own["tlpub"],
+                     "sig": own["sig"]}, a, uid_a)
+        assert r["status"] == "ok"
+        # approve B only; C stays unsigned
+        sig = eng.sign_peer_node_key(b["node_pub"])
+        r = wire(h, {"action": "nodekey_sig_publish",
+                     "node_pub": b["node_pub"], "tlpub": sig["tlpub"],
+                     "sig": sig["sig"]}, a, uid_a)
+        assert r["status"] == "ok"
+        gp = wire(h, {"action": "get_peers"}, a, uid_a)
+        peers = gp["peers"]
+        state_dir = str(tmp_path / "daemon-state")
+        os.makedirs(state_dir)
+        kept, dropped = lock_filter_peers(eng, peers, state_dir)
+        kept_pubs = {p["pubkey"] for p in kept}
+        # get_peers excludes the requester; B verified, C did not
+        assert kept_pubs == {b["node_pub"]}
+        assert c["node_pub"] not in kept_pubs
+        assert [d["pubkey"] for d in dropped] == [c["node_pub"]]
+        import json as _json
+        with open(os.path.join(state_dir, lk.LOCKED_OUT_FILE)) as f:
+            report = _json.load(f)
+        ent = report["peers"][0]
+        assert ent["pubkey"] == c["node_pub"]
+        assert ent["name"] == "node-c"
+        # the report carries the EXACT approval command (card §2)
+        assert "lock sign" in ent["cmd"] and c["node_pub"] in ent["cmd"]
+    finally:
+        h.stop()

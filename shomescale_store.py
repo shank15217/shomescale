@@ -14,6 +14,7 @@ from shomescale_store_acls import AclEngine
 from shomescale_policy import PolicyEngine, PolicyManager, PolicyRejected, parse_policy_file
 from shomescale_rotation import KeyEngine, PROV_ESCROW
 import shomescale_keys
+import shomescale_lock
 from shomescale_routes import RoutesStoreMixin
 import client_nat
 
@@ -79,6 +80,14 @@ class PeersStore(RoutesStoreMixin):
         self.settings_file = os.path.join(base_dir,
                                           shomescale_keys.SETTINGS_FILE)
         self.require_device_approval = self._load_approval_setting()
+
+        # R2.6 tailnet lock: the coordinator is an OPAQUE carrier for the
+        # AUM chain and node-key signatures (lock.json sidecar, 0600). It
+        # stores/forwards bytes; it never validates and is never a trust
+        # root. The Postgres HA backend carries no relay — every consumer
+        # must hasattr/getattr-guard (same pattern as enrollment).
+        self.lock_relay = shomescale_lock.LockRelay(
+            os.path.join(base_dir, shomescale_lock.LOCK_RELAY_FILE))
 
         # Validated internal-IP pool derived from shared constants.
         self._net = ipaddress.ip_network(
@@ -1045,6 +1054,20 @@ class PeersStore(RoutesStoreMixin):
         return enabled
 
     def set_require_approval(self, enabled, actor=""):
+        # R2.6 MUTUAL EXCLUSION (S4): device approval and tailnet lock are
+        # alternative enrollment authorities; turning the gate ON while a
+        # live lock chain exists would let the operator approve devices
+        # that the lock then locks out (and vice versa). Disable the lock
+        # first. Computed OUTSIDE self.lock: the relay has its own lock
+        # and must never be taken under the store lock (ordering).
+        if enabled:
+            head, disabled = self.lock_relay.head_and_disabled()
+            if head and not disabled:
+                return {"status": "error", "code": "lock_active",
+                        "msg": "tailnet lock is active (head %s); device "
+                               "approval cannot be enabled while the lock "
+                               "chain is live — run `client lock disable` "
+                               "first" % head[:12]}
         with self.lock:
             self.require_device_approval = bool(enabled)
             shared.write_private_json(
@@ -1056,6 +1079,75 @@ class PeersStore(RoutesStoreMixin):
                     "ON" if enabled else "OFF", actor)
         return {"status": "ok",
                 "require_device_approval": bool(enabled)}
+
+    # ------------------------------------------------------------------
+    # R2.6 tailnet lock: opaque relay surface (see shomescale_lock)
+    # ------------------------------------------------------------------
+
+    def lock_advertisement(self):
+        """hello/get_peers advertisement fields.
+
+        lock_head is ADVISORY ONLY (public replay over the stored bytes);
+        every node re-derives the head from AUM bytes it can verify.
+        approval_gate rides along so `lock init` can refuse while the
+        device-approval gate is on (mutual exclusion, client side).
+        """
+        head, disabled = self.lock_relay.head_and_disabled()
+        return {"lock_head": head, "lock_disabled": bool(disabled),
+                "approval_gate": bool(self.require_device_approval)}
+
+    def lock_publish_aum(self, aum_b64):
+        try:
+            return self.lock_relay.publish_aum(aum_b64)
+        except shomescale_lock.LockError as e:
+            return {"status": "error", "code": e.code, "msg": e.msg}
+
+    def lock_chain(self):
+        head, disabled = self.lock_relay.head_and_disabled()
+        return {"status": "ok", "aums": self.lock_relay.raw_aums(),
+                "head": head, "disabled": bool(disabled)}
+
+    def lock_publish_sig(self, node_pub, tlpub, sig):
+        """Store a node-key signature. The SUBJECT must be a registered
+        peer's CURRENT node key (the coordinator must not be usable as an
+        oracle that vouches for arbitrary attacker keys — the sig VALUE is
+        still verified only by nodes; this gate only bounds storage)."""
+        if not isinstance(node_pub, str) or not isinstance(sig, str):
+            return {"status": "error", "code": "bad_request",
+                    "msg": "node_pub and sig must be strings"}
+        with self.lock:
+            found = any(p.get("pubkey") == node_pub
+                        for p in self.peers.values())
+        if not found:
+            return {"status": "error", "code": "unknown_node_pub",
+                    "msg": "node_pub matches no registered peer's current "
+                           "node key"}
+        try:
+            return self.lock_relay.publish_sig(node_pub, tlpub, sig)
+        except shomescale_lock.LockError as e:
+            return {"status": "error", "code": e.code, "msg": e.msg}
+
+    def lock_own_sig(self, uid):
+        """Relayed node-key signature for THIS peer's current pubkey."""
+        with self.lock:
+            pub = self.peers.get(uid, {}).get("pubkey")
+        if not pub:
+            return None
+        entry = self.lock_relay.sig_for(pub)
+        if not entry:
+            return None
+        return {"tlpub": entry["tlpub"], "sig": entry["sig"]}
+
+    def lock_attach_sigs(self, peers):
+        """Attach stored node_key_sig to netmap entries (verification is
+        still done by the receiving NODE against its own TKA — the relay
+        attribution is data, not authority)."""
+        for p in peers:
+            entry = self.lock_relay.sig_for(p.get("pubkey") or "")
+            if entry:
+                p["node_key_sig"] = {"tlpub": entry["tlpub"],
+                                     "sig": entry["sig"]}
+        return peers
 
     def is_pending(self, name_or_uuid):
         with self.lock:

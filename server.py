@@ -542,6 +542,13 @@ def _dispatch_peer(action, req, ident, addr, store):
             if ok_a and (adv_resp.get("accepted")
                          or adv_resp.get("rejected")):
                 response["routes"] = adv_resp
+        # R2.6: lock advertisement (advisory head + approval gate) and our
+        # own relayed node-key signature, so the daemon can self-check.
+        if hasattr(store, "lock_advertisement"):
+            response.update(store.lock_advertisement())
+            own_sig = store.lock_own_sig(uid)
+            if own_sig:
+                response["own_node_key_sig"] = own_sig
         return response
     if action == "rotate":
         # Key-hierarchy v2 rotation (R2.2). Reaching this line already
@@ -602,6 +609,17 @@ def _dispatch_peer(action, req, ident, addr, store):
                 resp["routes_self"] = routes_self
             if router_rules:
                 resp["router_rules"] = router_rules
+        # R2.6 lock: advisory head in the netmap + relayed node-key
+        # signatures per peer. The daemon re-verifies every sig against ITS
+        # OWN TKA before the peer touches wg0 — relay attribution is data.
+        if hasattr(store, "lock_advertisement"):
+            adv = store.lock_advertisement()
+            resp["approval_gate"] = adv["approval_gate"]
+            if adv["lock_head"]:
+                resp["lock_head"] = adv["lock_head"]
+                if adv["lock_disabled"]:
+                    resp["lock_disabled"] = True
+            store.lock_attach_sigs(resp["peers"])
         return resp
     if action == "report_path":
         # S4: per-peer path state for the dashboard ("why relayed?").
@@ -621,6 +639,31 @@ def _dispatch_peer(action, req, ident, addr, store):
             return {"status": "error",
                     "msg": "logout unsupported by this store backend"}
         return store.logout(uid)
+    # ------------------------------------------------------------------
+    # R2.6 tailnet lock: the coordinator is an OPAQUE carrier. It stores
+    # and forwards AUMs / node-key signatures exactly as received (for a
+    # size cap and parseability), never validates them, and holds no TLK
+    # private key — it cannot forge. Any authenticated peer may publish;
+    # nodes do all verification. Postgres HA backend carries no relay:
+    # explicit not_supported, never a silent no-op.
+    # ------------------------------------------------------------------
+    if action in ("lock_aum_publish", "lock_aum_since",
+                  "nodekey_sig_publish"):
+        if getattr(store, "lock_relay", None) is None:
+            return {"status": "error", "code": "not_supported",
+                    "msg": "tailnet lock relay unsupported by this "
+                           "store backend"}
+        if action == "lock_aum_publish":
+            return store.lock_publish_aum(str(req.get("aum", "")))
+        if action == "lock_aum_since":
+            # `head` is accepted for forward compatibility; an opaque
+            # carrier cannot compute "since", so it replays EVERYTHING
+            # (bounded by MAX_CHANGELOG) and the node's replay is
+            # idempotent over AUMs it already holds.
+            return store.lock_chain()
+        return store.lock_publish_sig(str(req.get("node_pub", "")),
+                                      str(req.get("tlpub", "")),
+                                      str(req.get("sig", "")))
     if action == "get_keys":
         # Least privilege: a peer may retrieve ONLY its own keypair.
         requested = req.get("uuid", "")

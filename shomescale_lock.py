@@ -1366,9 +1366,23 @@ class LockEngine:
     def ingest(self, aums):
         """Apply chain updates fetched from the coordinator (opaque relay).
 
+        Accepts decoded AUMs OR the base64 wire form the coordinator's
+        lock_aum_since returns (base64 of the canonical CBOR bytes —
+        the daemon ingests that form verbatim). Entries that do not
+        decode are dropped as untrusted carrier bytes: the chain simply
+        does not advance on them; nothing here ever trusts the relay.
+
         Loud warning on fork resolution (design §9.3). Returns the replay
         result (head, disabled, fork_events...)."""
-        result = self._apply_local(aums)
+        norm = []
+        for aum in aums:
+            if isinstance(aum, (str, bytes, bytearray)):
+                try:
+                    aum = cbor_decode(_b64d(aum))
+                except LockError:
+                    continue
+            norm.append(aum)
+        result = self._apply_local(norm)
         return result
 
     # -- operations producing AUMs -----------------------------------------
@@ -1599,6 +1613,16 @@ class LockRelay:
                 continue
             out.add(h)
         return out
+
+    def raw_aums(self):
+        """The stored AUMs as opaque base64 strings (wire transport).
+
+        Deliberately raw: the carrier forwards EXACTLY the bytes it was
+        given — forgeries included — so nothing on the server side ever
+        re-encodes (and thereby mutates) a signed payload.
+        """
+        with self.lock:
+            return list(self.data["aums"])
 
     def chain(self):
         with self.lock:

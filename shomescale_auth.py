@@ -109,7 +109,13 @@ ADMIN_ACTIONS = {
 # `logout` (R2.4): an ephemeral node removes itself immediately (S6);
 # a persistent node is merely marked offline.
 PEER_ACTIONS = frozenset({"hello", "get_peers", "get_keys", "rotate",
-                          "report_path", "logout"})
+                          "report_path", "logout",
+                          # R2.6 tailnet lock (opaque relay carrier):
+                          # any authenticated peer may publish/replicate
+                          # AUMs and node-key signatures; validation is
+                          # done exclusively by NODES, never here.
+                          "lock_aum_publish", "lock_aum_since",
+                          "nodekey_sig_publish"})
 
 
 # Window during which a peer's PREVIOUS key may still authenticate, solely

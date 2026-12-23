@@ -32,6 +32,7 @@ See [shomescale-architecture.html](shomescale-architecture.html) for the full in
 - **ACL group isolation** — symmetric bidirectional isolation between groups
 - **Server-managed key rotation** — central key authority with generation counter and live update
 - **Key revocation** — exclude compromised peers from key rotation
+- **Tailnet Lock (R2.6)** — TLK-signed append-only key chain (TKA): every peer's node key must carry an approval signature from a trusted TLK or it is dropped from `wg0` and reported with the exact `client lock sign` command; opaque coordinator relay (server cannot forge), TOFU adoption + `lock verify`, Argon2id disablement secrets, device-approval mutual exclusion — see [docs/LOCK-DEMO.md](docs/LOCK-DEMO.md)
 - **Comprehensive test suite** — 106 pytest tests (protocol, ACL, rotation, DNS, dashboard, dashboard security, integration, local mesh)
 
 ## Modules
@@ -48,6 +49,7 @@ See [shomescale-architecture.html](shomescale-architecture.html) for the full in
 | `shomescale_store_acls.py` | Legacy ACL engine (group isolation, revocation) |
 | `shomescale_policy.py` | Policy file v3: HuJSON parse, fail-closed validation, grants compiler, `tests` evaluator, last-good `PolicyManager` |
 | `shomescale_rotation.py` | KeyEngine (keypair generation, rotation, revocation) |
+| `shomescale_lock.py` | R2.6 tailnet lock: canonical CBOR, TLK/TKA, AUM build/validate/replay, node-key sigs, disablement, opaque `LockRelay` sidecar |
 | `shomescale_dns.py` | DNS query parser + response builder |
 | `shomescale_web.py` | Dashboard HTML + API endpoints |
 | `shared.py` | Constants, intervals, ports |
@@ -354,10 +356,10 @@ Semantics (Tailscale parity):
   ```
   Both transitions are audit events (`device_approved` /
   `device_unapproved`). **Tailscale incompatibility (documented, S4):
-  Tailnet Lock and device approval are mutually exclusive products.**
-  When shomescale-lock (R2.6) lands, enabling the lock must refuse
-  this setting and vice versa; until then the two features must not be
-  combined.
+  Tailnet Lock and device approval are mutually exclusive products** —
+  and R2.6 enforces it in BOTH directions: `server approval on` is
+  refused with `lock_active` while a live lock chain exists, and
+  `client lock init` refuses to start a chain while the gate is ON.
 * **Ephemeral nodes** (`--ephemeral` key): state is MEMORY-ONLY (never
   written to `peers.json`, `pubkeys.json`, or `devices.json`), the
   node is auto-removed 45 min after its last hello (band 30–60 min),
