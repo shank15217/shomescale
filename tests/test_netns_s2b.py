@@ -17,6 +17,7 @@ import json
 import logging
 import os
 import shutil
+import subprocess
 import sys
 import time
 
@@ -74,12 +75,25 @@ def testbed():
     if not ok:
         pytest.skip("netns tier unavailable: " + why)
     tb = f_netns.NetnsTestbed()
-    tb.create()
+    # A full `pytest tests/` session also runs the acceptance suite, whose
+    # SESSION-scoped netns_testbed owns the same qah-* names. Its teardown
+    # lands after this module finishes: if we tore those namespaces down at
+    # module end, the acceptance rig rows would die on a vanished qah-client
+    # ("Cannot open network namespace"). Adopt an alive testbed instead of
+    # create/destroy (create() pre-cleans = deletes); create fresh only when
+    # this file runs alone.
+    alive = subprocess.run(["ip", "netns", "list"], capture_output=True,
+                           text=True).stdout
+    names = {line.split()[0] for line in alive.splitlines()}
+    adopted = {f_netns.CLIENT, f_netns.MID, f_netns.SRV} <= names
+    if not adopted:
+        tb.create()
     try:
         yield tb
     finally:
-        tb.repair()
-        tb.cleanup()
+        if not adopted:
+            tb.repair()
+            tb.cleanup()
 
 
 @pytest.fixture()
