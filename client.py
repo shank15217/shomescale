@@ -449,6 +449,222 @@ def _serve_status(state_dir, daemon_running):
 
 
 # ---------------------------------------------------------------------------
+# R5.1: SSH via short-lived certificates (client side)
+# ---------------------------------------------------------------------------
+
+def _ssh_dir():
+    """Dedicated key/cert dir — deliberately NOT ~/.ssh/id_ed25519*.
+    A cert next to the DEFAULT identity key is auto-picked-up and offered
+    to every host (R5 card: do not). In a separate dir ssh only ever sees
+    it via the explicit -o CertificateFile/IdentityFile we pass."""
+    return os.environ.get("SHOMESCALE_SSH_DIR") \
+        or os.path.join(os.path.expanduser("~"), ".ssh", "shomescale")
+
+
+def _peer_auth(config, state_dir):
+    """The v2 peer identity for the wg-keyproof envelope: uuid + node key
+    (same resolution as 'status')."""
+    if not config or not config.get("uuid"):
+        return None
+    import shomescale_identity as ident
+    if config.get("privkey"):
+        return {"uuid": config["uuid"], "privkey": config["privkey"]}
+    if os.path.exists(os.path.join(state_dir, ident.NODE_KEY_FILE)):
+        node_priv, _ = ident.load_or_create_node_key(state_dir)
+        return {"uuid": config["uuid"], "privkey": node_priv}
+    return None
+
+
+def _ensure_ssh_identity(ssh_dir, name):
+    """The user key the cert gets bound to. Generated once, private half
+    never leaves this directory. Returns (identity_path, pub_key_line)."""
+    import subprocess
+    os.makedirs(ssh_dir, mode=0o700, exist_ok=True)
+    key = os.path.join(ssh_dir, "id_ed25519")
+    if not os.path.exists(key):
+        proc = subprocess.run(
+            ["ssh-keygen", "-q", "-t", "ed25519", "-N", "",
+             "-C", "shomescale@%s" % name, "-f", key],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True)
+        if proc.returncode != 0:
+            raise RuntimeError("ssh-keygen failed: %s" % proc.stderr.strip())
+        os.chmod(key, 0o600)
+        os.chmod(key + ".pub", 0o644)
+    with open(key + ".pub") as f:
+        return key, f.read().strip()
+
+
+def _parse_ttl(text):
+    """--ttl accepts plain seconds or an s/m/h suffix ('300', '5m', '1h').
+    The SERVER refuses over-cap values; the client never clamps silently."""
+    import re
+    if text is None:
+        return None
+    m = re.fullmatch(r"(\d+)([smh]?)", text.strip().lower())
+    if not m:
+        raise ValueError("bad --ttl %r (use seconds, or 5m / 1h)" % text)
+    mult = {"": 1, "s": 1, "m": 60, "h": 3600}[m.group(2)]
+    return int(m.group(1)) * mult
+
+
+def _ssh_target(host, config, peer_auth, server, port):
+    """Mesh NAME -> tailnet IP if the coordinator knows it; anything that
+    already looks like an address/DNS name (or an unknown name that mesh
+    DNS may resolve) passes through. The POLICY dst stays the ORIGINAL
+    host argument — that is the name the ssh rule and the signed payload
+    carry, never the resolved IP."""
+    import re
+    if re.fullmatch(r"(\d{1,3}\.){3}\d{1,3}", host) or ":" in host \
+            or "." in host:
+        return host, None
+    try:
+        from shomescale_auth import authed_request
+        resp = authed_request(server, port, {"action": "get_peers"},
+                              peer=peer_auth)
+        for p in (resp.get("peers") or []):
+            if p.get("name") == host or str(p.get("uuid", "")).startswith(host):
+                return p["internal_ip"], "%s -> %s" % (host, p["internal_ip"])
+    except OSError:
+        pass
+    return host, ("coordinator has no peer named %r; connecting as-is "
+                  "(mesh DNS may still resolve it)" % host)
+
+
+def cmd_ssh(args, paths):
+    """`ssh <host> [--user U] [--ttl T] [--print-cert] [--request-only]`
+
+    Request a short-lived cert from the coordinator (device-signed, dst
+    INSIDE the signed payload), store it as
+    ~/.ssh/shomescale/<host>-cert.pub, then exec the REAL ssh binary with
+    CertificateFile/IdentityFile/IdentitiesOnly pinned to the shomescale
+    key — so the cert can never be offered to another host by agent or
+    auto-pickup. Any args after `--` are passed through to ssh."""
+    import getpass
+    import subprocess
+    import time
+    from shomescale_auth import authed_request
+    import shomescale_identity as ident
+
+    config = _load_config(paths["config"])
+    if not config or not config.get("uuid"):
+        logger.error("Not registered. Run 'register' first.")
+        return 1
+    state_dir = os.path.dirname(paths["config"]) or "."
+    peer_auth = _peer_auth(config, state_dir)
+    if peer_auth is None:
+        logger.error("No node key found (state/node.key). Re-register or "
+                     "restore client state.")
+        return 1
+    server = args.server or config.get("server_host")
+    port = args.server_port or config.get("server_port") \
+        or shared.DEFAULT_PORT
+    if not server:
+        logger.error("No coordinator: pass --server or re-register.")
+        return 1
+
+    try:
+        want_ttl = _parse_ttl(args.ttl)
+        ssh_dir = _ssh_dir()
+        identity, user_pub = _ensure_ssh_identity(ssh_dir, config["name"])
+    except (ValueError, RuntimeError) as e:
+        logger.error("%s", e)
+        return 1
+
+    principal = args.user or getpass.getuser()
+    device_pub, device_seed = ident.load_or_create_device_key(state_dir)
+    msg = {"device_id": config.get("device_id") or config["uuid"],
+           "dst": args.host, "user_pub": user_pub, "principal": principal,
+           "nonce": os.urandom(16).hex(), "ts": int(time.time())}
+    if want_ttl is not None:
+        msg["want_ttl_s"] = want_ttl
+    req = {"action": "sshcert", "sshcert": msg,
+           "device_sig": ident.ed25519_sign(device_seed,
+                                            ident.canonical_bytes(
+                                                "sshcert", msg))}
+    resp = authed_request(server, port, req, peer=peer_auth)
+    if resp.get("status") != "ok":
+        logger.error("Coordinator refused to mint a cert (%s): %s",
+                     resp.get("code", "?"), resp.get("msg", ""))
+        return 2
+
+    safe = "".join(c if (c.isalnum() or c in "._-") else "_"
+                   for c in args.host) or "host"
+    cert_path = os.path.join(ssh_dir, "%s-cert.pub" % safe)
+    tmp = cert_path + ".tmp"
+    with open(tmp, "w") as f:
+        f.write(resp["cert"].rstrip() + "\n")
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, cert_path)
+    logger.info("Cert %s serial %s valid %s -> %s (audit id %s)",
+                resp.get("key_id"), resp.get("serial"),
+                time.strftime("%H:%M:%S", time.gmtime(resp.get("not_before", 0))),
+                time.strftime("%H:%M:%S", time.gmtime(resp.get("not_after", 0))),
+                resp.get("audit_id"))
+
+    if args.print_cert:
+        proc = subprocess.run(["ssh-keygen", "-Lf", cert_path],
+                              capture_output=True, text=True)
+        print(proc.stdout.strip() or proc.stderr.strip())
+        return proc.returncode
+    if args.request_only:
+        print("Cert written to %s (not connecting; --request-only)"
+              % cert_path)
+        return 0
+
+    target, note = _ssh_target(args.host, config, peer_auth, server, port)
+    if note:
+        logger.info("%s", note)
+    argv = ["ssh",
+            "-o", "CertificateFile=%s" % cert_path,
+            "-o", "IdentityFile=%s" % identity,
+            "-o", "IdentitiesOnly=yes",
+            "%s@%s" % (principal, target)] + list(args.extra)
+    os.execvp("ssh", argv)  # replaces this process; nothing runs after
+
+
+def cmd_install_host(args, paths):
+    """Fetch CA + KRL from the coordinator and enrol THIS host (R5.1)."""
+    import shomescale_sshhost as sshhost
+    config = _load_config(paths["config"])
+    state_dir = os.path.dirname(paths["config"]) or "."
+    peer_auth = _peer_auth(config, state_dir)
+    if peer_auth is None:
+        logger.error("Not registered (no node key): install-host must run "
+                     "on a mesh node so get_krl can authenticate.")
+        return 1
+    server = args.server or (config or {}).get("server_host")
+    port = args.server_port or (config or {}).get("server_port") \
+        or shared.DEFAULT_PORT
+    try:
+        res = sshhost.install_host_cli(server, port, peer_auth,
+                                       root=args.root,
+                                       no_reload=args.no_reload)
+    except sshhost.SshHostError as e:
+        logger.error("install-host failed: %s", e)
+        return 1
+    print("Enrolled host (root=%s):" % res.get("principals_dir", args.root))
+    sshhost.print_result(res)
+    print("  principals dir: %s  (EMPTY by design — add the Unix names "
+          "that may log in via certificate, one per line)"
+          % res["principals_dir"])
+    return 0
+
+
+def cmd_uninstall_host(args, paths):
+    import shomescale_sshhost as sshhost
+    try:
+        res = sshhost.uninstall_host_cli(root=args.root,
+                                         no_reload=args.no_reload,
+                                         purge_principals=args.purge_principals)
+    except sshhost.SshHostError as e:
+        logger.error("uninstall-host failed: %s", e)
+        return 1
+    print("Removed shomescale SSH host artefacts (root=%s):" % args.root)
+    sshhost.print_result(res)
+    return 0
+
+
+# ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
 
@@ -503,6 +719,59 @@ def main():
                               "identity headers (S13). Bind the backend to "
                               "127.0.0.1 instead.")
 
+    p_ssh = subparsers.add_parser(
+        "ssh", help="SSH to a mesh host with a short-lived certificate "
+                    "minted by the coordinator (R5.1). Extra ssh args go "
+                    "after `--`")
+    p_ssh.add_argument("host", help="mesh peer NAME (preferred: policy and "
+                                    "the signed request key on it), a "
+                                    "tailnet IP, or a DNS name")
+    p_ssh.add_argument("--user", default=None,
+                       help="Unix principal to request (default: current "
+                            "user). The host's AuthorizedPrincipalsFile is "
+                            "the second gate.")
+    p_ssh.add_argument("--ttl", default=None,
+                       help="wanted cert lifetime: seconds or 5m/1h "
+                            "(default 5m; the ssh rule's maxTTL refuses "
+                            "anything over its cap)")
+    p_ssh.add_argument("--print-cert", action="store_true",
+                       help="mint/store the cert and print it "
+                            "(ssh-keygen -Lf) instead of connecting")
+    p_ssh.add_argument("--request-only", action="store_true",
+                       help="mint/store the cert, do NOT connect")
+    p_ssh.add_argument("--server", default=None,
+                       help="coordinator host (default: registered one)")
+    p_ssh.add_argument("--server-port", type=int, default=None)
+    p_ssh.add_argument("extra", nargs="*", metavar="SSH_ARG",
+                       help="passed through to ssh (put them after --)")
+
+    p_ih = subparsers.add_parser(
+        "install-host", help="enrol THIS host for certificate SSH: fetch "
+                             "the two SSH CA keys + KRL from the "
+                             "coordinator, write /etc/shomescale/ssh-ca/* "
+                             "and /etc/ssh/sshd_config.d/"
+                             "60-shomescale-ssh.conf, sshd -t then RELOAD "
+                             "(never restart). Must run as root on a "
+                             "registered mesh node.")
+    p_ih.add_argument("--server", default=None)
+    p_ih.add_argument("--server-port", type=int, default=None)
+    p_ih.add_argument("--root", default="/",
+                      help="install under this prefix (staging/image "
+                           "builds/tests); paths inside the drop-in "
+                           "resolve under it too")
+    p_ih.add_argument("--no-reload", action="store_true",
+                      help="stage files + validate only; reload manually")
+
+    p_uh = subparsers.add_parser(
+        "uninstall-host", help="remove EXACTLY the artefacts install-host "
+                               "wrote, sshd -t, reload. The principals dir "
+                               "is kept unless empty.")
+    p_uh.add_argument("--root", default="/")
+    p_uh.add_argument("--no-reload", action="store_true")
+    p_uh.add_argument("--purge-principals", action="store_true",
+                      help="also delete the principals dir even when it "
+                           "holds operator files (default: keep + warn)")
+
     args = parser.parse_args()
     paths = _resolve_paths()
 
@@ -524,6 +793,12 @@ def main():
         cmd_diag(paths)
     elif args.command == "serve":
         cmd_serve(args, paths)
+    elif args.command == "ssh":
+        sys.exit(cmd_ssh(args, paths) or 0)
+    elif args.command == "install-host":
+        sys.exit(cmd_install_host(args, paths) or 0)
+    elif args.command == "uninstall-host":
+        sys.exit(cmd_uninstall_host(args, paths) or 0)
 
 
 if __name__ == "__main__":

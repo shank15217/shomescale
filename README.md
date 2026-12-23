@@ -294,6 +294,38 @@ one canonical format (`SCHEMA_TAG|type|sorted-JSON`); an `sshcert`
 statement will be its own signed type keyed by the same `device_id`.
 R5.1 can therefore ship without any device-record migration.
 
+### Short-lived SSH certificate login (R5.1)
+
+`python3 client.py ssh <host> [--user U] [--ttl 5m] [--print-cert]
+[--request-only]` asks the coordinator to sign a user certificate for the
+target mesh host (network grant AND the policy `ssh` rule must allow it;
+TTL capped by the policy, default max 15 m), writes the cert to
+`~/.ssh/shomescale/<host>-cert.pub` and execs `ssh` with an explicit
+`CertificateFile`/`IdentityFile`/`IdentitiesOnly=yes` — nothing is ever
+auto-picked-up from `~/.ssh`. `--request-only` prints the cert without
+connecting; `--print-cert` shows it before exec.
+
+On the target host, root runs `python3 client.py install-host`: it fetches
+the SSH CA public keys + current KRL from the coordinator and writes
+`/etc/shomescale/ssh-ca/` (per-CA `.pub` files, `trusted_cas.pub` — the
+single file `TrustedUserCAKeys` names, because OpenSSH 10.x does **not**
+expand globs there — and an always-present valid `revoked.krl`), an EMPTY
+principals dir (`/etc/shomescale/ssh-principals/%u`: no file = nobody
+logs in via cert; the operator adds Unix names), and the managed drop-in
+`/etc/ssh/sshd_config.d/60-shomescale-ssh.conf`. `sshd -t` gates every
+apply and applying is **reload only, never restart**. `uninstall-host`
+removes exactly these artefacts (documented one-liner rollback: delete
+the drop-in + `systemctl reload sshd`).
+
+Two properties operators must know (full reasoning in
+`docs/adr/ADR-0014-ssh-certificates.md`): certificate **expiry does NOT
+terminate an already-established SSH session** — revocation of a live
+session still means what it always meant on OpenSSH (kill the session or
+rotate); and **enrolling the ten Pis is L2, operator-run** — one Pi at a
+time, with an existing session kept open across the reload as your
+lifeline. Revocation: `server.py ssh-revoke` (by device and/or cert
+serial) updates the KRL; hosts pick it up on the next `install-host`.
+
 ### Recovering a revoked node
 
 A revoked client wipes its local WireGuard state (private key material

@@ -431,7 +431,12 @@ class SshCertIssuer:
             return {"status": "error", "code": E_CA_FAILED, "msg": str(e)}
         return {"status": "ok", "version": version,
                 "krl": base64.b64encode(blob).decode(),
-                "krl_sha256": hashlib.sha256(blob).hexdigest()}
+                "krl_sha256": hashlib.sha256(blob).hexdigest(),
+                # Q2 install-host needs BOTH halves of the host material
+                # in one peer-gated read: the two CA public lines
+                # (TrustedUserCAKeys) and the KRL. Public material, same
+                # exposure as the sshcert response's ca_pub.
+                "ca_pub": "\n".join(self.ca.pub_lines())}
 
     def ssh_revoke(self, device_id: Optional[str] = None,
                    serial: Optional[int] = None) -> Dict[str, Any]:
