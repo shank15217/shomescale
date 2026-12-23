@@ -29,7 +29,10 @@ from tests.test_auth import ServerHarness, fake_generate_keypair
 
 PEER_ONLY = ("hello", "get_peers", "get_keys", "report_path")
 ADMIN_ONLY = ("rotate_keys", "reload_acls", "get_status", "revoke", "unrevoke",
-              "approve_route", "revoke_route", "list_routes")
+              "approve_route", "revoke_route", "list_routes",
+              # S2b (R1 D10): route-selection policy pair, same routes:admin
+              # gate as the other route-admin actions (auth.py ADMIN_ACTIONS).
+              "get_route_policy", "set_route_policy")
 ALL_PRIVILEGED = PEER_ONLY + ADMIN_ONLY
 
 
@@ -68,7 +71,8 @@ class SweepTestBase(unittest.TestCase):
 
 class TestActionEnumeration(SweepTestBase):
     def test_every_privileged_action_has_exactly_one_gate(self):
-        """PEER_ACTIONS ∪ ADMIN_ACTIONS covers exactly the 8 gated actions.
+        """PEER_ACTIONS ∪ ADMIN_ACTIONS covers exactly the 10 gated actions
+        (8 original + S2b get/set_route_policy under routes:admin).
 
         register is the ONLY unauthenticated action (bootstrap trust
         anchor, optional enroll token). Any new action must be added to
