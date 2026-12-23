@@ -112,7 +112,12 @@ def json_payloads():
     """
     payloads = {
         "json-depth-bomb-100k": "[" * 100000 + "]" * 100000,
-        "json-depth-bomb-1k-list": json.dumps(_nest(1000)),
+        # Byte-identical to json.dumps(_nest(1000)) but built iteratively:
+        # recursive encoding of 1000 nesting levels exhausts sys.recursionlimit
+        # (1000) on Python <3.12, where the JSON encoder counts each level
+        # against it (3.12+ has a separate 5000-level C recursion budget).
+        # Do NOT switch back to json.dumps — it breaks the 3.9-3.11 CI legs.
+        "json-depth-bomb-1k-list": "[" * 1000 + '"leaf"' + "]" * 1000,
         "json-key-huge": json.dumps({"k" * 100000: 1}),
         "json-ctrl-chars": '{"name": "a\x00b\x1bc\t"}',
         "json-name-traversal": json.dumps({"name": "../../etc/passwd"}),
@@ -133,13 +138,6 @@ def json_payloads():
         "proto-type-unknown": json.dumps({"v": 1, "type": "\0"*4}),
     }
     return list(payloads.items())
-
-
-def _nest(depth):
-    out = "leaf"
-    for _ in range(depth):
-        out = [out]
-    return out
 
 
 def manifest_lines():
