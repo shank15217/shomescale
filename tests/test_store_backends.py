@@ -7,6 +7,7 @@ epoch-certified get_peers.
 """
 
 import itertools
+import json
 import unittest.mock
 
 import pytest
@@ -64,20 +65,21 @@ def backend(request):
     return request.param
 
 
-def make_store(backend, tmp_path, dsn, prefix=None, netmask=None):
+def make_store(backend, tmp_path, dsn, prefix=None, netmask=None,
+               acls_file=None):
     if backend == JSON:
         p = unittest.mock.patch("shomescale_rotation.generate_keypair",
                                 new=_fake_keygen())
         p.start()
         # acls=None => allow-all (same as _make_json_store): a
         # configured-but-missing acls.json fails closed (deny-all).
-        s = PeersStore(str(tmp_path / "peers.json"), None)
+        s = PeersStore(str(tmp_path / "peers.json"), acls_file)
         _LivePatches.append(p)
         return s
     p = unittest.mock.patch("shomescale_store_pg.generate_keypair",
                             new=_fake_keygen())
     p.start()
-    s = PgStore(dsn, prefix=prefix, netmask=netmask)
+    s = PgStore(dsn, acls_file=acls_file, prefix=prefix, netmask=netmask)
     _LivePatches.append(p)
     return s
 
@@ -184,3 +186,146 @@ def test_epoch_survives_json_restart(tmp_path):
         assert s2.current_epoch() == e
         s2.register("b", "pub-b", "1.1.1.1:2")
         assert s2.current_epoch() > e
+
+
+# -- contract: ACL viewer identity (F-1, review t_c201fa3f) -----------------
+#
+# Production dispatch (server._dispatch_peer) passes ONLY the
+# authenticated source_uuid; AclEngine matches peer NAMES. The JSON
+# store resolves uuid -> canonical name internally; the Postgres store
+# must do the same. The same ACL fixture must yield the SAME peer views
+# on both backends when driven by source_uuid (which is all production
+# ever sends).
+
+def _acl_file(tmp_path, name, data):
+    p = tmp_path / name
+    p.write_text(json.dumps(data))
+    return str(p)
+
+
+# Named-group allow rules (no isolation): intra-group visibility only.
+# Isolation-pair case: allow-all rules + a symmetric iot<->lab isolation.
+_ACL_CASES = {
+    "named_groups": {
+        "acls": {
+            "groups": {"iot": ["iot*"], "lab": ["lab*"]},
+            "rules": [
+                {"from": "iot", "to": "iot", "action": "allow"},
+                {"from": "lab", "to": "lab", "action": "allow"},
+            ],
+        },
+        "expected": {"iot1": {"iot2"}, "iot2": {"iot1"},
+                     "lab1": {"lab2"}, "lab2": {"lab1"}},
+    },
+    "isolation": {
+        "acls": {
+            "groups": {"all": ["*"]},
+            "rules": [{"from": "all", "to": "all", "action": "allow"}],
+            "isolate": [{"group_a": "iot*", "group_b": "lab*"}],
+        },
+        "expected": {"iot1": {"iot2"}, "iot2": {"iot1"},
+                     "lab1": {"lab2"}, "lab2": {"lab1"}},
+    },
+}
+
+_PEERS = ("iot1", "iot2", "lab1", "lab2")
+
+
+def _build_acl_world(backend, tmp_path, dsn, case):
+    spec = _ACL_CASES[case]
+    acls = _acl_file(tmp_path, f"acls-{case}.json", spec["acls"])
+    s = make_store(backend, tmp_path, dsn, acls_file=acls)
+    uuids = {}
+    for i, name in enumerate(_PEERS):
+        ok, resp = s.register(name, f"pub-{name}", f"10.0.0.1:{51000 + i}")
+        assert ok, resp
+        uuids[name] = resp["uuid"]
+    return s, uuids
+
+
+def _names(peers):
+    return {p["name"] for p in peers}
+
+
+@pytest.mark.parametrize("backend", [JSON, PG])
+@pytest.mark.parametrize("case", sorted(_ACL_CASES))
+def test_acl_view_by_source_uuid_matches_expected(backend, tmp_path,
+                                                  clean_pg_dsn, case):
+    """get_peers_with_epoch(source_uuid=...) enforces the ACL by the
+    RESOLVED canonical name on both backends (no uuid-vs-name mismatch:
+    a UUID viewer must neither leak isolated peers nor go dark under
+    named-group allow rules)."""
+    expected = _ACL_CASES[case]["expected"]
+    s, uuids = _build_acl_world(backend, tmp_path, clean_pg_dsn, case)
+    for viewer, want in expected.items():
+        _epoch, peers = s.get_peers_with_epoch(source_uuid=uuids[viewer])
+        assert peers is not None
+        assert _names(peers) == want, (
+            f"{backend}/{case}: viewer {viewer} by-uuid view "
+            f"{_names(peers)} != expected {want}")
+
+
+@pytest.mark.parametrize("backend", [JSON, PG])
+@pytest.mark.parametrize("case", sorted(_ACL_CASES))
+def test_acl_view_by_uuid_equals_view_by_name(backend, tmp_path,
+                                              clean_pg_dsn, case):
+    """Identity resolution parity: passing the uuid, the name, or the
+    uuid-as-name must produce the identical view on both backends."""
+    s, uuids = _build_acl_world(backend, tmp_path, clean_pg_dsn, case)
+    for viewer in _PEERS:
+        _e, by_uuid = s.get_peers_with_epoch(source_uuid=uuids[viewer])
+        _e, by_name = s.get_peers_with_epoch(source_name=viewer)
+        _e, uuid_as_name = s.get_peers_with_epoch(source_name=uuids[viewer])
+        assert by_uuid is not None and by_name is not None
+        assert _names(by_uuid) == _names(by_name) == _names(uuid_as_name), (
+            f"{backend}/{case}: identity form changes the view for {viewer}")
+        # self never appears without include_self
+        assert viewer not in _names(by_uuid)
+
+
+@pytest.mark.parametrize("backend", [JSON, PG])
+def test_acl_unresolvable_viewer_gets_empty_view(backend, tmp_path,
+                                                 clean_pg_dsn):
+    """Deny-by-default: an identity the store cannot resolve gets [],
+    never the raw candidate list (and never None — None is reserved for
+    the revoked contract)."""
+    s, _uuids = _build_acl_world(backend, tmp_path, clean_pg_dsn,
+                                 "named_groups")
+    bogus = "00000000-0000-4000-8000-000000000000"
+    _epoch, peers = s.get_peers_with_epoch(source_uuid=bogus)
+    assert peers == []
+    _epoch, peers = s.get_peers_with_epoch()  # anonymous
+    assert peers == []
+
+
+@pytest.mark.parametrize("backend", [JSON, PG])
+def test_acl_revoked_viewer_gets_none(backend, tmp_path, clean_pg_dsn):
+    """Unified revoked contract: a revoked viewer gets None from
+    get_peers_with_epoch on BOTH backends (server maps None to the
+    revoked AuthError), even though its row still exists."""
+    s, uuids = _build_acl_world(backend, tmp_path, clean_pg_dsn,
+                                "named_groups")
+    ok, resp = s.revoke_peer(uuids["iot1"])
+    assert ok, resp
+    _epoch, peers = s.get_peers_with_epoch(source_uuid=uuids["iot1"])
+    assert peers is None
+    _epoch, peers = s.get_peers_with_epoch(source_name="iot1")
+    assert peers is None
+
+
+@pytest.mark.parametrize("case", sorted(_ACL_CASES))
+def test_acl_views_identical_across_backends(case, tmp_path, clean_pg_dsn):
+    """Same ACL fixture, same registrations, same authenticated-uuid
+    views on JSON and pg — the cross-backend identity contract, checked
+    in one process against both real stores."""
+    expected = _ACL_CASES[case]["expected"]
+    (tmp_path / "j").mkdir()
+    (tmp_path / "p").mkdir()
+    sj, uj = _build_acl_world(JSON, tmp_path / "j", None, case)
+    sp, up = _build_acl_world(PG, tmp_path / "p", clean_pg_dsn, case)
+    for viewer in _PEERS:
+        _e, jpeers = sj.get_peers_with_epoch(source_uuid=uj[viewer])
+        _e, ppeers = sp.get_peers_with_epoch(source_uuid=up[viewer])
+        assert _names(jpeers) == _names(ppeers) == expected[viewer], (
+            f"{case}: viewer {viewer} JSON {_names(jpeers)} vs "
+            f"pg {_names(ppeers)}")

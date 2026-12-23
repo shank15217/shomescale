@@ -15,7 +15,7 @@ import concurrent.futures
 import pytest
 
 from shomescale_ha import EpochGuard
-from tests.helpers import (ApiServer, wire, wire_authed,
+from tests.helpers import (ApiServer, wire, wire_admin, wire_authed,
                            wire_resilient)
 
 
@@ -191,3 +191,174 @@ def test_degraded_replica_reads_only_and_client_stays_on_cache(clean_pg_dsn):
     # decision: uncertified + we hold a cache -> keep the cache anyway
     assert guard.last_good_epoch == 4711
     assert cached_peers  # mesh continues on the last good set
+
+
+# -- admin revocation over the real wire (F-2) ---------------------------------
+
+def test_admin_revoke_unrevoke_over_wire(clean_pg_dsn, tmp_path):
+    """Admin revoke/unrevoke via server dispatch on a REAL PgStore.
+
+    Reproduces the F-2 blocker: PgStore implemented neither method, so
+    _dispatch_admin raised AttributeError -> 500 internal_error on every
+    --pg deployment. Beyond "no longer a 500" this pins the effects
+    contract shared with the JSON backend:
+      * revoked peer vanishes from every other peer's get_peers view,
+      * its authenticated hello is denied with the unified revoked:true,
+      * config_epoch bumps (membership mutation),
+      * unrevoke lifts the flag but the peer returns ONLY after its own
+        hello (online stays FALSE until it checks in).
+    """
+    from shomescale_auth import AdminEngine, SCOPE_KEYS_REVOKE
+    from shomescale_store_pg import PgStore
+
+    admins = AdminEngine(str(tmp_path / "admins.json"))
+    admin_id, secret = admins.create("ops", [SCOPE_KEYS_REVOKE])
+    admin = {"admin_id": admin_id, "secret": secret}
+
+    srv = ApiServer(clean_pg_dsn, admins_file=admins.path)
+    try:
+        alice, mallory = register_id(srv, ["alice", "mallory"])
+        peer_a, peer_m = as_peer(alice), as_peer(mallory)
+
+        view = wire_authed(srv.host, srv.port, {"action": "get_peers"}, peer_a)
+        assert view["status"] == "ok"
+        assert "mallory" in {p["name"] for p in view["peers"]}
+        epoch_before = view["epoch"]
+
+        # Admin revoke through the server dispatch (was AttributeError->500)
+        resp = wire_admin(srv.host, srv.port,
+                          {"action": "revoke", "peer": "mallory"}, admin)
+        assert resp["status"] == "ok", resp
+        assert resp["revoked"] is True
+        assert resp["uuid"] == mallory["uuid"]
+        assert resp["name"] == "mallory"
+
+        # Gone from alice's view; epoch bumped by the revocation.
+        view2 = wire_authed(srv.host, srv.port, {"action": "get_peers"},
+                            peer_a)
+        assert "mallory" not in {p["name"] for p in view2["peers"]}
+        assert view2["epoch"] > epoch_before
+
+        # Revoked peer's heartbeat: unified teardown signal, not 500.
+        hello = wire_authed(srv.host, srv.port,
+                            {"action": "hello", "port": 51820}, peer_m)
+        assert hello["status"] == "error", hello
+        assert hello.get("code") == "revoked"
+        assert hello.get("revoked") is True
+
+        # DB truth: keys.revoked set AND peers.online cleared; get_status
+        # keeps the entry visible, flagged, for the dashboard.
+        store = PgStore(clean_pg_dsn)
+        assert store.is_revoked(mallory["uuid"]) is True
+        st = store.get_status()
+        row = next(p for p in st["peers"] if p["name"] == "mallory")
+        assert row["revoked"] is True
+        assert row["online"] is False
+        # DNS no longer resolves the revoked peer.
+        dns = store.get_dns_records()
+        assert "mallory" not in dns
+
+        # Unknown peer: clean domain error, never a 500.
+        resp = wire_admin(srv.host, srv.port,
+                          {"action": "revoke", "peer": "nobody"}, admin)
+        assert resp["status"] == "error"
+        assert resp.get("code") != 500
+
+        # Unrevoke: flag lifted, recovery contract surfaced.
+        resp = wire_admin(srv.host, srv.port,
+                          {"action": "unrevoke", "peer": "mallory"}, admin)
+        assert resp["status"] == "ok", resp
+        assert resp["revoked"] is False
+        assert resp.get("recovery") == "manual"
+
+        # Still absent from views until the peer checks in itself.
+        view3 = wire_authed(srv.host, srv.port, {"action": "get_peers"},
+                            peer_a)
+        assert "mallory" not in {p["name"] for p in view3["peers"]}
+
+        hello = wire_authed(srv.host, srv.port,
+                            {"action": "hello", "port": 51820}, peer_m)
+        assert hello["status"] == "ok", hello
+
+        view4 = wire_authed(srv.host, srv.port, {"action": "get_peers"},
+                            peer_a)
+        assert "mallory" in {p["name"] for p in view4["peers"]}
+    finally:
+        srv.stop()
+
+
+def test_admin_revoke_denied_without_scope_or_credentials(clean_pg_dsn,
+                                                          tmp_path):
+    """Deny legs: no admin configured -> no_admins; wrong scope ->
+    forbidden_scope; both must leave the target fully active."""
+    from shomescale_auth import AdminEngine, SCOPE_STATUS_READ
+    from shomescale_store_pg import PgStore
+
+    admins = AdminEngine(str(tmp_path / "admins.json"))
+    _, viewer_secret = admins.create("viewer", [SCOPE_STATUS_READ])
+
+    srv = ApiServer(clean_pg_dsn, admins_file=admins.path)
+    try:
+        reg = register_id(srv, ["victim"])[0]
+
+        resp = wire_admin(srv.host, srv.port,
+                          {"action": "revoke", "peer": "victim"},
+                          {"admin_id": "does-not-exist", "secret": "x"})
+        assert resp["status"] == "error"
+
+        resp = wire_admin(srv.host, srv.port,
+                          {"action": "revoke", "peer": "victim"},
+                          {"admin_id": next(
+                              r["id"] for r in admins.list()
+                              if r["name"] == "viewer"),
+                           "secret": viewer_secret})
+        assert resp["status"] == "error"
+        assert resp.get("code") in ("forbidden_scope", "forbidden")
+
+        srv2 = ApiServer(clean_pg_dsn)  # no admins configured at all
+        try:
+            resp = wire(srv2.host, srv2.port,
+                        {"action": "revoke", "peer": "victim"})
+            assert resp["status"] == "error"
+            assert resp.get("code") in ("no_admins", "auth_required")
+        finally:
+            srv2.stop()
+
+        store = PgStore(clean_pg_dsn)
+        assert store.is_revoked(reg["uuid"]) is False
+        hello = wire_authed(srv.host, srv.port,
+                            {"action": "hello", "port": 51820}, as_peer(reg))
+        assert hello["status"] == "ok"
+    finally:
+        srv.stop()
+# -- _peer_rows positional reads (t_f7bba1a6 regression) ---------------------
+
+def test_pg_dns_records_and_topology_use_internal_ip(clean_pg_dsn):
+    """REGRESSION (t_f7bba1a6 / operator fold-in): get_dns_records and
+    get_topology read _peer_rows positionally. The old code read column 5
+    (registered_at) as internal_ip, so DNS names mapped to registration
+    TIMESTAMPS and topology nodes carried timestamps instead of IPs.
+    Must stay: internal_ip is _peer_rows column 9."""
+    from shomescale_store_pg import PgStore
+    store = PgStore(clean_pg_dsn)
+    ok, a = store.register("dns-a", "pk-a", "203.0.113.1:51820")
+    assert ok and a.get("internal_ip"), a
+    ok, b = store.register("dns-b", "pk-b", "203.0.113.2:51820")
+    assert ok and b.get("internal_ip"), b
+
+    recs = store.get_dns_records()
+    for resp in (a, b):
+        want = resp["internal_ip"]
+        assert recs.get(resp["name"].lower()) == want, \
+            "DNS name -> %r (want %s)" % (recs.get(resp["name"].lower()), want)
+        assert recs.get(str(resp["uuid"])[:8]) == want
+    assert all(isinstance(v, str) and v.count(".") == 3
+               for v in recs.values()), \
+        "DNS record value is not an IP string: %r" % (recs,)
+
+    topo = store.get_topology()
+    byname = {n["name"]: n for n in topo["nodes"]}
+    assert byname["dns-a"]["internal_ip"] == a["internal_ip"]
+    assert byname["dns-b"]["internal_ip"] == b["internal_ip"]
+    assert isinstance(byname["dns-a"]["internal_ip"], str)
+    assert byname["dns-a"]["online"] is True

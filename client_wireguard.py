@@ -142,14 +142,25 @@ def beacon_conf(beacon_endpoint):
     which, coming out of the tunnel socket, is the tunnel's real public
     mapping. No reply is ever sent, so no handshake completes and no
     tunnel state accumulates.
+
+    Fail-closed like every other emitted field: the endpoint goes through
+    client_nat.canonical_beacon_endpoint (canonical IPv4:port or strict
+    hostname:port); anything else is REFUSED with a warning — the block is
+    omitted rather than interpolating unsanitised text into wg0.conf.
+    Returns None when refused.
     """
+    endpoint = client_nat.canonical_beacon_endpoint(beacon_endpoint)
+    if endpoint is None:
+        logger.warning("Refusing beacon block: non-canonical endpoint %r",
+                       beacon_endpoint)
+        return None
     return "\n".join([
         "[Peer]",
         "# shomescale observer beacon — private half of this key is held by",
         "# nobody; the listener never replies; no handshake can complete.",
         "PublicKey = %s" % client_nat.BEACON_PUBKEY,
         "AllowedIPs = %s" % client_nat.BEACON_ALLOWED_IPS,
-        "Endpoint = %s" % beacon_endpoint,
+        "Endpoint = %s" % endpoint,
         "PersistentKeepalive = %d" % client_nat.BEACON_KEEPALIVE,
         "",
     ])
@@ -246,8 +257,10 @@ def generate_conf(config, peers, include_interface=True, subnet=None, nat=None):
         lines.append("")
 
     if nat and nat.get("beacon_endpoint"):
-        lines.append(beacon_conf(nat["beacon_endpoint"]).rstrip("\n"))
-        lines.append("")
+        block = beacon_conf(nat["beacon_endpoint"])
+        if block is not None:
+            lines.append(block.rstrip("\n"))
+            lines.append("")
 
     return "\n".join(lines)
 
