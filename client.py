@@ -20,10 +20,22 @@ logger = logging.getLogger("shomescale-client")
 
 
 def _resolve_paths():
-    """Resolve file paths to absolute based on script directory."""
-    d = os.path.dirname(os.path.realpath(__file__))
+    """Resolve file paths to absolute.
+
+    P9: packaged installs run with ``StateDirectory=shomescale`` — if
+    ``SHOMESCALE_STATE_DIR`` is set (or the production state dir exists),
+    identity lives at ``<state-dir>/state.json``; dev checkouts keep the
+    historical script-directory layout.
+    """
+    env_dir = os.environ.get("SHOMESCALE_STATE_DIR")
+    if env_dir:
+        d = env_dir
+        name = "state.json"
+    else:
+        d = os.path.dirname(os.path.realpath(__file__))
+        name = "config.json"
     return {
-        "config":  os.path.join(d, "config.json"),
+        "config":  os.path.join(d, name),
         "wg_conf": os.path.join(d, "wg0.conf"),
         "pid":     os.path.join(d, "client.pid"),
         "log":     os.path.join(d, "client.log"),
@@ -31,16 +43,18 @@ def _resolve_paths():
 
 
 def _load_config(path):
-    if os.path.exists(path):
-        with open(path) as f:
-            return json.load(f)
-    return None
+    import shomescale_state
+    obj, recovered = shomescale_state.read_json_with_fallback(path)
+    if recovered:
+        logger.warning("state at %s was missing/corrupt; recovered from %s",
+                       path, recovered)
+    return obj
 
 
 def _save_config(path, config):
-    with open(path, "w") as f:
-        json.dump(config, f, indent=2)
-    os.chmod(path, 0o600)
+    # G7 / QA-L DEP-01: live state only via os.replace-backed atomic write.
+    import shomescale_state
+    shomescale_state.write_json_atomic(path, config)
 
 
 def _send_request(host, port, req, timeout=10):
@@ -459,6 +473,10 @@ def main():
     p_reg.add_argument("--server-port", type=int, default=shared.DEFAULT_PORT)
     p_reg.add_argument("--name", required=True)
     p_reg.add_argument("--listen-port", type=int, default=51820)
+    p_reg.add_argument("--encrypt-state", action="store_true",
+                       help="TPM-2.0-seal the state file (refuses without TPM)")
+    p_reg.add_argument("--ephemeral", action="store_true",
+                       help="memory-only identity; never write state to disk")
 
     p_start = subparsers.add_parser("start")
     p_start.add_argument("--server", required=True)
@@ -466,6 +484,10 @@ def main():
     p_start.add_argument("--bg", action="store_true", help="Background daemon mode")
     p_start.add_argument("--safe-mode", action="store_true",
                          help="refuse any change touching the default route or ip_forward")
+    p_start.add_argument("--encrypt-state", action="store_true",
+                         help="TPM-2.0-seal the state file (refuses without TPM)")
+    p_start.add_argument("--ephemeral", action="store_true",
+                         help="memory-only identity; never write state to disk")
 
     subparsers.add_parser("stop")
 
@@ -494,13 +516,48 @@ def main():
     p_dns_query.add_argument("--type", default="A", choices=("A", "AAAA"))
     p_dns_query.add_argument("--json", action="store_true")
 
+    # --- P9: service lifecycle -------------------------------------------
+    p_wait = subparsers.add_parser(
+        "wait", help="block until this node is online (exit 0) or timeout")
+    p_wait.add_argument("--timeout", type=float, default=10.0)
+    p_wait.add_argument("--interval", type=float, default=0.25)
+
+    p_state = subparsers.add_parser("state", help="export/import device state")
+    state_sub = p_state.add_subparsers(dest="state_command", required=True)
+    p_st_exp = state_sub.add_parser("export")
+    p_st_exp.add_argument("-o", "--out", default="-")
+    p_st_exp.add_argument("--with-key", action="store_true",
+                          help="include private key material (default: NO)")
+    p_st_imp = state_sub.add_parser("import",
+                                    help="rotate-then-adopt restore")
+    p_st_imp.add_argument("file")
+    state_sub.add_parser("status", help="state dir, backups, duplicate info")
+
+    p_upd = subparsers.add_parser(
+        "update", help="install a local release artifact with snapshot guard")
+    p_upd.add_argument("--dry-run", action="store_true")
+    p_upd.add_argument("--yes", action="store_true")
+    p_upd.add_argument("--version", dest="target_version")
+    p_upd.add_argument("--artifact")
+    p_upd.add_argument("--recover", action="store_true",
+                       help="undo an interrupted update and exit")
+
+    subparsers.add_parser(
+        "uninstall-dns",
+        help="revert the resolver adapter (package prerm hook; idempotent)")
+
+    parser.add_argument("--version", action="version",
+                        version=f"shomescale {shared.VERSION}")
+
     args = parser.parse_args()
     paths = _resolve_paths()
 
     if args.command == "register":
+        _apply_state_mode(args)
         cmd_register(args.server, args.server_port, args.name,
                      args.listen_port, paths)
     elif args.command == "start":
+        _apply_state_mode(args)
         if args.safe_mode:
             cfg = _load_config(paths["config"])
             if cfg is not None and not cfg.get("safe_mode"):
@@ -517,6 +574,76 @@ def main():
         sys.exit(cmd_set(args, paths))
     elif args.command == "dns":
         sys.exit(cmd_dns(args, paths))
+    elif args.command == "wait":
+        import shomescale_lifecycle
+        ok = shomescale_lifecycle.wait_online(
+            timeout=args.timeout, interval=args.interval,
+            config_path=paths["config"])
+        print("online" if ok else "NOT online within timeout")
+        sys.exit(0 if ok else 1)
+    elif args.command == "state":
+        sys.exit(cmd_state(args, paths))
+    elif args.command == "update":
+        import shomescale_lifecycle
+        sys.exit(shomescale_lifecycle.run_update(
+            target_version=args.target_version, artifact=args.artifact,
+            dry_run=args.dry_run, assume_yes=args.yes, recover=args.recover))
+    elif args.command == "uninstall-dns":
+        import shomescale_lifecycle
+        sys.exit(shomescale_lifecycle.uninstall_dns())
+
+
+def _apply_state_mode(args) -> None:
+    """Honour --encrypt-state / --ephemeral BEFORE any state is touched."""
+    import shomescale_state
+    try:
+        shomescale_state.assert_encrypt_state_allowed(
+            getattr(args, "encrypt_state", False))
+    except shomescale_state.TpmSealError as e:
+        print(f"error: {e}", file=sys.stderr)
+        sys.exit(2)
+    if getattr(args, "ephemeral", False):
+        shomescale_state.set_ephemeral(True)
+        print("ephemeral mode: identity lives in this process only")
+
+
+def cmd_state(args, paths) -> int:
+    import shomescale_lifecycle
+    import shomescale_state
+    if args.state_command == "export":
+        env = shomescale_lifecycle.export_state(paths["config"],
+                                                with_key=args.with_key)
+        if not args.with_key:
+            shomescale_lifecycle.assert_no_private_material(env)
+        text = json.dumps(env, indent=2, sort_keys=True)
+        if args.out == "-":
+            print(text)
+        else:
+            with open(args.out, "w") as f:
+                f.write(text + "\n")
+        return 0
+    if args.state_command == "import":
+        with open(args.file) as f:
+            envelope = json.load(f)
+        result = shomescale_lifecycle.import_state(paths["config"], envelope)
+        print(json.dumps(result, indent=2, sort_keys=True))
+        return 0
+    # state status
+    st = paths["config"]
+    obj, recovered = shomescale_state.read_json_with_fallback(st)
+    out = {
+        "state_file": st,
+        "state_dir": shomescale_state.state_dir(),
+        "parseable": obj is not None,
+        "recovered_from": recovered,
+        "backups": shomescale_state.backup_paths(st),
+        "uuid": (obj or {}).get("uuid"),
+        "encrypted": os.path.exists(st + ".enc"),
+        "tpm_available": shomescale_state.tpm_available(),
+        "ephemeral": shomescale_state.is_ephemeral(),
+    }
+    print(json.dumps(out, indent=2, sort_keys=True))
+    return 0 if obj is not None or shomescale_state.is_ephemeral() else 1
 
 
 if __name__ == "__main__":

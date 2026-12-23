@@ -1,0 +1,6 @@
+# Managed by the shomescale package. NOT enabled: the CA trust file
+# /etc/shomescale/trusted_ca_keys.pub is missing or empty. A postinst run
+# after CA keys land (R5.1) enables this drop-in automatically.
+# Enabling without a valid CA file risks locking SSH — keep commented.
+#TrustedUserCAKeys /etc/shomescale/trusted_ca_keys.pub
+#RevokedKeys /etc/shomescale/krl

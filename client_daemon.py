@@ -43,10 +43,12 @@ def _signal_handler(signum, frame):
     logger.info("Received signal %d, stopping gracefully.", signum)
 
 def load_config(config_file):
-    if os.path.exists(config_file):
-        with open(config_file) as f:
-            return json.load(f)
-    return None
+    import shomescale_state
+    obj, recovered = shomescale_state.read_json_with_fallback(config_file)
+    if recovered:
+        logger.warning("config %s missing/corrupt; recovered from %s",
+                       config_file, recovered)
+    return obj
 
 def send_request(server_host, server_port, req, timeout=10, peer_auth=None):
     """Send a JSON request to the server, transparently authenticating.
@@ -102,16 +104,15 @@ def handle_revocation(config_file, wg_conf_file=None):
         config = load_config(config_file)
         if config:
             config["privkey"] = ""
-            with open(config_file, "w") as f:
-                json.dump(config, f, indent=2)
-                os.chmod(config_file, 0o600)
+            _persist_config(config, config_file)
     except Exception as e:
         logger.warning("Could not wipe private key from config: %s", e)
 
 def _persist_config(config, config_file):
-    with open(config_file, "w") as f:
-        json.dump(config, f, indent=2)
-    os.chmod(config_file, 0o600)
+    # G7 / QA-L DEP-01: single crash-proof writer (tmp+fsync+os.replace,
+    # rotating .bak{1..5}). The live path is never opened for direct write.
+    import shomescale_state
+    shomescale_state.write_json_atomic(config_file, config)
 
 
 def run(config, config_file, server_host=None, server_port=None):
@@ -210,8 +211,10 @@ def run(config, config_file, server_host=None, server_port=None):
 
     def _persist_epoch():
         try:
-            with open(epoch_file, "w") as f:
-                json.dump({"last_good_epoch": guard.last_good_epoch}, f)
+            import shomescale_state
+            shomescale_state.write_json_atomic(
+                epoch_file, {"last_good_epoch": guard.last_good_epoch},
+                rotate=False)
         except OSError as e:
             logger.warning("Could not persist epoch: %s", e)
 
