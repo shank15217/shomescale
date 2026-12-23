@@ -297,10 +297,31 @@ def _init_observability(config, config_file):
                         bind, port, shomescale_metrics.METRICS_PATH)
         except ValueError as e:
             logger.error("metrics endpoint disabled: %s", e)
-    return metrics, health, paths
+    # P8: flow visibility is OFF by default — the store is not even
+    # constructed unless flows_enabled is true, so a disabled node pays
+    # zero (no file, no rows, no per-packet call site active).
+    flows = None
+    if config.get("flows_enabled"):
+        import shomescale_flows
+        try:
+            flows = shomescale_flows.FlowStore(
+                os.path.join(state, "flows.db"),
+                node=str(config.get("uuid") or "local"),
+                retention_days=float(config.get(
+                    "flows_retention_days",
+                    shomescale_flows.DEFAULT_RETENTION_DAYS)),
+                max_rows=int(config.get(
+                    "flows_max_rows", shomescale_flows.DEFAULT_MAX_ROWS)),
+                exit_fields=bool(config.get("flows_exit_fields", False)))
+            logger.info("P8 flow visibility ON (retention %.1fd, cap %d, "
+                        "exit fields %s)", flows.retention_days,
+                        flows.max_rows, flows.exit_fields)
+        except (shomescale_flows.FlowError, ValueError, OSError) as e:
+            logger.error("flow visibility disabled: %s", e)
+    return metrics, health, paths, flows
 
 
-def _obs_tick(metrics, health, paths, nat_mgr, apply_state):
+def _obs_tick(metrics, health, paths, nat_mgr, apply_state, flows=None):
     """One observability refresh: gauges, health sync, snapshot files."""
     import shomescale_metrics
     if is_up():
@@ -338,6 +359,14 @@ def _obs_tick(metrics, health, paths, nat_mgr, apply_state):
         health.save(paths["health"])
     except OSError as e:
         logger.warning("observability snapshot write failed: %s", e)
+    if flows is not None:
+        # P8: flush the accumulator and enforce retention every tick —
+        # both are indexed deletes, negligible next to the wg snapshot.
+        try:
+            flows.flush()
+            flows.prune()
+        except Exception as e:
+            logger.warning("flow retention/prune failed: %s", e)
 
 
 def _run_daemon(config, config_file, server_host=None, server_port=None):
@@ -486,8 +515,8 @@ def _run_daemon(config, config_file, server_host=None, server_port=None):
     consecutive_failures = 0
     wg_conf_file = os.path.join(os.path.dirname(config_file), "wg0.conf")
     # P7: registries + (optional) /metrics server + snapshot file paths.
-    obs_metrics, obs_health, obs_paths = _init_observability(config,
-                                                             config_file)
+    obs_metrics, obs_health, obs_paths, obs_flows = _init_observability(
+        config, config_file)
     obs_apply = {"peers": None}
 
     def _apply_peers(peers, nat=None, apply_epoch=True):
@@ -754,7 +783,8 @@ def _run_daemon(config, config_file, server_host=None, server_port=None):
             consecutive_failures += 1
 
         try:
-            _obs_tick(obs_metrics, obs_health, obs_paths, nat_mgr, obs_apply)
+            _obs_tick(obs_metrics, obs_health, obs_paths, nat_mgr,
+                      obs_apply, obs_flows)
         except Exception as e:
             logger.debug("observability tick failed: %s", e)
 

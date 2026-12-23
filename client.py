@@ -12,6 +12,7 @@ import json
 import logging
 import os
 import sys
+import time
 
 import shared
 from shomescale_protocol import send_json, recv_json
@@ -30,6 +31,8 @@ def _resolve_paths():
         # P7 snapshot files maintained by the daemon (atomic writes)
         "health":  os.path.join(d, "health.json"),
         "metrics": os.path.join(d, "metrics.prom"),
+        # P8 flow store (created only when flows_enabled)
+        "flows":   os.path.join(d, "flows.db"),
     }
 
 
@@ -385,6 +388,64 @@ def cmd_metrics(operation, args, paths):
     print(f"Metrics written to {args.file}")
 
 
+def cmd_flows(args, paths):
+    """P8: read the local flow store (created only when flows_enabled).
+
+    Table by default; --json for machines; --reconcile shows the
+    double-entry pairing hint; --export/--ingest move reports between
+    nodes (ingested rows are labelled provenance=reported and can never
+    shadow a locally observed row). Exit-node columns stay empty unless
+    flows_exit_fields was configured on the recording node.
+    """
+    import shomescale_flows
+    if not os.path.exists(paths["flows"]):
+        print("No flow store yet — flow visibility is off by default. "
+              "Set flows_enabled=true in config.json and restart the "
+              "daemon to start recording.")
+        sys.exit(1)
+    cfg = _load_config(paths["config"]) or {}
+    node = str(cfg.get("uuid") or "local")
+    store = shomescale_flows.FlowStore(
+        paths["flows"], node=node,
+        exit_fields=bool(cfg.get("flows_exit_fields", False)))
+    try:
+        if args.ingest:
+            with open(args.ingest, encoding="utf-8") as f:
+                report = json.load(f)
+            rows = report.get("rows", report) if isinstance(report, dict) \
+                else report
+            from_node = str(report.get("node", args.from_node)) \
+                if isinstance(report, dict) else args.from_node
+            stats = store.ingest_reported(rows, from_node=from_node)
+            print(f"Ingested {stats['ingested']} reported rows from "
+                  f"{from_node}; {stats['shadowed_local']} shadowed by "
+                  f"local rows; {stats['rejected']} rejected.")
+            return
+        since = time.time() - args.since * 3600.0 if args.since else None
+        if args.export:
+            report = {"node": node,
+                      "rows": store.export_report(since=since)}
+            with open(args.export, "w", encoding="utf-8") as f:
+                json.dump(report, f)
+            print(f"Exported {len(report['rows'])} local rows to "
+                  f"{args.export}")
+            return
+        if args.reconcile:
+            data = store.reconcile()
+            if args.json:
+                print(json.dumps(data, indent=2))
+            else:
+                print(shomescale_flows.render_table(data))
+            return
+        data = store.rows(limit=args.limit, since=since)
+        if args.json:
+            print(json.dumps(data, indent=2))
+        else:
+            print(shomescale_flows.render_table(data))
+    finally:
+        store.close()
+
+
 def cmd_diag(paths):
     """Read-only dataplane snapshot (§7.5): features, route diff, sysctl, wg."""
     import subprocess
@@ -478,6 +539,24 @@ def main():
         "write", help="Atomically publish for the textfile collector")
     m_write.add_argument("file", help="Target .prom file path")
 
+    p_flows = subparsers.add_parser(
+        "flows", help="P8 opt-in local flow visibility (off by default)")
+    p_flows.add_argument("--json", action="store_true",
+                         help="machine-readable rows / reconcile")
+    p_flows.add_argument("--limit", type=int, default=200)
+    p_flows.add_argument("--since", type=float, metavar="HOURS",
+                         help="only flows active in the last HOURS hours")
+    p_flows.add_argument("--reconcile", action="store_true",
+                         help="double-entry pairing hint (local vs "
+                              "peer-reported)")
+    p_flows.add_argument("--export", metavar="FILE",
+                         help="write local rows as a JSON report for a peer")
+    p_flows.add_argument("--ingest", metavar="FILE",
+                         help="ingest a peer report as provenance=reported")
+    p_flows.add_argument("--from-node", default="peer",
+                         help="peer identity for --ingest (trusted "
+                              "transport context, clamps row claims)")
+
     subparsers.add_parser("diag", help="read-only dataplane diagnostics")
 
     args = parser.parse_args()
@@ -503,6 +582,8 @@ def main():
                    as_json=args.json)
     elif args.command == "metrics":
         cmd_metrics(args.metrics_command, args, paths)
+    elif args.command == "flows":
+        cmd_flows(args, paths)
     elif args.command == "diag":
         cmd_diag(paths)
 

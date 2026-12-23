@@ -352,7 +352,7 @@ class TestBindGuard:
         """A bad metrics_bind must disable metrics, never kill the mesh."""
         import client_daemon
         cfg = {"metrics_port": 9999, "metrics_bind": "8.8.8.8"}
-        metrics, health, paths = client_daemon._init_observability(
+        metrics, health, paths, flows = client_daemon._init_observability(
             cfg, str(tmp_path / "config.json"))
         assert metrics is not None and health is not None
         assert paths["health"].endswith("health.json")
