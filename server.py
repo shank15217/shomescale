@@ -32,6 +32,7 @@ from shomescale_web import run_web_server
 import shomescale_auth as auth
 import shomescale_ca
 import shomescale_identity as ident
+import shomescale_sshcert as sshcert_mod
 
 logger = logging.getLogger("shomescale-server")
 
@@ -110,6 +111,18 @@ ROUTE_TABLE = {
                    "reason": "policy text read for edge proxies; no state "
                              "change (changes are audited via reload_acls)"},
     "ca_issue": {"class": CONFIG, "audit": "ca_cert_issued"},
+    # R5.1 SSH: sshcert is a CONFIG event pair (ssh_cert_issued /
+    # ssh_cert_denied) emitted INLINE by the issuance path — exactly one
+    # per request, issued BEFORE signing (card §3.4) — actor = verified
+    # uuid (call site: shomescale_sshcert). get_krl ships public
+    # revocation material (host pull side of the atomic KRL replace).
+    "sshcert": {"class": CONFIG,
+                "audit": ("ssh_cert_issued", "ssh_cert_denied")},
+    "get_krl": {"class": READ, "audit": None,
+                "reason": "public KRL material; no state change"},
+    # R5.1 admin revocation -> unsigned monotonic KRL republish
+    "ssh_revoke": {"class": CONFIG, "audit": "ssh_krl_published",
+                   "actor": "admin"},
 }
 
 
@@ -218,6 +231,21 @@ def _audit_admin_action(audit, action, req, store, admin_rec, response,
             details["error"] = response.get("msg", response.get("code",
                                                                 "failed"))
         _emit_audit(audit, spec["audit"], actor, target=target,
+                    details=details, store=store)
+        return
+    if action == "ssh_revoke":
+        # R5.1: one ssh_krl_published per revocation call, carrying the
+        # monotonic KRL version so the log proves WHICH republish happened.
+        details = {"ok": ok, "device": str(req.get("device") or ""),
+                   "serial": req.get("serial")}
+        if ok:
+            details["krl_version"] = ctx.get("krl_version")
+            details["changed"] = ctx.get("changed")
+        else:
+            details["error"] = response.get("code",
+                                            response.get("msg", "failed"))
+        _emit_audit(audit, spec["audit"], actor,
+                    target={"type": "krl", "id": "default"},
                     details=details, store=store)
         return
     # generic config action (rotate_keys and any future CONFIG entry):
@@ -995,6 +1023,14 @@ def _dispatch_peer(action, req, ident, addr, store, audit=None):
                 "ca_fingerprint": _hl.sha256(der).hexdigest()}
     if action == "get_policy":
         return _get_policy_response(store)
+    if action == "sshcert":
+        # R5.1 issuance. Identity is the AUTHENTICATED uuid (the device
+        # record's device_id/device_pub bind the inner signature); the
+        # path emits its own exactly-one audit event pair and never trusts
+        # client-claimed names (see shomescale_sshcert.handle).
+        return sshcert_mod.sshcert_dispatch(store, ident, req, audit=audit)
+    if action == "get_krl":
+        return sshcert_mod.get_krl_dispatch(store)
     return {"status": "error", "msg": f"Unknown action: {action}"}
 
 
@@ -1034,6 +1070,11 @@ def _dispatch_admin(action, req, store, ctx=None):
             ctx["uuid"] = resp.get("uuid")
             logger.info("%s by admin: %s", action, resp.get("name"))
         return resp
+    if action == "ssh_revoke":
+        # R5.1: add id:/serial: directive + republish the unsigned KRL
+        # (monotonic krl_version; ssh_krl_published audited by the admin
+        # emitter with the version from ctx).
+        return sshcert_mod.ssh_revoke_dispatch(store, req, ctx)
     return {"status": "error", "msg": f"Unknown action: {action}"}
 
 
@@ -1547,6 +1588,27 @@ def main():
     a_revoke = admin_sub.add_parser("revoke", help="Revoke an admin credential")
     a_revoke.add_argument("--id", required=True)
 
+    # R5.1: SSH cert revocation client (drives the admin action against a
+    # running coordinator, like revoke/unrevoke do for device keys).
+    srp = subparsers.add_parser(
+        "ssh_revoke",
+        help="Revoke SSH certs by device (whole cert history via key-id) or "
+             "by serial; republishes the unsigned monotonic KRL")
+    grp = srp.add_mutually_exclusive_group(required=True)
+    grp.add_argument("--device", default=None,
+                     help="device_id: revokes EVERY cert ever minted for "
+                          "the device (key_id is per-device)")
+    grp.add_argument("--serial", type=int, default=None,
+                     help="certificate serial number: revokes ONE cert")
+    srp.add_argument("--host", default="127.0.0.1")
+    srp.add_argument("--port", type=int, default=shared.DEFAULT_PORT)
+    srp.add_argument("--admin-id", default=os.environ.get(shared.ADMIN_ID_ENV),
+                     help=f"Admin credential id (or ${shared.ADMIN_ID_ENV})")
+    srp.add_argument("--admin-secret",
+                     default=os.environ.get(shared.ADMIN_SECRET_ENV),
+                     help=f"Admin secret (or ${shared.ADMIN_SECRET_ENV}); "
+                          "needs the keys:revoke scope")
+
     cp = subparsers.add_parser(
         "ca", help="Internal certificate authority (R2.8 Serve)")
     ca_sub = cp.add_subparsers(dest="ca_command", required=True)
@@ -1557,6 +1619,10 @@ def main():
         help="tls = mesh node certs (R2.8); ssh = OpenSSH user-cert CA "
              "(R5.1). SEPARATE key pairs by design (drift D3): different "
              "lifetimes/principals/revocation (a KRL is not a CRL).")
+    ca_sub.add_parser(
+        "ssh-init",
+        help="Create the R5.1 OpenSSH user-cert CA: TWO ed25519 keys "
+             "(active + standby, rotation-overlap by design); idempotent")
     c_status = ca_sub.add_parser("status", help="CA status + fingerprint")
     c_status.add_argument("--kind", choices=sorted(shomescale_ca.CA_KINDS),
                           default=shomescale_ca.CA_KIND_TLS)
@@ -1656,6 +1722,16 @@ def main():
             print("key file:     %s (0600, coordinator-only)" % ca.key_file)
             print("fingerprint:  sha256:%s" % _fp())
             print("Nodes pin THIS cert, never individual node leaves.")
+        elif args.ca_command == "ssh-init":
+            ssh_ca = shomescale_ca.SshCaAuthority(state_dir)
+            out = ssh_ca.init()
+            print("SSH CA keys:  %s / %s (both 0600, coordinator-only)"
+                  % (ssh_ca.active_key, ssh_ca.standby_key))
+            print("Hosts trust BOTH .pub lines (TrustedUserCAKeys glob); "
+                  "the standby key signs nothing until rotated in (D1 "
+                  "overlap).")
+            print("active:  %s" % out["active_pub"])
+            print("standby: %s" % out["standby_pub"])
         elif args.ca_command == "status":
             if not ca.initialized:
                 print("CA (%s) not initialized — run: server ca init"
@@ -1731,16 +1807,20 @@ def main():
         show_status(pid_file, peers_file)
     elif args.command == "stop":
         stop_server(pid_file)
-    elif args.command in ("revoke", "unrevoke"):
+    elif args.command in ("revoke", "unrevoke", "ssh_revoke"):
         if not args.admin_id or not args.admin_secret:
             print(f"Admin credentials required: pass --admin-id/--admin-secret "
                   f"or set ${shared.ADMIN_ID_ENV}/${shared.ADMIN_SECRET_ENV} "
                   f"(create one with: server admin create --name ops "
                   f"--scopes {auth.SCOPE_KEYS_REVOKE})")
             sys.exit(2)
+        if args.command == "ssh_revoke":
+            rev_req = {"action": "ssh_revoke",
+                       "device": args.device, "serial": args.serial}
+        else:
+            rev_req = {"action": args.command, "peer": args.peer}
         resp = auth.authed_request(
-            args.host, args.port,
-            {"action": args.command, "peer": args.peer},
+            args.host, args.port, rev_req,
             admin={"admin_id": args.admin_id, "secret": args.admin_secret})
         print(json.dumps(resp, indent=2))
         sys.exit(0 if resp.get("status") == "ok" else 1)

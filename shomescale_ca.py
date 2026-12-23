@@ -31,10 +31,14 @@ CPython 3.10+ ssl module) verifies Ed25519 chains natively.
 from __future__ import annotations
 
 import base64
+import fcntl
 import hashlib
 import json
 import os
 import secrets
+import shutil
+import subprocess
+import tempfile
 import time
 from typing import Optional, Tuple
 
@@ -392,3 +396,202 @@ class CertAuthority:
         if total <= 0:
             return True
         return (now - not_before) / total >= RENEW_FRACTION
+
+
+# ---------------------------------------------------------------------------
+# SshCaAuthority — R5.1 OpenSSH user-certificate authority
+# ---------------------------------------------------------------------------
+
+SSH_CA_ACTIVE = "ca_ssh_active"
+SSH_CA_STANDBY = "ca_ssh_standby"
+# source-address = the WHOLE mesh CIDR, not the requester IP: under S2 SNAT
+# / S3 exit-node forwarding sshd sees the ROUTER's address (R5 D3); the
+# identity binding is the R2.2 device signature, not the source IP.
+SSH_MESH_CIDR = "100.64.0.0/24"
+SSH_CERT_DEFAULT_TTL = 300      # 5 minutes (R5 card D6)
+SSH_CERT_WIRE_MAX_TTL = 3600    # wire-level sanity bound; rule maxTTL is tighter
+
+
+class SshCaError(RuntimeError):
+    """ssh-keygen invocation failed or input material was rejected."""
+
+
+class SshCaAuthority:
+    """OpenSSH user-certificate CA: two ed25519 keys, monotonic serials.
+
+    Deliberately NOT a CertAuthority instance: that class is the hand-rolled
+    X.509 root (R2.8). This one shells out to ssh-keygen — the only
+    implementation of the OpenSSH certificate wire format worth trusting —
+    and keeps its keys fully separate (D1: a KRL is not a CRL; SSH
+    revocation churn must never touch mesh TLS).
+
+    Layout (base_dir = coordinator state dir; private keys 0600):
+      ca_ssh_active[.pub]    the signing key
+      ca_ssh_standby[.pub]   rotation-overlap key: trusted by every host
+                             from day one, signs nothing until activated
+                             by a rotation (Q2 owns the cutover)
+      ssh_serial.json        flock'd monotonic serial counter (never 0)
+
+    The certificate profile is FIXED by the R5 card and is asserted by
+    tests field-by-field — do not "improve" the option list.
+    """
+
+    def __init__(self, base_dir: str, tailnet: str = TAILNET_DEFAULT):
+        self.base_dir = base_dir
+        self.tailnet = tailnet or TAILNET_DEFAULT
+        self.active_key = os.path.join(base_dir, SSH_CA_ACTIVE)
+        self.standby_key = os.path.join(base_dir, SSH_CA_STANDBY)
+        self.serial_file = os.path.join(base_dir, "ssh_serial.json")
+
+    # -- lifecycle ----------------------------------------------------------
+
+    @property
+    def initialized(self) -> bool:
+        return (os.path.exists(self.active_key)
+                and os.path.exists(self.active_key + ".pub"))
+
+    def init(self) -> dict:
+        """Create BOTH CA keys (idempotent, never overwrites). Returns the
+        two authorized_keys-format public lines hosts must trust."""
+        os.makedirs(self.base_dir, exist_ok=True)
+        for path in (self.active_key, self.standby_key):
+            if os.path.exists(path):
+                continue
+            proc = subprocess.run(
+                ["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", path,
+                 "-C", "shomescale-ssh-ca@%s" % self.tailnet],
+                stdin=subprocess.DEVNULL, capture_output=True, text=True)
+            if proc.returncode != 0:
+                raise SshCaError("ssh-keygen keygen failed: %s"
+                                 % proc.stderr.strip())
+            os.chmod(path, 0o600)
+            os.chmod(path + ".pub", 0o644)
+        return {"active_pub": self.pub_line(self.active_key),
+                "standby_pub": self.pub_line(self.standby_key)}
+
+    def ensure_init(self) -> None:
+        if not self.initialized:
+            self.init()
+
+    @staticmethod
+    def pub_line(key_path: str) -> str:
+        with open(key_path + ".pub") as f:
+            return f.read().strip()
+
+    def pub_lines(self) -> list:
+        """Public lines hosts install (TrustedUserCAKeys covers both)."""
+        return [self.pub_line(self.active_key),
+                self.pub_line(self.standby_key)]
+
+    # -- serials --------------------------------------------------------------
+
+    def _next_serial(self) -> int:
+        """flock-serialised monotonic counter. Serial 0 means 'no serial'
+        in OpenSSH certs (revocation would fall back to key-ID), so the
+        counter starts at 1 and never returns 0."""
+        fd = os.open(self.serial_file, os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            raw = b""
+            while True:
+                chunk = os.read(fd, 4096)
+                if not chunk:
+                    break
+                raw += chunk
+            state = {}
+            if raw.strip():
+                try:
+                    state = json.loads(raw)
+                except ValueError:
+                    state = {}
+            serial = int(state.get("serial", 0)) + 1
+            if serial < 1:
+                serial = 1
+            os.lseek(fd, 0, os.SEEK_SET)
+            os.ftruncate(fd, 0)
+            os.write(fd, json.dumps({"serial": serial}).encode())
+            os.fsync(fd)
+            return serial
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            os.close(fd)
+
+    # -- signing ---------------------------------------------------------------
+
+    @staticmethod
+    def _fmt_v_time(epoch: float) -> str:
+        # Absolute UTC stamps, never relative: the ssh-keygen process and
+        # the audit record must state the SAME validity window regardless
+        # of sub-second drift between the two (the audit is written BEFORE
+        # signing; a relative -V would let them disagree).
+        return time.strftime("%Y%m%d%H%M%SZ", time.gmtime(epoch))
+
+    @staticmethod
+    def validate_user_pub(user_pub_line: str) -> str:
+        """Accept exactly one ssh-ed25519 public key line (optional
+        comment). Rejects certificates (no cert-chaining through the CA)
+        and every other key type (Ed25519 only, R5 D1)."""
+        parts = (user_pub_line or "").split()
+        if len(parts) < 2 or parts[0] != "ssh-ed25519":
+            raise SshCaError("user_pub must be a plain ssh-ed25519 public "
+                             "key line")
+        try:
+            blob = base64.b64decode(parts[1], validate=True)
+        except Exception:
+            raise SshCaError("user_pub base64 is invalid") from None
+        # wire format: string "ssh-ed25519" + string 32-byte key, where a
+        # "string" is a 4-byte length followed by its bytes (total 51).
+        want = (len("ssh-ed25519").to_bytes(4, "big") + b"ssh-ed25519"
+                + (32).to_bytes(4, "big"))
+        if not blob.startswith(want) or len(blob) != len(want) + 32:
+            raise SshCaError("user_pub key blob is not a bare ed25519 key")
+        return " ".join(parts[:2])
+
+    def sign_user_cert(self, device_id: str, principal: str,
+                       user_pub_line: str, ttl_s: int,
+                       not_before_s: int = 60,
+                       now: Optional[float] = None) -> dict:
+        """Mint the R5 certificate. This is the ONLY signing entry point;
+        the issuance path (shomescale_sshcert) is its only caller."""
+        if not self.initialized:
+            raise SshCaError("SSH CA not initialized; run `server ca "
+                             "ssh-init`")
+        pub = self.validate_user_pub(user_pub_line)
+        if not device_id or any(c in device_id for c in ("\n", "\r", " ",
+                                                         '"', "\\")):
+            raise SshCaError("device_id is not safe for a certificate key-id")
+        if not ttl_s or int(ttl_s) <= 0 or int(ttl_s) > SSH_CERT_WIRE_MAX_TTL:
+            raise SshCaError("ttl_s must be in 1..%d (rule caps are tighter)"
+                             % SSH_CERT_WIRE_MAX_TTL)
+        now = time.time() if now is None else now
+        not_before = now - not_before_s
+        not_after = now + int(ttl_s)
+        serial = self._next_serial()
+        key_id = "dev_%s" % device_id
+        v_window = "%s:%s" % (self._fmt_v_time(not_before),
+                              self._fmt_v_time(not_after))
+        tmp = tempfile.mkdtemp(prefix="shome-sshcert-")
+        try:
+            pub_path = os.path.join(tmp, "user.pub")
+            with open(pub_path, "w") as f:
+                f.write(pub + "\n")
+            os.chmod(pub_path, 0o600)
+            proc = subprocess.run(
+                ["ssh-keygen", "-q", "-s", self.active_key,
+                 "-I", key_id, "-n", principal,
+                 "-V", v_window, "-z", str(serial),
+                 "-O", "clear", "-O", "permit-pty",
+                 "-O", "no-agent-forwarding", "-O", "no-port-forwarding",
+                 "-O", "no-x11-forwarding", "-O", "no-user-rc",
+                 "-O", "source-address=" + SSH_MESH_CIDR,
+                 pub_path],
+                stdin=subprocess.DEVNULL, capture_output=True, text=True)
+            if proc.returncode != 0:
+                raise SshCaError("ssh-keygen signing failed: %s"
+                                 % proc.stderr.strip())
+            with open(pub_path.replace(".pub", "-cert.pub")) as f:
+                cert = f.read().strip()
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+        return {"cert": cert, "key_id": key_id, "serial": serial,
+                "not_before": not_before, "not_after": not_after}

@@ -62,7 +62,13 @@ class PeersStore(RoutesStoreMixin):
         self.ip_counter = 1
         self.epoch = 0
         self.start_time = time.time()
-        self.audit_file = os.path.join(base_dir, "audit.jsonl")
+        # MERGE-GAP (R2.3 PolicyManager x R2.7 chain, t_33bdc3c7): the
+        # PolicyManager's policy_applied/policy_rejected sink must NOT
+        # share a file with the R2.7 hash chain (two writers corrupt it —
+        # AuditLog.head() would read non-chain lines). Raw legacy events
+        # live in a sidecar; routing them INTO the chain is the R2.7
+        # integrator follow-up already flagged as a residual risk.
+        self.audit_file = os.path.join(base_dir, "policy-events.jsonl")
         self.policy_manager = None
         # Monotonic applied-policy counter (v3 has no engine-side counter;
         # AclEngine keeps its own .version). Used for audit policy_version.

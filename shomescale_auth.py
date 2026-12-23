@@ -90,6 +90,8 @@ ADMIN_ACTIONS = {
     "approve_route": SCOPE_ROUTES_ADMIN,
     "revoke_route": SCOPE_ROUTES_ADMIN,
     "list_routes": SCOPE_ROUTES_ADMIN,
+    # R5.1: SSH cert revocation is a key-revocation-class config change.
+    "ssh_revoke": SCOPE_KEYS_REVOKE,
 }
 
 # Actions that REQUIRES an authenticated peer identity.
@@ -97,7 +99,12 @@ ADMIN_ACTIONS = {
 # feeds the edge ACL re-check — all require a proven peer identity.
 PEER_ACTIONS = frozenset({"hello", "get_peers", "get_keys",
                           "rotate", "report_path",
-                          "ca_issue", "get_ca", "get_policy"})
+                          "ca_issue", "get_ca", "get_policy",
+                          # R5.1 SSH: sshcert mints a short-lived user cert
+                          # (device-key signature inside the peer envelope);
+                          # get_krl is a least-privilege public-material read
+                          # like get_ca.
+                          "sshcert", "get_krl"})
 
 
 # Window during which a peer's PREVIOUS key may still authenticate, solely

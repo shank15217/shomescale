@@ -34,9 +34,14 @@ PEER_ONLY = ("hello", "get_peers", "get_keys", "report_path")
 # R2.8: get_ca/get_policy/ca_issue are likewise peer-gated with extra
 # payload needs (CA/auth context), so they join the denial sweeps +
 # enumeration only.
-PEER_GATED = PEER_ONLY + ("rotate", "get_ca", "get_policy", "ca_issue")
+# R5.1: sshcert/get_krl are likewise peer-gated with extra payload/context
+# needs (CA + policy + signed sshcert message), so they join the denial
+# sweeps + enumeration only.
+PEER_GATED = PEER_ONLY + ("rotate", "get_ca", "get_policy", "ca_issue",
+                          "sshcert", "get_krl")
 ADMIN_ONLY = ("rotate_keys", "reload_acls", "get_status", "revoke",
-              "unrevoke", "approve_route", "revoke_route", "list_routes")
+              "unrevoke", "approve_route", "revoke_route", "list_routes",
+              "ssh_revoke")
 ALL_PRIVILEGED = PEER_GATED + ADMIN_ONLY
 
 
