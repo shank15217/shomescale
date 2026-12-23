@@ -20,3 +20,7 @@ server.pid
 uv.lock
 .worktrees/
 shomescale.egg-info/
+
+# S5-0 experiment harness ephemeral WG keys (G1b audit t_b2c76822 — never commit)
+.dbgkeys.json
+*.dbgkeys.json

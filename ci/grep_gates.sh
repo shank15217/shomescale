@@ -6,6 +6,21 @@
 set -u
 cd "$(dirname "$0")/.."   # -> repo root
 
+# Placed FIRST on purpose: the G5 leg exit 1s on main until its docstring
+# cleanup lands, and later legs must not be silently skipped (see t_b2c76822).
+echo "== G1b: no committed WG debug keys (audit t_b2c76822) =="
+PRIVPAT='"priv"[[:space:]]*:[[:space:]]*"[A-Za-z0-9+/]{43}="'
+if git ls-files | grep -E '\.dbgkeys\.json$'; then
+  echo "G1b FAIL: debug-key file tracked"; exit 1
+fi
+if git grep -I -n --cached -E "$PRIVPAT" -- ; then
+  echo "G1b FAIL (tripwire): WireGuard private-key literal in tracked content"; exit 1
+fi
+if git rev-list --objects HEAD | grep -F '.dbgkeys.json'; then
+  echo "G1b FAIL (tripwire): debug-key blob in HEAD-reachable history"; exit 1
+fi
+echo "G1b PASS (no committed WG debug keys)"
+
 echo "== G5: no pkill/killall in python sources =="
 if ! grep -rnE 'pkill|killall' --include='*.py' . ; then
   echo "G5 PASS (no matches)"

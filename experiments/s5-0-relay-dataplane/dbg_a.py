@@ -17,8 +17,12 @@ if step != "phase1" and os.path.exists(kf):
 else:
     keys = L.gen_keys()
     import json
-    json.dump({n: {"priv": v.priv, "p16": v.p16, "dpub": v.dpub}
-               for n, v in keys.items()}, open(kf, "w"))
+    # Ephemeral lab keys, regenerated per run; 0600 + gitignored, never
+    # committed (G1b audit t_b2c76822 — see tests/test_no_committed_dbgkeys.py).
+    with open(kf, "w") as kf_out:
+        json.dump({n: {"priv": v.priv, "p16": v.p16, "dpub": v.dpub}
+                   for n, v in keys.items()}, kf_out)
+    os.chmod(kf, 0o600)
 
 if step == "phase1":
     subprocess.run(["pkill", "-f", "relay_a.py"], capture_output=True)
