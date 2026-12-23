@@ -31,7 +31,12 @@ PEER_ONLY = ("hello", "get_peers", "get_keys", "report_path", "logout")
 # R2.2: `rotate` is peer-gated but needs a signed payload beyond a bare
 # uuid, so it rides the DENIAL sweeps (all of them) and the gate
 # enumeration, while the bare-payload positive control keeps PEER_ONLY.
-PEER_GATED = PEER_ONLY + ("rotate",)
+# R2.6 lock relay actions are peer-gated like `rotate` (they carry a
+# payload beyond a bare uuid, and the relayless harness store answers
+# not_supported), so they ride the denial sweeps + gate enumeration but
+# NOT the bare-payload positive control.
+PEER_GATED = PEER_ONLY + ("rotate", "lock_aum_publish", "lock_aum_since",
+                          "nodekey_sig_publish")
 ADMIN_ONLY = ("rotate_keys", "reload_acls", "get_status", "revoke", "unrevoke",
               "approve_route", "revoke_route", "list_routes",
               # R2.4 enrollment plane (all gated by enroll:manage)
