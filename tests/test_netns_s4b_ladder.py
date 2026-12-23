@@ -53,7 +53,8 @@ import pytest
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from client_path import (BLOCKED, DERP_RELAY, DIRECT_LAN, DIRECT_WAN,
-                         PEER_RELAY, PathManager)
+                         PEER_RELAY, PathManager, _kill_proc_group,
+                         _SPLICE_MARKER)
 
 pytestmark = pytest.mark.skipif(
     not (os.geteuid() == 0
@@ -78,6 +79,7 @@ FAST_DEMOTE_WINDOW = FAST["handshake_max_age"] + 3 * FAST["probe_interval"]
 # is exactly what their configured endpoint says — symmetric, and the
 # responder's learning behaviour matches a real port-demux relay.
 SPLICE = (
+    _SPLICE_MARKER + "\n"
     "import socket\n"
     # socket.socket() defaults to SOCK_STREAM — an unconnected TCP socket
     # binds fine but recvfrom answers ENOTCONN forever; be explicit.
@@ -256,19 +258,47 @@ def topo():
             run(node, ["ip", "route", "add", "%s/32" % MESH[other],
                        "dev", "wg0"], check=True)
 
-        # the splice (DERP-tier stand-in) in s4b_r
+        # the splice (DERP-tier stand-in) in s4b_r. Private process group:
+        # `ip netns exec` forks its payload, so a plain terminate() would
+        # only kill the iproute2 wrapper and orphan the splice (t_38500a03).
         t.relay = subprocess.Popen(
             ["ip", "netns", "exec", R, sys.executable, "-c", SPLICE],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        time.sleep(0.4)
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            start_new_session=True)
+        # bind wait: WG handshakes aimed at an unbound splice are UDP
+        # drops, and WG's init rate limiter turns drops into multi-second
+        # backoff — never race your own relay.
+        ready = False
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
+            if t.relay.poll() is not None:
+                raise RuntimeError("splice died at startup")
+            rc, out = host(["ip", "netns", "exec", R, "ss", "-uln"])
+            if rc == 0 and ":51821" in out:
+                ready = True
+                break
+            time.sleep(0.05)
+        if not ready:
+            raise RuntimeError("splice never bound :51821 in %s" % R)
+        # Bring the WG session up over the relay BEFORE yielding: the bench
+        # demote window (3 x 0.4 s) is shorter than a COLD WG handshake on
+        # a busy shared runner (init rate-limiter backoff after the first
+        # dropped attempt is 1.75 s+), so a PathManager born onto a silent
+        # interface false-exhausts the assumed bring-up rung — the exact
+        # false positive t_38500a03 hunts. Pre-warmed, the first tick sees
+        # real fresh evidence, and demotion stays a death detector.
+        for _ in range(30):
+            rc, _out = run(A, ["ping", "-c", "1", "-W", "0.5", MESH[B]])
+            if rc == 0:
+                break
+            time.sleep(0.2)
+        else:
+            raise RuntimeError("relay pre-warm: mesh %s unreachable from %s"
+                               % (MESH[B], A))
         yield t
     finally:
         if t and t.relay:
-            t.relay.terminate()
-            try:
-                t.relay.wait(timeout=3)
-            except subprocess.TimeoutExpired:
-                t.relay.kill()
+            _kill_proc_group(t.relay)
         for ns in created_ns:
             host(["ip", "netns", "del", ns])
         host(["ip", "link", "del", BRIDGE])

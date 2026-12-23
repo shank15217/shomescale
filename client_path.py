@@ -65,9 +65,13 @@ conservative by design.
 """
 
 import logging
+import os
+import signal
 import subprocess
+import sys
 import threading
 import time
+import weakref
 
 logger = logging.getLogger("shomescale-path")
 
@@ -203,14 +207,19 @@ def _rung_below(ladder, state):
 # ---------------------------------------------------------------------------
 
 class _PeerTrack:
-    def __init__(self, ctx, ladder, now):
+    def __init__(self, ctx, ladder, now, cooldown=COOLDOWN):
         self.ctx = ctx              # name, pubkey, endpoint per state
         self.ladder = ladder        # e.g. [DIRECT_WAN, DERP_RELAY]
         self.state, self.aim = _bringup(ladder)
         self.fails = 0
         self.last_rx = None
         self.promote_clock = None   # start of current increasing-rx streak
-        self.cooldown = COOLDOWN
+        # Seed from the MANAGER's tuned cooldown, not the module default:
+        # a bench that injects cooldown=1.5 must get 1.5 on the very first
+        # demote, or the next upward attempt lands at +60 s (t_38500a03:
+        # NAT-04's 45 s window was blown by exactly this, deterministically
+        # — the module constant won whenever a harness tuned it down).
+        self.cooldown = cooldown
         self.next_attempt = None    # when the rung above may next be tried
         self.was_upward = False     # current aim is an unconfirmed promotion
         self.established_since = None
@@ -334,7 +343,8 @@ class PathManager:
             ladder = [s for s in PATH_ORDER[:-1] if ctx.get(s)]
             tr = self._tracks.get(key)
             if tr is None:
-                self._tracks[key] = _PeerTrack(ctx, ladder, self.clock())
+                self._tracks[key] = _PeerTrack(ctx, ladder, self.clock(),
+                                               self.cooldown0)
             else:
                 tr.ctx = ctx
                 if ladder != tr.ladder:
@@ -657,6 +667,10 @@ _QAH_IP = {"client": "10.240.0.1", "srv": "10.240.1.2",
            "relay_c": "10.240.0.2", "relay_s": "10.240.1.1"}
 _QAH_MESH = ("100.127.44.11", "100.127.44.12")
 
+#: Embedded in the splice's argv so teardown can identify exactly our lab
+#: splices across process trees (quiesce_lab_transports / conftest sweep).
+_SPLICE_MARKER = "# shomescale-lab-splice"
+
 #: Bench timers: demote window ~25 + 3*0.4 = 26.2 s, well inside the
 #: NAT-04 assertion bound (90 s); production DEMOTE_WINDOW stays 300 s.
 _HARNESS = dict(probe_interval=0.4, demote_after=3, promote_hold=1.0,
@@ -682,6 +696,71 @@ def _qah_lab_ready():
     return _QAH[0] in p.stdout
 
 
+def _kill_proc_group(proc, timeout=3.0):
+    """Terminate a `ip netns exec ...` Popen AND its forked payload.
+
+    The wrapper forks, so terminate()/kill() only reach iproute2; the
+    payload must be reaped via the (private, start_new_session=True)
+    process group we started it in."""
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except OSError:
+        proc.terminate()
+    try:
+        proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            proc.kill()
+        try:
+            proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            logger.warning("splice pid %s refused to die", proc.pid)
+
+
+def _signal_marker_splices(sig):
+    """Send sig to every live process whose cmdline carries our marker."""
+    killed = []
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        try:
+            with open("/proc/%s/cmdline" % entry, "rb") as fh:
+                cmd = fh.read().decode("utf-8", "replace")
+        except OSError:
+            continue
+        if _SPLICE_MARKER in cmd:
+            try:
+                os.kill(int(entry), sig)
+                killed.append(int(entry))
+            except OSError:
+                pass
+    return killed
+
+
+#: Every live ClientPath (WeakSet: closed/GC'd paths drop out on their own).
+_LIVE_PATHS: "weakref.WeakSet[ClientPath]" = weakref.WeakSet()
+
+
+def quiesce_lab_transports():
+    """Deterministic teardown between acceptance rows (t_38500a03).
+
+    A row that fails mid-body (strict-xfail rows DO run their bodies) can
+    otherwise leak a lab ClientPath: a daemon thread, two wg0 interfaces
+    and a splice that keep touching the shared F1 testbed the next row
+    builds on. Close every registered path, then sweep the /proc for any
+    marker-carrying splice whose owner died without close()."""
+    for path in list(_LIVE_PATHS):
+        try:
+            path.close()
+        except Exception:
+            logger.exception("quiesce: ClientPath.close() failed")
+    _signal_marker_splices(signal.SIGTERM)
+    time.sleep(0.3)
+    _signal_marker_splices(signal.SIGKILL)
+
+
 class _LabTransport:
     """WG endpoints in qah-client/qah-srv + UDP splice in qah-mid."""
 
@@ -689,6 +768,7 @@ class _LabTransport:
     DIRECT = "direct"
 
     _SPLICE = (
+        _SPLICE_MARKER + "\n"
         "import socket\n"
         # socket.socket() defaults to SOCK_STREAM — an unconnected TCP
         # socket binds fine but recvfrom answers ENOTCONN forever; be
@@ -755,11 +835,51 @@ class _LabTransport:
                                    "persistent-keepalive", "25"])
             if rc:
                 raise RuntimeError("wg peer in %s: %s" % (ns, out))
+        # start_new_session: `ip netns exec` FORKS its payload, so
+        # terminate() on the Popen pid would only kill the iproute2 wrapper
+        # and orphan the python splice (10 such orphans were found on the
+        # shared runner, t_38500a03). A private process group lets close()
+        # kill wrapper and payload together. sys.executable (not the host
+        # /usr/bin/env python3) so the payload starts warm and identical to
+        # the L2 harnesses.
         self.relay = subprocess.Popen(
-            _ns_argv(_QAH[1], ["/usr/bin/env", "python3", "-c",
-                               self._SPLICE]),
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            _ns_argv(_QAH[1], [sys.executable, "-c", self._SPLICE]),
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            start_new_session=True)
+        self._wait_splice_ready()
         self._aimed = {}
+
+    def _wait_splice_ready(self, timeout=10.0):
+        """Block until the splice actually owns :51821 in qah-mid.
+
+        Without this the first WG handshakes are UDP-dropped on an
+        unbound port, and WireGuard's handshake-init rate limiter turns
+        those drops into multi-second backoff — slower than the bench
+        demote window, so a fresh pair 'exhausts' to BLOCKED before the
+        relay tier physically exists (the NAT-04 event trace)."""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if self.relay.poll() is not None:
+                raise RuntimeError("lab splice exited at startup (rc=%s)"
+                                   % self.relay.returncode)
+            rc, out = _ns_run(_QAH[1], ["ss", "-uln"])
+            if rc == 0 and ":51821" in out:
+                return
+            time.sleep(0.05)
+        raise RuntimeError("lab splice never bound :51821 in %s (%.0fs)"
+                           % (_QAH[1], timeout))
+
+    def _prewarm_relay(self):
+        """Handshake the WG session over the relay before any PathManager
+        exists, so the first probe tick sees fresh evidence instead of a
+        cold interface (see t_38500a03: cold-start backoff > bench demote
+        window false-exhausts the assumed bring-up rung on a busy host)."""
+        for _ in range(40):
+            if self.ping():
+                return
+            time.sleep(0.2)
+        raise RuntimeError("lab relay pre-warm failed: mesh ping never "
+                           "flowed through the splice")
 
     def endpoints(self, which):
         if which == self.RELAY:
@@ -789,11 +909,7 @@ class _LabTransport:
 
     def close(self):
         if self.relay:
-            self.relay.terminate()
-            try:
-                self.relay.wait(timeout=3)
-            except subprocess.TimeoutExpired:
-                self.relay.kill()
+            _kill_proc_group(self.relay)
             self.relay = None
         for ns in (_QAH[0], _QAH[2]):
             _ns_run(ns, ["ip", "link", "del", "wg0"])
@@ -842,20 +958,31 @@ class ClientPath:
         self._pm.sync([ctx])
         if self._lab:
             self._lab.apply_aim(DERP_RELAY)
+            self._lab._prewarm_relay()
         self._thread = threading.Thread(target=self._loop, daemon=True,
                                         name="clientpath-%s" % peer)
         self._thread.start()
+        _LIVE_PATHS.add(self)
+
+    # ------------------------------------------------------- lifecycle
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+        return False
 
     # ------------------------------------------------------------------ loop
     def _loop(self):
         while not self._stop.wait(0.1):
-            if self._lab:
+            lab = self._lab          # close() may drop it under us
+            if lab:
                 self._events.extend(self._pm.tick())
                 snap = self._pm.state_snapshot().get(self._name) or {}
                 tier = snap.get("aim")
                 if tier:
-                    self._lab.apply_aim(tier)
-                self._lab.ping()          # keepalive + transfer evidence
+                    lab.apply_aim(tier)
+                lab.ping()           # keepalive + transfer evidence
             else:
                 self._now += 0.3          # sim clock at 3x real time
                 self._events.extend(self._pm.tick())
@@ -899,12 +1026,19 @@ class ClientPath:
     def observe_handshake(self, kind="direct"):
         """A completed handshake on the named path class.
 
-        'direct' is the promotion evidence of NAT-03: the direct endpoint
-        is installed and the ladder walks up to a DIRECT_* tier before
-        returning. 'relay' simply confirms the bottom rung.
+        'direct' is the promotion evidence of NAT-03: the bottom rung is
+        first CONFIRMED with real evidence (R1 D2 order — a pair that has
+        never handshaked anywhere has no 'direct promotion' to speak of,
+        and aiming at direct pre-splice only burns WG init backoff), then
+        the direct endpoint is installed and the ladder walks up on
+        measured transfer within the bench hold. 'relay' simply confirms
+        the bottom rung.
         """
         if kind == "direct":
             self._direct_ok = True
+            if self._lab:
+                self.wait_state((DIRECT_WAN, DIRECT_LAN, PEER_RELAY,
+                                 DERP_RELAY), timeout=20)
             tr = self._track()
             if tr is not None:
                 tr.aim = _rung_above(tr.ladder, tr.state) or tr.state
@@ -945,9 +1079,12 @@ class ClientPath:
 
     def close(self):
         self._stop.set()
-        if self._lab:
-            self._lab.close()
-            self._lab = None
+        _LIVE_PATHS.discard(self)
+        lab, self._lab = self._lab, None   # _loop() holds a local ref
+        if lab:
+            lab.close()
+        if self._thread.is_alive():
+            self._thread.join(timeout=5)
 
 
 # ---------------------------------------------------------------------------
