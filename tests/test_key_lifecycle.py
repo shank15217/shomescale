@@ -562,7 +562,15 @@ def test_audit_events_present_for_each_transition(tmp_path):
     assert os.stat(path).st_mode & 0o777 == 0o600
     with open(path) as f:
         lines = [json.loads(l) for l in f if l.strip()]
-    assert len(lines) == len(events)
+    # audit.jsonl is ONE shared trail: the R2.4 enrollment/admin plane
+    # appends its own events (device_enrolled, ...) alongside the R2.5
+    # lifecycle ones. The replay contract: every lifecycle event is on
+    # disk, in order; non-lifecycle writers may only ADD lines.
+    lifecycle_names = {e["event"] for e in events}
+    on_disk = [l["event"] for l in lines if l.get("event")
+               in lifecycle_names]
+    assert on_disk == [e["event"] for e in events]
+    assert len(lines) >= len(events)
 
 
 def test_lifecycle_state_survives_store_restart(tmp_path):
