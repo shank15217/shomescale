@@ -59,6 +59,14 @@ ADMIN_ID_ENV = "SHOMESCALE_ADMIN_ID"
 ADMIN_SECRET_ENV = "SHOMESCALE_ADMIN_SECRET"
 
 # ---------------------------------------------------------------------------
+# TLS server identity (R2.1)
+# ---------------------------------------------------------------------------
+# sha256 fingerprint pin of the coordination-plane server certificate.
+# Clients persist it in config.json at register time (TOFU-on-first-
+# register); admin CLIs can supply it through this env var.
+SERVER_FINGERPRINT_ENV = "SHOMESCALE_SERVER_FINGERPRINT"
+
+# ---------------------------------------------------------------------------
 # Files (overwritten in main() with absolute paths)
 # ---------------------------------------------------------------------------
 SCRIPT_DIR = "./"

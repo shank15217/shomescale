@@ -41,6 +41,7 @@ py-modules = [
     "shomescale_policy",
     "shomescale_policy_v3",
     "shomescale_protocol",
+    "shomescale_transport",
     "shomescale_rotation",
     "shomescale_store",
     "shomescale_store_acls",

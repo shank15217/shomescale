@@ -28,6 +28,7 @@ from shomescale_store_pg import PgStore, PoolExhaustedError
 from shomescale_dns import DNSServer
 from shomescale_web import run_web_server
 import shomescale_auth as auth
+import shomescale_transport as transport
 
 logger = logging.getLogger("shomescale-server")
 
@@ -110,7 +111,7 @@ class ApiFront:
 # ---------------------------------------------------------------------------
 
 def handle_client(conn, addr, api_or_store, admins=None, limiter=None,
-                  observer_token=None):
+                  observer_token=None, plaintext=False):
     # Back-compat: callers (and older tests) may pass a raw store object.
     api = (api_or_store if isinstance(api_or_store, ApiFront)
            else ApiFront(store=api_or_store))
@@ -230,6 +231,20 @@ def handle_client(conn, addr, api_or_store, admins=None, limiter=None,
                         if privkey:
                             response["privkey"] = privkey
                             response["legacy_escrow"] = True
+                            # R2.1 AUDIT EVENT (residual until R2.2 retires
+                            # server-side key minting, see docs/THREAT_MODEL.md):
+                            # a server-minted WireGuard private key crossed the
+                            # coordination wire. On TLS it is at least
+                            # confidentiality-protected end to end; a plaintext
+                            # delivery is called out explicitly.
+                            logger.info(
+                                "AUDIT register privkey-delivered peer=%s uid=%s "
+                                "transport=%s%s",
+                                name, uid,
+                                "plaintext" if plaintext else "tls",
+                                "" if not plaintext else
+                                " !! R2.1 RESIDUAL OVER DEPRECATED PLAINTEXT",
+                            )
             if ok:
                 # R2.4: enrollment may be gated (auth key required and/or
                 # device approval on) -> the fresh device may come back
@@ -873,7 +888,8 @@ class ConnLimiter:
 
 
 def connection_worker(conn, addr, api_or_store, limiter, admins=None,
-                      observer_token=None):
+                      observer_token=None, server_ctx=None,
+                      allow_plaintext=False):
     """Run one bounded handler session.
 
     `api_or_store` is the HA ApiFront (a raw store still works via
@@ -885,15 +901,34 @@ def connection_worker(conn, addr, api_or_store, limiter, admins=None,
     make every semaphore release look like an auth-counter clear.
     """
     try:
+        plaintext = False
+        if server_ctx is not None:
+            # R2.1 TLS gate: first byte decides TLS vs (deprecated)
+            # plaintext. Rejections are policy events, logged once, never a
+            # crash: a failed handshake must not take the listener down.
+            try:
+                conn, plaintext = transport.wrap_server_connection(
+                    conn, server_ctx, allow_plaintext, addr,
+                    handshake_timeout=shared.SOCKET_TIMEOUT)
+            except transport.TransportError as e:
+                logger.info("Rejected connection %s:%s [%s]: %s",
+                            addr[0], addr[1], e.code, e)
+                return
         handle_client(conn, addr, api_or_store, admins=admins,
-                      observer_token=observer_token)
+                      observer_token=observer_token, plaintext=plaintext)
     finally:
         limiter.release()
 
 
 def accept_loop(server, api_or_store, limiter, admins=None,
-                observer_token=None):
+                observer_token=None, server_ctx=None, allow_plaintext=False):
     """Accept connections and dispatch bounded handler threads.
+
+    `server_ctx` (an ssl.SSLContext) turns the port into the R2.1 TLS
+    listener; with it set, plaintext is refused unless `allow_plaintext`
+    (one-release migration hatch, deprecation-logged per connection).
+    server_ctx=None keeps the legacy plaintext behaviour used by unit
+    tests that drive handle_client/connection_worker directly.
 
     Returns when the listening socket is closed (OSError). KeyboardInterrupt
     propagates to the caller.
@@ -917,7 +952,7 @@ def accept_loop(server, api_or_store, limiter, admins=None,
         threading.Thread(
             target=connection_worker,
             args=(conn, addr, api_or_store, limiter, admins,
-                  observer_token),
+                  observer_token, server_ctx, allow_plaintext),
             daemon=True,
         ).start()
 
@@ -1092,7 +1127,9 @@ def start_server(host, port, bg, log_file, pid_file, peers_file, web_port, dns_p
                  web_allow_public=False, web_token=None,
                  observe_port=0, observer_token=None, stun_port=0,
                  backend="json", dsn=None,
-                 read_only=False):
+                 read_only=False,
+                 tls_cert=None, tls_key=None, allow_plaintext=False,
+                 server_name=None):
     if backend == "pg":
         if not dsn:
             print("--pg requires --dsn")
@@ -1139,6 +1176,35 @@ def start_server(host, port, bg, log_file, pid_file, peers_file, web_port, dns_p
             create_pid(pid_file)
 
     logger.info("Starting shomescale server on %s:%d", host, port)
+
+    # R2.1: TLS server identity for the coordination plane. Certificate is
+    # SAN'd with the server node name AND its tailnet DNS name; generated
+    # self-signed on first start (0600 key) unless --tls-cert/--tls-key are
+    # supplied. The fingerprint printed here is what clients pin.
+    node_name = server_name or socket.gethostname() or "shomescale-server"
+    tailnet_dns = f"{node_name}.{shared.DNS_DOMAIN}"
+    try:
+        cert_path, key_path, tls_fingerprint = transport.ensure_server_cert(
+            tls_cert, tls_key,
+            data_dir=os.path.dirname(peers_file),
+            dns_names=[node_name, tailnet_dns, "localhost"],
+            ip_addrs=["127.0.0.1"])
+        server_ctx = transport.server_context(cert_path, key_path)
+    except transport.TransportError as e:
+        print(f"TLS setup failed [{e.code}]: {e}")
+        sys.exit(2)
+    logger.info("TLS: coordination port %d requires TLS 1.3+, ALPN %s "
+                "(cert=%s, SAN=%s/%s)", port, transport.ALPN_PROTOCOL,
+                cert_path, node_name, tailnet_dns)
+    logger.info("TLS server certificate fingerprint (sha256): %s",
+                tls_fingerprint)
+    print(f"Server TLS fingerprint (pin this on clients): sha256:{tls_fingerprint}")
+    if allow_plaintext:
+        logger.warning(
+            "--allow-plaintext ENABLED on port %d: legacy plaintext clients "
+            "are accepted for ONE RELEASE and every such connection is "
+            "logged as DEPRECATED. Turn this flag off once all nodes are "
+            "on the TLS transport.", port)
 
     # DNS on port 53 requires setcap or root
     if dns_port > 0 and dns_port < 1024 and os.geteuid() != 0:
@@ -1198,7 +1264,8 @@ def start_server(host, port, bg, log_file, pid_file, peers_file, web_port, dns_p
         # `accept(); Thread(...)` here would silently orphan the limiter.
         accept_loop(server, api,
                     ConnLimiter(shared.MAX_CONCURRENT_CLIENTS),
-                    admins=admins, observer_token=observer_token)
+                    admins=admins, observer_token=observer_token,
+                    server_ctx=server_ctx, allow_plaintext=allow_plaintext)
     except KeyboardInterrupt:
         logger.info("Shutting down")
     finally:
@@ -1274,6 +1341,33 @@ def main():
     sp.add_argument("--read-only", action="store_true",
                     help="Start degraded: reads only, wait for the store "
                          "(with --pg)")
+    sp.add_argument("--tls-cert", default=None,
+                    help="Operator-supplied TLS certificate (PEM). Default: "
+                         "self-signed server.crt generated in the data dir")
+    sp.add_argument("--tls-key", default=None,
+                    help="Private key for --tls-cert (default: server.key "
+                         "in the data dir)")
+    sp.add_argument("--server-name", default=None,
+                    help="Server node name for the TLS certificate SAN "
+                         "(default: hostname; tailnet DNS name "
+                         "<name>.%s is added automatically)" % shared.DNS_DOMAIN)
+    sp.add_argument("--allow-plaintext", action="store_true",
+                    help="DEPRECATED one-release hatch: also accept legacy "
+                         "plaintext clients on this port (logged loudly). "
+                         "Off by default; TLS 1.3 is mandatory.")
+
+    cp = subparsers.add_parser(
+        "cert", help="TLS server identity (R2.1): show/manage the "
+                     "coordination-plane certificate clients pin")
+    cert_sub = cp.add_subparsers(dest="cert_command", required=True)
+    c_show = cert_sub.add_parser(
+        "show", help="Print the server certificate fingerprint (pin)")
+    c_show.add_argument("--cert", default=None,
+                        help="Certificate path (default: server.crt in the "
+                             "data dir next to peers.json)")
+    c_show.add_argument("--key", default=None,
+                        help="Key path for existence reporting (default: "
+                             "server.key next to the certificate)")
 
     subparsers.add_parser("status", help="Check server status")
     subparsers.add_parser("stop", help="Stop the server")
@@ -1290,6 +1384,14 @@ def main():
                         default=os.environ.get(shared.ADMIN_SECRET_ENV),
                         help=f"Admin secret (or ${shared.ADMIN_SECRET_ENV}); "
                              "needs the keys:revoke scope")
+        rp.add_argument("--server-fingerprint",
+                        default=os.environ.get(shared.SERVER_FINGERPRINT_ENV),
+                        help=f"sha256 pin of the server TLS certificate "
+                             f"(or ${shared.SERVER_FINGERPRINT_ENV}); the "
+                             "connection is TLS 1.3 with pinned identity")
+        rp.add_argument("--insecure-plaintext", action="store_true",
+                        help="DEPRECATED: talk plaintext instead of TLS "
+                             "(one-release migration only; logged loudly)")
 
     def _admin_cli_args(sp_):
         sp_.add_argument("--host", default="127.0.0.1")
@@ -1429,7 +1531,25 @@ def main():
             backend="pg" if getattr(args, "pg", False) else "json",
             dsn=getattr(args, "dsn", None),
             read_only=getattr(args, "read_only", False),
+            tls_cert=args.tls_cert, tls_key=args.tls_key,
+            allow_plaintext=args.allow_plaintext,
+            server_name=args.server_name,
         )
+    elif args.command == "cert":
+        cert_path = args.cert or os.path.join(
+            os.path.dirname(peers_file), transport.CERT_FILENAME)
+        key_path = args.key or os.path.join(
+            os.path.dirname(cert_path), transport.KEY_FILENAME)
+        if not os.path.exists(cert_path):
+            print(f"No server certificate at {cert_path}. Start the server "
+                  f"(it self-generates one) or pass --cert.")
+            sys.exit(1)
+        fp = transport.fingerprint_of_cert(cert_path)
+        print(f"certificate: {cert_path}")
+        print(f"key:         {key_path}"
+              + ("" if os.path.exists(key_path) else "  (MISSING)"))
+        print(f"fingerprint: sha256:{fp}")
+        print(f"client pin:  --server-fingerprint {fp}")
     elif args.command == "status":
         show_status(pid_file, peers_file)
     elif args.command == "stop":
@@ -1441,10 +1561,18 @@ def main():
                   f"(create one with: server admin create --name ops "
                   f"--scopes {auth.SCOPE_KEYS_REVOKE})")
             sys.exit(2)
-        resp = auth.authed_request(
-            args.host, args.port,
-            {"action": args.command, "peer": args.peer},
-            admin={"admin_id": args.admin_id, "secret": args.admin_secret})
+        try:
+            resp = auth.authed_request(
+                args.host, args.port,
+                {"action": args.command, "peer": args.peer},
+                admin={"admin_id": args.admin_id, "secret": args.admin_secret},
+                server_fingerprint=args.server_fingerprint,
+                insecure_plaintext=args.insecure_plaintext,
+                tls=not args.insecure_plaintext)
+        except transport.TransportError as e:
+            # Pin mismatch / ALPN / plaintext refusal: fail LOUD and non-zero.
+            print(f"Transport error [{e.code}]: {e}")
+            sys.exit(1)
         print(json.dumps(resp, indent=2))
         sys.exit(0 if resp.get("status") == "ok" else 1)
     elif args.command in ("keys", "approve", "unapprove", "pending",

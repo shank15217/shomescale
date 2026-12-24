@@ -62,12 +62,15 @@ class TestStartServerWiring:
         captured = {}
 
         def fake_accept_loop(sock, store, limiter, admins=None,
-                             observer_token=None):
+                             observer_token=None, server_ctx=None,
+                             allow_plaintext=False):
             captured["sock"] = sock
             captured["store"] = store
             captured["limiter"] = limiter
             captured["admins"] = admins
             captured["observer_token"] = observer_token
+            captured["server_ctx"] = server_ctx
+            captured["allow_plaintext"] = allow_plaintext
 
         monkeypatch.setattr(server_mod, "accept_loop", fake_accept_loop)
         port = _free_port()
@@ -78,6 +81,11 @@ class TestStartServerWiring:
         assert captured["limiter"].limit == shared.MAX_CONCURRENT_CLIENTS
         assert captured["admins"] is not None, "admin engine not threaded to accept loop"
         assert captured["store"] is not None
+        # R2.1: the real start path must hand accept_loop a TLS context
+        # (TLS 1.3 server), and plaintext stays OFF unless asked for.
+        assert captured["server_ctx"] is not None, \
+            "start_server did not wire the TLS server context"
+        assert captured["allow_plaintext"] is False
 
     def test_handle_client_applies_socket_timeout(self, tmp_path, monkeypatch):
         """handle_client must set the read deadline: with the peer silent,
@@ -105,13 +113,18 @@ class TestSlowlorisThroughRealStart:
     its limiter slot released — end to end, not via accept_loop directly.
     """
 
-    def _serve(self, tmp_path, monkeypatch, timeout):
+    def _serve(self, tmp_path, monkeypatch, timeout, allow_plaintext=False):
         monkeypatch.setattr(shared, "SOCKET_TIMEOUT", timeout)
         monkeypatch.delenv("SHOMESCALE_ENROLL_TOKEN", raising=False)
         port = _free_port()
+        kwargs = _start_kwargs(tmp_path, port)
+        # R2.1: these wiring tests speak PLAINTEXT to pin the limiter /
+        # deadline behaviour of the real start path; the TLS transport of
+        # the same path is covered end-to-end in tests/test_transport.py.
+        kwargs["allow_plaintext"] = allow_plaintext
         th = threading.Thread(
             target=server_mod.start_server,
-            kwargs=_start_kwargs(tmp_path, port),
+            kwargs=kwargs,
             daemon=True,
         )
         th.start()
@@ -137,7 +150,8 @@ class TestSlowlorisThroughRealStart:
         bounded (excess closed immediately) and a real request still
         round-trips once slots free."""
         monkeypatch.setattr(shared, "MAX_CONCURRENT_CLIENTS", 2)
-        port = self._serve(tmp_path, monkeypatch, timeout=4.0)
+        port = self._serve(tmp_path, monkeypatch, timeout=4.0,
+                           allow_plaintext=True)
 
         stalled = [socket.create_connection(("127.0.0.1", port), timeout=10)
                    for _ in range(2)]
