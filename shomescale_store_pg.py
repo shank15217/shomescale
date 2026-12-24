@@ -291,13 +291,31 @@ class PgStore:
 
     # -- peer mutations ------------------------------------------------------
 
-    def register(self, name, pubkey, endpoint, local_endpoint=None):
+    def is_key_expired(self, uid):
+        """R2.5 node-key expiry is enforced by the local PeersStore only;
+        the Postgres HA backend predates it and tracks no expiry, so keys
+        never read as expired (explicit contract, not a missing attribute).
+        """
+        return False
+
+    def register(self, name, pubkey, endpoint, local_endpoint=None,
+                 key_expiry_days=None):
         """Register a peer. Returns (ok, response) like PeersStore.
 
         pubkey: the peer's WireGuard public key. A server-managed keypair
         is also created for S0-era get_keys compatibility; client-side
         key ownership arrives with S0's announce_key flow.
+
+        key_expiry_days: R2.4/R2.5 wire field. The HA/Postgres backend
+        predates node-key expiry and enforces none, so a request that
+        actually asks for a bounded lifetime is refused (fail closed)
+        rather than silently ignored.
         """
+        if key_expiry_days is not None:
+            return False, {"status": "error", "code": "not_supported",
+                           "msg": "key expiry is not enforced by the "
+                                  "Postgres HA backend; use the local "
+                                  "store or omit key_expiry_days"}
         node_uuid = str(uuidlib.uuid4())
         now = time.time()
         privkey, gen_pubkey = generate_keypair()
