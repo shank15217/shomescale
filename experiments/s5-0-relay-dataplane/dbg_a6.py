@@ -30,5 +30,4 @@ print("open udp sockets in relay ns:\n", L.sh("ss", "-unap", ns="relay", capture
 print("tcpdump br0 in sw0 3s:")
 print(subprocess.run(["ip", "netns", "exec", "sw0", "timeout", "3", "tcpdump", "-nn",
                       "-i", "br0", "udp"], capture_output=True, text=True).stdout[:2000])
-subprocess.run(["pkill", "-f", "relay_a.py"], capture_output=True)
 L.down(quiet=True)

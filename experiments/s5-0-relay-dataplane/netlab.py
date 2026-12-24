@@ -43,6 +43,11 @@ NETEM_MS = 10
 CLK_TCK = os.sysconf("SC_CLK_TCK")
 
 STATE = os.path.join(HERE, ".labstate.json")
+PIDFILE = os.path.join(HERE, ".lab_pids")
+# G5 (gate acceptance): no process-name kills (pkill/killall). Lab pids are
+# recorded by spawn() into PIDFILE and reaped by PID below; the cmdline
+# marker check guards against killing a recycled pid that is no longer ours.
+LAB_CMD_MARKERS = ("s5-0-relay-dataplane/", "ping -q -i 1 10.77.0.")
 
 
 def sh(*cmd, ns=None, check=True, capture=False):
@@ -81,12 +86,12 @@ def build():
 
 
 def down(quiet=False):
-    subprocess.run(["pkill", "-9", "-f", "s5-0-relay-dataplane/(relay_|shim_|punch_)"],
-                   capture_output=True)
-    # self-directed dummy-lane pings (10.77.0.9x) and unroutable MTU probes
-    # (10.77.0.10x) never get ICMP replies, so they outlive their scenario:
-    # sweep them or they accumulate across runs (harness bug #2).
-    subprocess.run(["pkill", "-9", "-f", "ping -q -i 1 10\\.77\\.0\\."], capture_output=True)
+    # G5: PID-tracked reap (see reap()) instead of the old path-pattern
+    # pkill sweeps for relay/shim/punch processes and the self-directed
+    # dummy-lane pings (10.77.0.9x) / unroutable MTU probes (10.77.0.10x)
+    # that never get ICMP replies and used to accumulate across runs
+    # (harness bug #2).
+    reap()
     for ns in ALL_NS:
         subprocess.run(["ip", "netns", "del", ns], capture_output=True)
     if os.path.exists(STATE):
@@ -134,6 +139,10 @@ def spawn(cmd, ns=None):
     argv = ["ip", "netns", "exec", ns, *cmd] if ns else cmd
     p = subprocess.Popen(argv, preexec_fn=os.setsid,
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    # PID-tracked cleanup (G5): record every lab child so a crashed run's
+    # stragglers can be reaped BY PID on the next build()/down().
+    with open(PIDFILE, "a") as pf:
+        pf.write(f"{p.pid}\n")
     return p.pid
 
 
@@ -143,6 +152,38 @@ def kill_pids(pids):
             os.killpg(os.getpgid(pid), signal.SIGKILL)
         except (ProcessLookupError, PermissionError):
             pass
+
+
+def reap():
+    """Kill lab processes recorded by spawn() (this or a previous run).
+
+    Replaces the old path-pattern pkill sweeps: each pid from the pidfile
+    is verified against /proc/<pid>/cmdline before its process group is
+    killed, so a recycled pid that no longer runs a lab command is left
+    alone.
+    """
+    if not os.path.exists(PIDFILE):
+        return
+    pids = []
+    with open(PIDFILE) as pf:
+        for line in pf:
+            try:
+                pid = int(line)
+            except ValueError:
+                continue
+            try:
+                with open(f"/proc/{pid}/cmdline", "rb") as cl:
+                    cmd = cl.read().replace(b"\0", b" ").decode("utf-8",
+                                                               "replace")
+            except OSError:
+                continue  # dead already
+            if any(m in cmd for m in LAB_CMD_MARKERS):
+                pids.append(pid)
+    kill_pids(pids)
+    try:
+        os.remove(PIDFILE)
+    except FileNotFoundError:
+        pass
 
 
 def cpu_ticks(pid):

@@ -53,5 +53,4 @@ print(subprocess.run(["ip", "netns", "exec", "relay", "timeout", "3", "tcpdump",
                      capture_output=True, text=True).stdout[:2500])
 print("== ping n1->n3:", L.sh("ping", "-c", "3", "-W", "1", L.OL["n3"], ns="n1",
                               capture=True, check=False).splitlines()[-2:])
-subprocess.run(["pkill", "-f", "relay_a.py"], capture_output=True)
 L.down(quiet=True)

@@ -25,7 +25,7 @@ else:
     os.chmod(kf, 0o600)
 
 if step == "phase1":
-    subprocess.run(["pkill", "-f", "relay_a.py"], capture_output=True)
+    L.reap()  # PID-tracked straggler cleanup (G5)
     p = L.spawn([L.PY, f"{L.HERE}/relay_a.py", "--base", "40000", "--slots", "3",
                  "--stats", "5"], ns="relay")
     print("relay pid", p)

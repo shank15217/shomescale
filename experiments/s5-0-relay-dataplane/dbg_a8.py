@@ -27,8 +27,7 @@ for n, i in nl.NODES.items():
     nl.wg_conf(n, keys[n].priv,
                [(keys[n].dpub, f"10.77.0.{90+i}/32",
                  f"{nl.RELAY_UL}:{nl.LANE_BASE + i}")])
-    subprocess.Popen(["ip", "netns", "exec", n, "ping", "-q", "-i", "1",
-                      f"10.77.0.{90+i}"], preexec_fn=os.setsid)
+    nl.spawn(["ping", "-q", "-i", "1", f"10.77.0.{90+i}"], ns=n)  # pid-tracked
 time.sleep(4)
 print("== routes/src ==")
 for n, i in nl.NODES.items():
@@ -45,7 +44,7 @@ os.killpg(os.getpgid(td.pid), 2)
 out, _ = td.communicate(timeout=5)
 print(out)
 os.killpg(os.getpgid(relay_pid), 9)
-subprocess.run(["pkill", "-9", "-f", "ping -q -i 1 10\\.77\\.0\\."], capture_output=True)
+nl.reap()  # PID-tracked ping/relay straggler sweep (G5)
 for n in nl.NODES:
     nl.wg_down(n)
 print("done")
