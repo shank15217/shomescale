@@ -73,6 +73,19 @@ HEALTH_CODES: Dict[str, Dict[str, str]] = {
         "severity": "error",
         "title": "Persisting local state failed",
     },
+    # --- R6.10a: coordinator-surface codes ---------------------------------
+    "audit_chain_invalid": {
+        "severity": "error",
+        "title": "Audit hash chain failed verification",
+    },
+    "writer_standby": {
+        "severity": "info",
+        "title": "Coordinator is standby (does not hold the writer lease)",
+    },
+    "key_expiry_soon": {
+        "severity": "warning",
+        "title": "A node key expires within 24 hours",
+    },
 }
 
 SEVERITIES = ("info", "warning", "error")

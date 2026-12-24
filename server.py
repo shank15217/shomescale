@@ -2038,26 +2038,33 @@ def start_server(host, port, bg, log_file, pid_file, peers_file, web_port, dns_p
         threading.Thread(target=dns.run, daemon=True).start()
 
     if metrics_port > 0:
-        # P7: /metrics scrape surface. The bind guard inside refuses every
-        # address outside loopback + the CGNAT reserved range (G4) — there
-        # is no flag to override it. Gauges refresh per scrape.
+        # P7 + R6.10a: /metrics scrape surface. The bind guard inside
+        # refuses every address outside loopback + the CGNAT reserved
+        # range (G4) — there is no flag to override it. Gauges refresh
+        # per scrape; the coordinator service adds the server-side
+        # families and restart-safe scrape semantics (fresh -> last-known
+        # + staleness marker -> 503-while-starting; never a hang).
+        import shomescale_coord_metrics
         import shomescale_health
         import shomescale_metrics
         server_metrics = shomescale_metrics.get_default_registry()
         server_health = shomescale_health.HealthRegistry()
+        coord_service = shomescale_coord_metrics.CoordinatorMetricsService(
+            server_metrics, api.get_store, health=server_health,
+            audit=audit)
+        coord_service.start_verifier()  # daemon; audit verify off the
+        # scrape path so a slow full-chain hash walk can never stall one.
 
         def _server_collector(registry):
-            srv_store = api.get_store()
-            if srv_store is not None:
-                server_health.clear_code("store_unavailable")
-                shomescale_metrics.collect_server_gauges(registry, srv_store)
-            else:
-                server_health.add("store_unavailable")
-            server_health.publish_to(registry)
+            # kept for parity with the P7 collector contract: the
+            # CoordinatorMetricsHTTPServer path calls service.scrape()
+            # which already refreshes; this lambda exists only if a plain
+            # MetricsHTTPServer is ever swapped back in by tests.
+            coord_service.collect()
 
-        shomescale_metrics.MetricsHTTPServer(
-            server_metrics, host=metrics_bind, port=metrics_port,
-            collector=_server_collector).serve_in_thread()
+        shomescale_coord_metrics.CoordinatorMetricsHTTPServer(
+            coord_service, host=metrics_bind,
+            port=metrics_port).serve_in_thread()
 
     # P5 /api/v1: the HTTP route group of the SAME TLS listener. It is not
     # a second listener and has no separate port — connection_worker routes

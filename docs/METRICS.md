@@ -121,6 +121,73 @@ WireGuard-style 44-char base64 private keys, and any exact value
 registered with `shomescale_logging.register_secret(...)`. The fixture
 corpus sweep in `TestLogging` asserts none of them reach disk.
 
+## R6.10a — coordinator families (`shomescale_coord_*`) + health object
+
+Server-side families served by the **coordination server** metrics
+listener (`server.py start --metrics-port N`, same G4 bind rule, plus a
+`GET /healthz` JSON view of the health object). Implemented in
+`shomescale_coord_metrics.py` on the P7 registry, bind guard and
+exposition rules.
+
+**Name stability is a contract:** the set below is pinned by
+`tests/test_coord_metrics_r610a.py::test_stable_name_set_pinned`. Add
+families freely; renaming or removing one is breaking.
+
+| family | type | labels | meaning |
+|---|---|---|---|
+| `shomescale_coord_netmap_nodes` | gauge | — | active nodes served in the netmap (not revoked, not pending) |
+| `shomescale_coord_known_nodes` | gauge | — | all known nodes incl. pending (excl. revoked) |
+| `shomescale_coord_connected_nodes` | gauge | — | active nodes marked online by liveness |
+| `shomescale_coord_key_earliest_expiry_seconds` | gauge | — | seconds until the earliest active-node key expiry (negative = past); no sample when no key carries an expiry |
+| `shomescale_coord_keys_expiring` | gauge | `window` | active nodes whose key expires within the window |
+| `shomescale_coord_pending_registrations` | gauge | — | nodes waiting for device approval (registration queue depth) |
+| `shomescale_coord_pending_route_approvals` | gauge | — | advertised subnet routes awaiting approval |
+| `shomescale_coord_lease_allocations` | gauge | `kind` | leases in use: `ip_address` (mesh IP allocations held) / `writer_ha` (S6b writer lease, 1 while held; only sampled when a lease is wired) |
+| `shomescale_coord_audit_chain_length` | gauge | — | audit hash-chain head sequence (events appended) |
+| `shomescale_coord_audit_chain_valid` | gauge | — | 1 = last verify passed, 0 = problems; no sample before first verify |
+| `shomescale_coord_audit_last_verify_timestamp` | gauge | — | unix seconds of last verify (0 = never) |
+| `shomescale_coord_health_messages` | gauge | `type` | coordinator health messages by code (closed `HEALTH_CODES`; codes this service can emit are zero-rendered) |
+| `shomescale_coord_scrape_stale` | gauge | — | 1 = last-known data served (store unreachable at scrape time) |
+| `shomescale_coord_scrape_age_seconds` | gauge | — | age of the values served by this scrape |
+| `shomescale_coord_scrapes_total` | counter | `result` | scrapes served: `fresh` \| `stale` \| `starting` |
+
+Closed label sets (enforced in code): `window` = `24h` | `7d` | `30d`;
+`kind` = `ip_address` | `writer_ha`; `result` = `fresh` | `stale` |
+`starting`. Coordinator health codes used: `store_unavailable`,
+`audit_chain_invalid`, `writer_standby`, `key_expiry_soon` (plus any
+registered code the server reports).
+
+### Scrape semantics during restart (acceptance: never errors, never hangs)
+
+A Prometheus scrape of the coordinator `/metrics` follows exactly three
+outcomes (`shomescale_coord_metrics.CoordinatorMetricsService.scrape`):
+
+1. **fresh** — store readable: `200`, current values, `scrape_stale 0`.
+2. **last-known** — the store became unreadable (restart, store
+   failover) **after** at least one fresh scrape: `200` with the last
+   known values plus `shomescale_coord_scrape_stale 1` and
+   `shomescale_coord_scrape_age_seconds`. Dashboards should alert on
+   `scrape_stale == 1`, not on missing data.
+3. **starting** — no fresh scrape has ever completed (cold start):
+   `503` with `Retry-After: 5`. The endpoint answers immediately in all
+   cases: collection is dict/file reads, every fault is caught, and the
+   expensive audit-chain verify runs on a background daemon thread
+   (`start_verifier`) — a scrape only reads the cached verdict, so a
+   slow or broken verify can never stall or hang a scrape.
+
+### Honesty notes
+
+* `connected_nodes` reflects the store's liveness flag (heartbeat
+  freshness), not an independent probe.
+* `key_earliest_expiry_seconds` is computed at scrape time from stored
+  `key_expires_at`; a key that expires between scrapes is caught by the
+  next scrape (staleness window = scrape interval).
+* `audit_chain_*` never triggers verification inline (see above);
+  `audit_chain_valid` can lag reality by up to `verify_interval`
+  (default 300 s).
+* `writer_ha` is sampled only when the deployment runs the S6b writer
+  lease; plain single-writer servers show no `writer_ha` sample.
+
 ## Out of scope (P7 card)
 
 Flow accounting (P8, `t_45b8bd65`), metric ingestion/alerting

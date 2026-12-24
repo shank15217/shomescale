@@ -85,13 +85,74 @@ FAMILIES: Dict[str, Tuple[str, str, Tuple[str, ...]]] = {
         "gauge", "Health messages currently reported, by type.", ("type",)),
     "shomescaled_peer_connections": (
         "gauge", "Peer connections by state.", ("state",)),
+    # --- R6.10a: coordinator (server-side) families -------------------------
+    # Names are STABLE contract (docs/METRICS.md); adding one is fine,
+    # renaming or removing one is a breaking change.
+    "shomescale_coord_netmap_nodes": (
+        "gauge", "Active nodes served in the netmap "
+        "(not revoked, not pending approval).", ()),
+    "shomescale_coord_known_nodes": (
+        "gauge", "All known nodes, including pending-approval "
+        "(excludes revoked).", ()),
+    "shomescale_coord_connected_nodes": (
+        "gauge", "Active nodes marked online by liveness.", ()),
+    "shomescale_coord_key_earliest_expiry_seconds": (
+        "gauge", "Seconds until the earliest key expiry among active "
+        "nodes (negative = already past); no sample when no key carries "
+        "an expiry.", ()),
+    "shomescale_coord_keys_expiring": (
+        "gauge", "Active nodes whose node key expires within the window.",
+        ("window",)),
+    "shomescale_coord_pending_registrations": (
+        "gauge", "Nodes waiting for device approval (registration queue).",
+        ()),
+    "shomescale_coord_pending_route_approvals": (
+        "gauge", "Advertised subnet routes awaiting approval.", ()),
+    "shomescale_coord_lease_allocations": (
+        "gauge", "Lease allocations in use, by kind.", ("kind",)),
+    "shomescale_coord_audit_chain_length": (
+        "gauge", "Audit hash-chain head sequence (events appended).", ()),
+    "shomescale_coord_audit_chain_valid": (
+        "gauge", "1 if the last audit-chain verify passed, 0 if it found "
+        "problems; no sample before the first verify.", ()),
+    "shomescale_coord_audit_last_verify_timestamp": (
+        "gauge", "Unix seconds of the last audit-chain verify "
+        "(0 = never).", ()),
+    "shomescale_coord_health_messages": (
+        "gauge", "Coordinator health messages currently reported, by "
+        "type.", ("type",)),
+    "shomescale_coord_scrape_stale": (
+        "gauge", "1 = this scrape is last-known data (store unreachable "
+        "at scrape time); 0 = fresh.", ()),
+    "shomescale_coord_scrape_age_seconds": (
+        "gauge", "Age in seconds of the values served by this scrape.",
+        ()),
+    "shomescale_coord_scrapes_total": (
+        "counter", "Scrapes served, by outcome.", ("result",)),
 }
+
+# Key-expiry horizon windows (R6.10a). Closed so dashboards cannot invent
+# drifted windows; the seconds are fixed constants.
+EXPIRY_WINDOWS: Dict[str, int] = {
+    "24h": 24 * 3600,
+    "7d": 7 * 86400,
+    "30d": 30 * 86400,
+}
+
+# Lease kinds (R6.10a): mesh IP allocations vs the S6b writer lease.
+LEASE_KINDS = ("ip_address", "writer_ha")
+
+# Scrape outcomes (R6.10a scrape semantics).
+SCRAPE_RESULTS = ("fresh", "stale", "starting")
 
 # label name -> closed value set (None = documented but open)
 _CLOSED_LABEL_VALUES = {
     "path": PATHS,
     "reason": DROP_REASONS,
     "state": PEER_STATES,
+    "window": tuple(EXPIRY_WINDOWS),
+    "kind": LEASE_KINDS,
+    "result": SCRAPE_RESULTS,
 }
 
 
