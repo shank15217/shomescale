@@ -126,7 +126,11 @@ class Lab:
     def ssh_revoke(self, device=None, serial=None):
         req = {"device": device, "serial": serial}
         ctx = {}
-        resp = server_mod._dispatch_admin("ssh_revoke", req, self.store, ctx)
+        # merged _dispatch_admin signature: (action, req, store,
+        # admin_rec=None, ctx=None) — ctx is the 5th parameter now
+        # (R2.4 admin_rec took the 4th slot on the train side).
+        resp = server_mod._dispatch_admin("ssh_revoke", req, self.store,
+                                          None, ctx)
         # handle_client audits admin CONFIG actions after dispatch via
         # _audit_admin_action (actor = the admin-HMAC-verified record).
         server_mod._audit_admin_action(

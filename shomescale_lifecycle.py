@@ -54,7 +54,13 @@ EXTEND_DEFAULT_MINUTES = 30
 # cut off mid-rotation.
 CLOCK_SKEW_TOLERANCE_SECONDS = 300
 
-AUDIT_FILE = "audit.jsonl"
+# MERGE-GAP (R2.5 lifecycle x R2.7 chain): the lifecycle trail is a RAW
+# event stream (no seq/hash) and must NOT share a file with the R2.7
+# hash-chain audit log — AuditLog.head() would read non-chain tail lines
+# and refuse appends. The chain owns audit.jsonl; lifecycle lives in its
+# own sidecar (same rule as the PolicyManager's policy-events.jsonl).
+# Routing these events INTO the chain is the integrator follow-up.
+AUDIT_FILE = "lifecycle-events.jsonl"
 
 # Required lifecycle events (card t_2e23ad0f item 5).
 EVENT_EXPIRED = "node_key_expired"

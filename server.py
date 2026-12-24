@@ -124,6 +124,39 @@ ROUTE_TABLE = {
     # R5.1 admin revocation -> unsigned monotonic KRL republish
     "ssh_revoke": {"class": CONFIG, "audit": "ssh_krl_published",
                    "actor": "admin"},
+    # R2.4 enrollment plane (admin; actor = verified credential record,
+    # emitted generically by _audit_admin_action).
+    "keys_create": {"class": CONFIG, "audit": "auth_key_created",
+                    "actor": "admin"},
+    "keys_list": {"class": READ, "audit": None,
+                  "reason": "capabilities read; secrets never stored "
+                            "or returned"},
+    "keys_revoke": {"class": CONFIG, "audit": "auth_key_revoked",
+                    "actor": "admin"},
+    "approve": {"class": CONFIG, "audit": "device_approved",
+                "actor": "admin"},
+    "unapprove": {"class": CONFIG, "audit": "device_unapproved",
+                  "actor": "admin"},
+    "pending_list": {"class": READ, "audit": None},
+    "set_approval": {"class": CONFIG, "audit": "approval_mode_changed",
+                     "actor": "admin"},
+    # R2.5 key lifecycle admin actions (generic admin emitter)
+    "extend_key": {"class": CONFIG, "audit": "key_extended",
+                   "actor": "admin"},
+    "set_expiry": {"class": CONFIG, "audit": "key_expiry_changed",
+                   "actor": "admin"},
+    # R2.4/R2.6 peer-side state changes (peer-authenticated; the emitting
+    # call site is the owning path, actor = verified uuid — same pattern
+    # as `rotate`). The R2.6 relay actions mutate tailnet lock state even
+    # though the coordinator only stores opaque bytes.
+    "logout": {"class": CONFIG, "audit": "device_logged_out"},
+    # R2.6 lock relay: publish = state change, since-read = public chain
+    # material like get_ca.
+    "lock_aum_publish": {"class": CONFIG, "audit": "lock_aum_published"},
+    "lock_aum_since": {"class": READ, "audit": None,
+                       "reason": "public chain material; no state change"},
+    "nodekey_sig_publish": {"class": CONFIG,
+                            "audit": "nodekey_sig_published"},
 }
 
 
@@ -452,7 +485,7 @@ class ApiFront:
 # ---------------------------------------------------------------------------
 
 def handle_client(conn, addr, api_or_store, admins=None, limiter=None,
-                  observer_token=None, plaintext=False, audit=None):
+                  observer_token=None, audit=None, plaintext=False):
     # Back-compat: callers (and older tests) may pass a raw store object.
     api = (api_or_store if isinstance(api_or_store, ApiFront)
            else ApiFront(store=api_or_store))
