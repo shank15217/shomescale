@@ -55,7 +55,15 @@ ADMIN_ONLY = ("rotate_keys", "reload_acls", "get_status", "revoke", "unrevoke",
               # R5.1 SSH cert revocation (gated keys:revoke)
               "ssh_revoke",
               # P2/P3 DNS policy plane (admin-gated)
-              "get_dns_policy", "set_dns_policy", "get_dns_audit")
+              "get_dns_policy", "set_dns_policy", "get_dns_audit",
+              # P5 (/api/v1 credential plane): nine ADMIN_ACTIONS gated on
+              # api:admin in shomescale_auth.ADMIN_ACTIONS. Declared here so
+              # the enumeration pin stays exact and every denial sweep
+              # below covers them too.
+              "api_token_create", "api_token_list", "api_token_revoke",
+              "oauth_client_create", "oauth_client_list",
+              "oauth_client_revoke",
+              "webhook_add", "webhook_list", "webhook_remove")
 ALL_PRIVILEGED = PEER_GATED + ADMIN_ONLY
 
 

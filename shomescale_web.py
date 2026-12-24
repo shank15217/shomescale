@@ -1,31 +1,48 @@
-"""shomescale web dashboard - serves HTML + JSON API.
+"""shomescale admin console (P6): authenticated, audited, /api/v1-only.
 
 Security model (see docs/dashboard-security.md):
-  * Binds 127.0.0.1 by default. Binding a non-loopback address requires
-    allow_public=True *and* a token (token auth is then mandatory).
-  * Token auth: "Authorization: Bearer <token>" for API clients, or
-    GET /login?token=<token> to obtain an HttpOnly/SameSite=Strict session
-    cookie for browsers.
-  * TLS is terminated at a documented reverse-proxy boundary; the app
-    itself serves plain HTTP only.
-  * All responses carry CSP / nosniff / anti-framing / no-store headers.
-  * The page renders dynamic peer/ACL data exclusively via DOM APIs and
-    textContent -- there is no innerHTML sink, so peer names cannot inject
-    markup (stored XSS).
+  * Auth is ALWAYS required. There is no auth-disabled mode any more:
+    every route except /login and the two static assets the login page
+    needs (/login.js, /style.css) returns 401 (or 302 -> /login for
+    browser navigations). Anonymous requests never see data.
+  * The console is a pure /api/v1 CLIENT. The legacy private read
+    endpoints (/api/status, /api/topology) are gone; the console proxies
+    /api/v1/* in-process through shomescale_api.dispatch_request, so it
+    rides the SAME router, scopes, redaction and audit chain as any API
+    token. There is deliberately no private mutation path.
+  * The console session principal holds every scope EXCEPT
+    ``devices:keys`` — WireGuard pubkey material never enters the default
+    console payload.
+  * Host-header allowlist + rebinding defence on EVERY served path:
+    a request whose Host is not the bind address (with the bind port) or
+    an explicitly allowed name is rejected before routing — that is the
+    DNS-rebinding defence (R3 §4.7, §8 R-d). Absolute-form request
+    targets ("GET http://evil/") are rejected too, cookie-authenticated
+    mutations must carry X-Shomescale-Console, and there is no CORS.
+  * TLS: native TLS is provided when a cert/key pair is supplied, and a
+    non-loopback bind WITHOUT TLS is refused at startup. Loopback HTTP
+    is allowed for local use and reverse-proxy deployments (the proxy
+    terminates TLS and forwards to loopback with the public Host in the
+    allowlist).
+  * All responses carry CSP / nosniff / anti-framing / no-store headers;
+    every dynamic value renders via textContent (no innerHTML sink).
 """
 
 import hashlib
 import hmac
+import ipaddress
 import json
 import logging
 import os
 import secrets
+import ssl
 import time
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, urlsplit
 
 import shared
+import shomescale_api as api
 import shomescale_auth as auth
 import shomescale_audit as audit_mod
 
@@ -46,6 +63,20 @@ LOGIN_WINDOW_SECONDS = 300
 # shell history / argv.
 TOKEN_ENV_VAR = shared.WEB_TOKEN_ENV_VAR
 
+# The console session principal: everything the operator actions in the
+# console need, and NOT devices:keys (pubkey stays out of every payload
+# that reaches a browser).
+CONSOLE_SCOPES = frozenset(api.ALL_SCOPES) - {api.KEYS_SCOPE}
+
+# Paths served WITHOUT auth (static login assets only — they contain no
+# data, only markup).
+PUBLIC_PATHS = frozenset({"/login", "/login.js", "/style.css"})
+
+# CSRF belt for cookie-authenticated mutations: cross-origin fetch cannot
+# set custom headers without a CORS preflight, and we never answer
+# OPTIONS.
+CONSOLE_HEADER = "X-Shomescale-Console"
+
 SECURITY_HEADERS = {
     # No inline script/style: assets are separate files loaded from origin only.
     "Content-Security-Policy": (
@@ -59,211 +90,92 @@ SECURITY_HEADERS = {
     "Cache-Control": "no-store",
 }
 
-DASHBOARD_HTML = """<!DOCTYPE html>
-<html lang="en"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>shomescale</title>
-<link rel="stylesheet" href="/style.css">
-<script src="/app.js" defer></script>
-</head><body>
-<div class="header"><h1>shomescale</h1><p>WireGuard Mesh VPN &mdash; auto-refreshes every 3s</p></div>
-<div id="loading" class="center-note">Loading...</div>
-<div id="content" class="hidden">
-<div class="stats">
-<div class="stat-card total"><div class="label">Total Peers</div><div class="value" id="totalPeers">&mdash;</div></div>
-<div class="stat-card online"><div class="label">Online</div><div class="value" id="onlinePeers">&mdash;</div></div>
-<div class="stat-card offline"><div class="label">Offline</div><div class="value" id="offlinePeers">&mdash;</div></div>
-<div class="stat-card uptime"><div class="label">Uptime</div><div class="value" id="uptime">&mdash;</div></div>
-<div class="stat-card rules"><div class="label">Isolations</div><div class="value" id="ruleCount">&mdash;</div></div>
-</div>
-<div class="tabs">
-<button class="tab-btn active" data-tab="peers" type="button">Peer List</button>
-<button class="tab-btn" data-tab="graph" type="button">ACL Topology</button>
-<button class="tab-btn" data-tab="acls" type="button">ACL Groups</button>
-<button class="tab-btn" data-tab="audit" type="button">Audit</button>
-</div>
-<div id="tab-peers" class="tab-panel active">
-<table><thead><tr><th>Status</th><th>Name</th><th>UUID</th><th>IP</th><th>Endpoint</th><th>Last Hello</th></tr></thead><tbody id="peerTable"></tbody></table>
-</div>
-<div id="tab-graph" class="tab-panel">
-<div class="legend">
-<div class="legend-item"><div class="legend-line allowed"></div> Allowed WG tunnel (both directions)</div>
-<div class="legend-item"><div class="legend-line blocked"></div> Blocked by ACL (symmetric)</div>
-</div>
-<div id="graph-container"><svg id="graphSvg"></svg></div>
-</div>
-<div id="tab-acls" class="tab-panel">
-<div id="aclContent"></div>
-</div>
-<div id="tab-audit" class="tab-panel">
-<div id="auditChain" class="chain-note"></div>
-<table><thead><tr><th>Time</th><th>Actor</th><th>Action</th><th>Target</th><th>Details</th></tr></thead><tbody id="auditTable"></tbody></table>
-<div id="auditDiffs"></div>
-</div>
-</div>
-<div class="footer">shomescale &middot; WireGuard Mesh VPN</div>
-</body></html>"""
 
-DASHBOARD_CSS = """:root{--bg:#0d1117;--card:#161b22;--border:#30363d;--text:#c9d1d9;--muted:#8b949e;--green:#238636;--red:#da3633;--accent:#58a6ff;--gold:#d29922}
-*{box-sizing:border-box;margin:0;padding:0}
-body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;background:var(--bg);color:var(--text);padding:20px}
-.hidden{display:none}
-.center-note{text-align:center;padding:40px;color:#8b949e}
-.header{text-align:center;padding:30px 0 10px}
-.header h1{font-size:2.4em;color:var(--accent);margin-bottom:4px}
-.header p{color:var(--muted)}
-.stats{display:flex;gap:16px;justify-content:center;flex-wrap:wrap;margin:20px 0}
-.stat-card{background:var(--card);border:1px solid var(--border);border-radius:12px;padding:16px 28px;text-align:center;min-width:140px}
-.stat-card .value{font-size:2em;font-weight:bold;margin:4px 0}
-.stat-card .label{color:var(--muted);font-size:.85em}
-.stat-card.online .value{color:var(--green)}
-.stat-card.offline .value{color:var(--red)}
-.stat-card.total .value{color:var(--accent)}
-.stat-card.uptime .value{color:var(--muted);font-size:1.4em}
-.stat-card.rules .value{color:var(--gold)}
-table{width:100%;border-collapse:collapse;margin-top:10px;background:var(--card);border-radius:12px;overflow:hidden}
-th,td{padding:10px 14px;text-align:left;border-bottom:1px solid var(--border)}
-th{background:#1c2128;color:var(--muted);font-weight:600;font-size:.85em;text-transform:uppercase}
-tr:hover{background:#1c2128}
-.status-dot{display:inline-block;width:10px;height:10px;border-radius:50%;margin-right:6px;vertical-align:middle}
-.status-dot.online{background:var(--green)}
-.status-dot.offline{background:var(--red)}
-.mono{font-family:'SF Mono',Consolas,monospace;font-size:.9em}
-.mono-sm{font-family:'SF Mono',Consolas,monospace;font-size:.85em}
-.mono-xs{font-family:'SF Mono',Consolas,monospace;font-size:.75em;color:#8b949e}
-.ago{color:var(--muted);font-size:.85em}
-.muted{color:var(--muted)}
-.footer{text-align:center;margin-top:20px;color:var(--muted);font-size:.8em}
-.tabs{display:flex;gap:4px;justify-content:center;margin:10px 0}
-.tab-btn{background:var(--card);color:var(--muted);border:1px solid var(--border);border-radius:8px;padding:8px 20px;cursor:pointer;font-size:.95em}
-.tab-btn.active{background:var(--accent);color:#fff;border-color:var(--accent)}
-.tab-panel{display:none}
-.tab-panel.active{display:block}
-#graph-container{width:100%;overflow:auto;background:var(--card);border-radius:12px;border:1px solid var(--border);display:flex;justify-content:center;padding:20px}
-#graph-container svg text{font-family:'SF Mono',Consolas,monospace;font-size:11px}
-#graph-container svg{max-width:100%}
-.legend{display:flex;gap:20px;justify-content:center;padding:10px 0;font-size:.85em;color:var(--muted)}
-.legend-item{display:flex;align-items:center;gap:6px}
-.legend-line{width:24px;height:2px}
-.legend-line.allowed{background:var(--green);height:3px}
-.legend-line.blocked{background:var(--red);height:2px;border-top:2px dashed var(--red)}
-.acl-group{display:inline-flex;align-items:center;gap:6px;margin-bottom:8px}
-.acl-members{display:flex;flex-wrap:wrap;gap:4px}
-.acl-chip{background:var(--border);border-radius:6px;padding:2px 8px;font-size:12px;color:var(--accent)}
-.acl-chip.active{background:#1f6feb;color:#fff}
-.acl-chip.dim{opacity:.3}
-.acl-divider{text-align:center;margin:8px 0;font-size:1.5em;color:var(--red)}
-.acl-rule-header{color:var(--muted);font-size:.85em;margin-bottom:6px;text-transform:uppercase;letter-spacing:1px}
-.iso-card{border:1px solid var(--border);border-radius:8px;padding:12px;margin:8px 0;background:var(--card)}
-.iso-row{display:flex;flex-wrap:wrap;align-items:center;gap:12px}
-.iso-side-label{font-size:12px;color:var(--muted);margin-bottom:4px}
-.chain-note{margin:8px 0;padding:10px 14px;border-radius:8px;border:1px solid var(--border);background:var(--card)}
-.chain-ok{color:var(--green)}
-.chain-bad{color:var(--red);font-weight:bold}
-.diff-card{border:1px solid var(--border);border-radius:8px;padding:12px;margin:8px 0;background:var(--card)}
-.diff-pre{font-family:'SF Mono',Consolas,monospace;font-size:.8em;white-space:pre-wrap;word-break:break-all;background:#0d1117;border-radius:6px;padding:10px;margin:6px 0;overflow:auto;max-height:320px}
-.dline-add{color:var(--green)}
-.dline-del{color:var(--red)}
-.dline-hunk{color:var(--gold)}
-.audit-seq{color:var(--muted);font-size:.8em}
-"""
+# ---------------------------------------------------------------------------
+# Host allowlist / rebinding defence
+# ---------------------------------------------------------------------------
 
-# NOTE: this file is served with CSP `script-src 'self'` and must never use
-# innerHTML (or any other HTML sink). All dynamic values go through
-# textContent / setAttribute so peer-controlled strings cannot execute.
-DASHBOARD_JS = """"use strict";
-function fmtU(s){if(!s||s<0)return'--';var d=Math.floor(s/86400),h=Math.floor(s%86400/3600),m=Math.floor(s%3600/60);if(d>0)return d+'d '+h+'h '+m+'m';if(h>0)return h+'h '+m+'m';return m+'m'}
-function ago(t){if(!t)return'--';var d=Math.round(Date.now()/1000-t);if(d<5)return'just now';if(d<60)return d+'s ago';if(d<3600)return Math.floor(d/60)+'m ago';return Math.floor(d/3600)+'h ago'}
-function pluralN(n,label){return n+' '+(n===1?label:label+'s')}
-function el(tag,cls,text){var e=document.createElement(tag);if(cls)e.className=cls;if(text!==undefined&&text!==null)e.textContent=String(text);return e}
-function showTab(n){document.querySelectorAll('.tab-panel').forEach(function(e){e.classList.remove('active')});document.querySelectorAll('.tab-btn').forEach(function(e){e.classList.remove('active')});var panel=document.getElementById('tab-'+n);if(panel)panel.classList.add('active');var btn=document.querySelector('.tab-btn[data-tab="'+n+'"]');if(btn)btn.classList.add('active')}
-function addPeerRow(tb,p){var tr=document.createElement('tr');var tdS=document.createElement('td');var dot=el('span','status-dot '+(p.online?'online':'offline'));tdS.appendChild(dot);tdS.appendChild(document.createTextNode(p.online?'Online':'Offline'));tr.appendChild(tdS);
-var tdN=document.createElement('td');tdN.appendChild(el('strong',null,p.name));tr.appendChild(tdN);
-tr.appendChild(Object.assign(document.createElement('td'),{className:'mono-xs'})).appendChild(document.createTextNode(String(p.uuid||'').substring(0,8)));
-tr.appendChild(Object.assign(document.createElement('td'),{className:'mono'})).appendChild(document.createTextNode(p.internal_ip||''));
-tr.appendChild(Object.assign(document.createElement('td'),{className:'mono-sm'})).appendChild(document.createTextNode(p.endpoint||'N/A'));
-tr.appendChild(el('td','ago',ago(p.last_hello)));
-tb.appendChild(tr)}
-function renderAcls(rules,container){container.textContent='';if(!rules)return;var g=rules.groups||{};var isolations=rules.isolations||[];
-var groupNames=Object.keys(g).filter(function(k){return k!=='all'});
-if(groupNames.length===0&&isolations.length===0){container.appendChild(el('p','muted','No isolation rules \\u2014 full mesh allowed'));return}
-buildGroups(g,groupNames,container);
-for(var i=0;i<isolations.length;i++)buildIsolation(i+1,isolations[i],container)}
-function buildGroups(g,names,container){container.appendChild(el('div','acl-rule-header','Groups'));for(var n of names){var row=el('div','acl-group');row.appendChild(el('span','acl-chip active',n));var members=el('div','acl-members');for(var m of (g[n]||[]))members.appendChild(el('span','acl-chip',m));row.appendChild(members);container.appendChild(row)}
-if(Object.keys(g).length===0)container.appendChild(el('span','acl-chip dim','* (all peers)'))}
-function buildIsolation(idx,iso,container){var card=el('div','iso-card');card.appendChild(el('div','acl-rule-header','Isolation '+(idx<10?'0'+idx:idx)));
-var row=el('div','iso-row');
-var sideA=el('div');sideA.appendChild(el('div','iso-side-label',iso.group_a||'Group A'));var memA=el('div','acl-members');for(var a of (iso.members_a||[]))memA.appendChild(el('span','acl-chip active',a));sideA.appendChild(memA);row.appendChild(sideA);
-row.appendChild(el('div','acl-divider','\\u2A01'));
-var sideB=el('div');sideB.appendChild(el('div','iso-side-label',iso.group_b||'Group B'));var memB=el('div','acl-members');for(var b of (iso.members_b||[]))memB.appendChild(el('span','acl-chip active',b));sideB.appendChild(memB);row.appendChild(sideB);
-card.appendChild(row);container.appendChild(card)}
-function drawGraph(data,svg){var ns='http://www.w3.org/2000/svg';var nodes=data.nodes||[],edges=data.edges||[];var n=nodes.length;while(svg.firstChild)svg.removeChild(svg.firstChild);
-if(n<2){var t=document.createElementNS(ns,'text');t.setAttribute('x','50%');t.setAttribute('y','50%');t.setAttribute('text-anchor','middle');t.setAttribute('fill','#8b949e');t.textContent='Need 2+ peers for topology view';svg.appendChild(t);return}
-var r=140+Math.max(0,n-4)*30;var cx=r+60,cy=r+60;var W=2*cx,H=2*cy;svg.setAttribute('width',W);svg.setAttribute('height',H);svg.setAttribute('viewBox','0 0 '+W+' '+H);
-var pos={};var aStep=2*Math.PI/n;for(var i=0;i<n;i++){var a=i*aStep-Math.PI/2;pos[nodes[i]._k]=[cx+r*Math.cos(a),cy+r*Math.sin(a)]}
-for(var idx=0;idx<edges.length;idx++){var e=edges[idx];var f=pos[e.from],t2=pos[e.to];if(!f||!t2)continue;var dx=t2[0]-f[0],dy=t2[1]-f[1],len=Math.sqrt(dx*dx+dy*dy);if(len<1)len=1;var nx=dx/len,ny=dy/len;var x1=f[0]+nx*30,y1=f[1]+ny*30;var x2=t2[0]-nx*40,y2=t2[1]-ny*40;var color=e.allowed?'#238636':'#da3633';
-var line=document.createElementNS(ns,'line');line.setAttribute('x1',x1);line.setAttribute('y1',y1);line.setAttribute('x2',x2);line.setAttribute('y2',y2);line.setAttribute('stroke',color);line.setAttribute('stroke-width',e.allowed?'2':'1.5');line.setAttribute('opacity','0.6');if(!e.allowed)line.setAttribute('stroke-dasharray','4 4');svg.appendChild(line);
-if(e.allowed){var angle=Math.atan2(y2-f[1],x2-f[0]);var ax1=x2-8*Math.cos(angle-0.4),ay1=y2-8*Math.sin(angle-0.4);var ax2=x2-8*Math.cos(angle+0.4),ay2=y2-8*Math.sin(angle+0.4);var poly=document.createElementNS(ns,'polygon');poly.setAttribute('points',x2+','+y2+' '+ax1+','+ay1+' '+ax2+','+ay2);poly.setAttribute('fill',color);poly.setAttribute('opacity','0.6');svg.appendChild(poly)}}
-for(var i2=0;i2<n;i2++){var p=nodes[i2];var k=p._k;var x=pos[k][0],y=pos[k][1];var col=p.online?'#58a6ff':'#484f58';var circ=document.createElementNS(ns,'circle');circ.setAttribute('cx',x);circ.setAttribute('cy',y);circ.setAttribute('r',24);circ.setAttribute('fill',col);circ.setAttribute('stroke',p.online?'#1f6feb':'#30363d');circ.setAttribute('stroke-width','2');svg.appendChild(circ);
-var txt=document.createElementNS(ns,'text');txt.setAttribute('x',x);txt.setAttribute('y',y+4);txt.setAttribute('text-anchor','middle');txt.setAttribute('fill','#e6edf3');txt.setAttribute('font-size','9');txt.setAttribute('font-family','SF Mono,Consolas,monospace');txt.textContent=String(p.name||'').replace(/-wg$/,'').replace('pi-cluster','pi-');svg.appendChild(txt)}
-var info=document.createElementNS(ns,'text');info.setAttribute('x',cx);info.setAttribute('y',H-10);info.setAttribute('text-anchor','middle');info.setAttribute('fill','#8b949e');info.setAttribute('font-size','11');var al=edges.filter(function(ed){return ed.allowed}).length;var bl=edges.filter(function(ed){return !ed.allowed}).length;info.textContent='Edges: '+al+' allowed, '+bl+' blocked (symmetric)';svg.appendChild(info)}
-function auditLineCls(t){if(t.charAt(0)==='+')return'dline-add';if(t.charAt(0)==='-')return'dline-del';if(t.charAt(0)==='@')return'dline-hunk';return''}
-function addAuditRow(tb,ev){var tr=document.createElement('tr');
-tr.appendChild(el('td','mono-xs',String(ev.ts||'').replace('T',' ').substring(0,19)));
-var actor=ev.actor||{};tr.appendChild(el('td','mono-xs',(actor.type||'?')+' / '+String(actor.id||'').substring(0,12)));
-tr.appendChild(el('td',null,ev.action));
-var tgt=ev.target||{};tr.appendChild(el('td','mono-xs',(tgt.type||'?')+' / '+String(tgt.id||'').substring(0,12)));
-var det='';var d=ev.details;if(d&&typeof d==='object'){det=JSON.stringify(d)}else if(typeof d==='string'){det=d}
-if(ev.policy_version!==null&&ev.policy_version!==undefined)det=(det?det+' ':'')+'pv'+ev.policy_version;
-tr.appendChild(el('td','mono-xs',det));
-tb.appendChild(tr)}
-function renderDiffCard(ev,container){if(!ev||!ev.diff)return;
-var card=el('div','diff-card');
-card.appendChild(el('div','acl-rule-header','Policy diff — event '+(ev.seq||'')+' (verbatim before/after)'));
-var before=String(ev.diff.before||''),after=String(ev.diff.after||'');
-var bl=before.split('\n'),al=after.split('\n');
-card.appendChild(el('div','iso-side-label','BEFORE'));
-var preB=el('pre','diff-pre');container2=card;
-for(var i=0;i<bl.length;i++){var gone=i>=al.length||bl[i]!==al[i];var span=el('span',gone?'dline-del':'',bl[i]+'\n');preB.appendChild(span)}
-card.appendChild(preB);
-card.appendChild(el('div','iso-side-label','AFTER'));
-var preA=el('pre','diff-pre');
-for(var j=0;j<al.length;j++){var added=j>=bl.length||al[j]!==bl[j];var span2=el('span',added?'dline-add':'',al[j]+'\n');preA.appendChild(span2)}
-card.appendChild(preA);
-container.appendChild(card)}
-async function refreshAudit(){var chain=document.getElementById('auditChain');
-try{var vr=await fetch('/api/audit/verify',{credentials:'same-origin'});
-if(vr.status===404){chain.textContent='Audit log not available on this server';return}
-var vd=await vr.json();chain.textContent='';
-if(vd.ok){chain.appendChild(el('span','chain-ok','Audit chain VERIFIED — '+vd.head_seq+' events, head '+String(vd.head_hash||'').substring(0,12)+'\\u2026'))}
-else{chain.appendChild(el('span','chain-bad','AUDIT CHAIN BROKEN — '+(vd.problems||[]).join('; ')))}
-var ar=await fetch('/api/audit?limit=200',{credentials:'same-origin'});var ad=await ar.json();
-var tb=document.getElementById('auditTable');tb.textContent='';
-var evs=ad.events||[];
-for(var i=evs.length-1;i>=0;i--){addAuditRow(tb,evs[i])}
-if(!evs.length)tb.appendChild(el('tr')).appendChild(el('td','muted','No configuration changes recorded yet'));
-var diffs=document.getElementById('auditDiffs');diffs.textContent='';
-var shown=0;
-for(var k=evs.length-1;k>=0&&shown<10;k--){if(evs[k].diff){renderDiffCard(evs[k],diffs);shown++}}
-}catch(e){chain.textContent='Audit fetch failed'}}
-async function refresh(){try{var sr=await fetch('/api/status',{credentials:'same-origin'}),sd=await sr.json();var tr=await fetch('/api/topology',{credentials:'same-origin'}),td=await tr.json();document.getElementById('loading').classList.add('hidden');document.getElementById('content').classList.remove('hidden');document.getElementById('totalPeers').textContent=sd.total_peers;document.getElementById('onlinePeers').textContent=sd.online;document.getElementById('offlinePeers').textContent=sd.offline;document.getElementById('uptime').textContent=fmtU(sd.uptime);var rules=td.rules||{};document.getElementById('ruleCount').textContent=pluralN((rules.isolations||[]).length,'isolation');
-var tb=document.getElementById('peerTable');tb.textContent='';for(var p of sd.peers)addPeerRow(tb,p);
-drawGraph(td,document.getElementById('graphSvg'));
-renderAcls(td.rules,document.getElementById('aclContent'));
-refreshAudit();
-}catch(e){console.error('refresh failed',e);document.getElementById('loading').textContent='Connection lost. Retrying...'}}
-document.addEventListener('DOMContentLoaded',function(){document.querySelectorAll('.tab-btn').forEach(function(b){b.addEventListener('click',function(){showTab(b.getAttribute('data-tab'))})});refresh();setInterval(refresh,3000)});
-"""
+def split_host_port(value):
+    """Split a Host header into (hostname, port|None). Handles IPv6
+    literals. Returns (None, None) on any malformed input."""
+    if not value:
+        return None, None
+    h = value.strip()
+    port = None
+    if h.startswith("["):
+        host, sep, rest = h.partition("]")
+        if not sep:
+            return None, None
+        host = host[1:]
+        rest = rest.lstrip(":")
+        if rest:
+            if not rest.isdigit():
+                return None, None
+            port = int(rest)
+    else:
+        # Only treat a ':' as a port separator when the rest is numeric;
+        # a bare IPv6 host without brackets ('::1') contains colons.
+        host, sep, rest = h.rpartition(":")
+        if not sep or ":" in host:
+            host = h                 # no port part, or bare IPv6 literal
+        elif not rest.isdigit():
+            host = h.rstrip(":")     # e.g. 'foo:bar' — treat whole as host
+            if not host:
+                return None, None
+        else:
+            port = int(rest)
+    host = host.strip().lower().rstrip(".")
+    if not host:
+        return None, None
+    return host, port
+
+
+def is_loopback(host):
+    """True for addresses that only accept local connections."""
+    if host in ("127.0.0.1", "localhost", "::1") or host.startswith("127."):
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def make_allowed_hosts(bind_host, extra=None):
+    """Default allowlist: localhost, the bind address itself (when it is
+    a concrete address), plus any operator-supplied names."""
+    allowed = {"localhost"}
+    if bind_host and bind_host not in ("0.0.0.0", "::", ""):
+        allowed.add(bind_host.strip().lower().rstrip("."))
+    for name in (extra or []):
+        name = str(name).strip().lower().rstrip(".")
+        if name:
+            allowed.add(name)
+    return allowed
+
+
+def host_allowed(host_header, bound_host, bound_port, allowed_hosts):
+    """Rebinding defence: accept ONLY Host values the operator declared.
+
+    An allowlisted NAME matches on any port (a TLS-terminating proxy
+    forwards Host: mesh.example.com while we listen on 8443). The BIND
+    ADDRESS matches only with the bind port. Anything else — including
+    an attacker domain rebounded to 127.0.0.1 — is rejected."""
+    host, port = split_host_port(host_header)
+    if host is None:
+        return False
+    bound = (bound_host or "").strip().lower().rstrip(".")
+    if host == bound or (is_loopback(host) and is_loopback(bound)):
+        # The bind ADDRESS only matches with the bind port.
+        return port is None or port == bound_port
+    if host in allowed_hosts:
+        # A declared NAME matches on any port (reverse-proxy Host).
+        return True
+    return False
 
 
 # ---------------------------------------------------------------------------
 # Auth helpers
 # ---------------------------------------------------------------------------
-
-def is_loopback(host):
-    """True for addresses that only accept local connections."""
-    return host in ("127.0.0.1", "localhost", "::1") or host.startswith("127.")
-
 
 def _session_mac(token, expiry):
     return hmac.new(token.encode(), str(expiry).encode(),
@@ -303,12 +215,17 @@ def bearer_authorized(token, auth_header):
 # HTTP handler
 # ---------------------------------------------------------------------------
 
-class DashboardHandler(BaseHTTPRequestHandler):
+class ConsoleHandler(BaseHTTPRequestHandler):
     store = None
-    token = None          # None => auth disabled (loopback-only deployments)
-    login_limiter = None  # AuthRateLimiter for /login (set by make_server)
-    audit = None          # shomescale_audit.AuditLog or None (R2.7)
-    server_version = "shomescale"
+    token = None            # P6: ALWAYS set (make_server enforces)
+    login_limiter = None    # AuthRateLimiter for /login (set by make_server)
+    api_ctx = None          # shomescale_api.ApiContext (console proxy path)
+    audit = None            # shomescale_audit.AuditLog or None (R2.7)
+    allowed_hosts = frozenset({"localhost"})
+    bound_port = 0
+    tls_active = False
+    protocol_version = "HTTP/1.1"
+    server_version = "shomescale-console"
 
     # -- plumbing ----------------------------------------------------------
 
@@ -333,10 +250,10 @@ class DashboardHandler(BaseHTTPRequestHandler):
         self._send(code, json.dumps(data, indent=2), "application/json",
                    extra_headers)
 
-    def _send_html(self, code, html):
-        self._send(code, html, "text/html; charset=utf-8")
+    def _send_html(self, code, html, extra_headers=None):
+        self._send(code, html, "text/html; charset=utf-8", extra_headers)
 
-    def _send_401(self, www_authenticate='Bearer realm="shomescale-dashboard"'):
+    def _send_401(self, www_authenticate='Bearer realm="shomescale-console"'):
         self._send_json(
             401, {"error": "Unauthorized"},
             {"WWW-Authenticate": www_authenticate},
@@ -355,40 +272,111 @@ class DashboardHandler(BaseHTTPRequestHandler):
             return None
 
     def _authorized(self):
-        if not self.token:
-            return True  # loopback, auth disabled by design
+        # P6: auth is unconditional — self.token always exists (startup
+        # refuses to build a tokenless console).
         if bearer_authorized(self.token, self.headers.get("Authorization")):
             return True
-        return session_cookie_valid(self.token, self._cookie())
+        if session_cookie_valid(self.token, self._cookie()):
+            return True
+        return self._live_api_key_bearer()
+
+    def _live_api_key_bearer(self):
+        """Gate-pass for a live API-key Bearer on /api/v1 routes ONLY.
+
+        This merely lets the request reach the API router; privileges and
+        scopes are decided by the API's own authenticate(). A dead/rotated
+        key fails here (401 from the gate) exactly as it would 401 from
+        the router."""
+        path = urlsplit(self.path).path
+        if self.api_ctx is None or not path.startswith(api.API_PREFIX):
+            return False
+        authz = (self.headers.get("Authorization") or "").strip()
+        if not authz.lower().startswith("bearer "):
+            return False
+        token = authz[7:].strip()
+        if not token.startswith(api.API_KEY_PREFIX):
+            return False
+        try:
+            key_id, secret = self.api_ctx.tokens.parse_api_key(token)
+            self.api_ctx.tokens.check(key_id, secret)
+            return True
+        except Exception:
+            return False
+
+    def _wants_html(self):
+        accept = (self.headers.get("Accept") or "").lower()
+        return self.command == "GET" and "text/html" in accept
+
+    def _reject_host(self):
+        """Host-header / rebinding defence run BEFORE routing. Returns
+        True (response already sent) when the request must be refused."""
+        target = self.path
+        if target.startswith(("http://", "https://", "HTTP/")) or \
+                target.startswith("//"):
+            # Absolute-form request target: a rebinding/proxy artefact.
+            self._send_json(400, {"error": "bad_request_target"})
+            return True
+        if not host_allowed(self.headers.get("Host"),
+                            self.server.server_address[0],
+                            self.bound_port, self.allowed_hosts):
+            logger.warning("Console rejected Host %r from %s",
+                           self.headers.get("Host"),
+                           self.client_address[0] if self.client_address
+                           else "?")
+            self._send_json(400, {
+                "error": "bad_host",
+                "msg": "Host header not in the console allowlist "
+                       "(DNS-rebinding defence)",
+            })
+            return True
+        return False
 
     # -- routes ------------------------------------------------------------
 
     def do_GET(self):
-        parsed = urlparse(self.path)
+        parsed = urlsplit(self.path)
         path = parsed.path
-
+        if self._reject_host():
+            return
         if path == "/login":
             self._handle_login(parsed.query)
             return
-
-        if not self._authorized():
-            self._send_401()
+        if path in ("/app.js",):
+            # Console app bundle: auth required (it reveals the whole API
+            # shape, so it is NOT a login asset).
+            if not self._authorized():
+                self._unauth(path)
+                return
+            self._send(200, CONSOLE_JS,
+                       "application/javascript; charset=utf-8")
             return
-
-        if path == "/api/status":
-            self._send_json(200, self.store.get_status())
-        elif path == "/api/topology":
-            self._send_json(200, self.store.get_topology())
+        if path in PUBLIC_PATHS:
+            # Static login assets — markup only, never data.
+            if path == "/style.css":
+                self._send(200, CONSOLE_CSS, "text/css; charset=utf-8")
+            else:
+                self._send(200, LOGIN_JS,
+                           "application/javascript; charset=utf-8")
+            return
+        if not self._authorized():
+            self._unauth(path)
+            return
+        if path == "/":
+            self._send_html(200, CONSOLE_HTML)
         elif path == "/api/audit":
             self._handle_audit_events(parse_qs(parsed.query))
         elif path == "/api/audit/verify":
             self._handle_audit_verify()
-        elif path == "/":
-            self._send_html(200, DASHBOARD_HTML)
-        elif path == "/app.js":
-            self._send(200, DASHBOARD_JS, "application/javascript; charset=utf-8")
-        elif path == "/style.css":
-            self._send(200, DASHBOARD_CSS, "text/css; charset=utf-8")
+        elif path.startswith(api.API_PREFIX):
+            self._proxy_api()
+        elif path in ("/api/status", "/api/topology"):
+            # P6: the private read endpoints are retired. Gone means GONE:
+            # a data-free 404 pointing at the sanctioned surface.
+            self._send_json(404, {
+                "error": "gone",
+                "msg": "the legacy dashboard endpoints were removed; "
+                       "use /api/v1/devices, /api/v1/policy, /api/v1/logs",
+            })
         else:
             self._send_json(404, {"error": "Not found"})
 
@@ -396,9 +384,9 @@ class DashboardHandler(BaseHTTPRequestHandler):
         self.do_GET()
 
     # -- audit (R2.7, READ-ONLY) -------------------------------------------
-    # No mutation endpoints, ever: the audit surface is GET-only by
-    # construction (there is no do_POST on this handler), and the event
-    # bytes are served verbatim from the verified chain.
+    # GET-only by construction: the console's do_POST only proxies to the
+    # scoped /api/v1 router; no audit mutation path exists here, and the
+    # event bytes are served verbatim from the verified chain.
 
     def _handle_audit_events(self, query):
         if self.audit is None:
@@ -433,32 +421,123 @@ class DashboardHandler(BaseHTTPRequestHandler):
         res = self.audit.verify()
         self._send_json(200, res.to_dict())
 
+    # -- P6 console proxy --------------------------------------------------
+
+    def do_POST(self):
+        parsed = urlsplit(self.path)
+        if self._reject_host():
+            return
+        if not self._authorized():
+            self._unauth(parsed.path)
+            return
+        if parsed.path.startswith(api.API_PREFIX):
+            self._proxy_api()
+        else:
+            # No private mutation path exists — full stop.
+            self._send_json(405, {
+                "error": "method_not_allowed",
+                "msg": "mutations live ONLY under /api/v1",
+            })
+
+    do_PUT = do_POST
+    do_PATCH = do_POST
+    do_DELETE = do_POST
+
+    def do_OPTIONS(self):
+        # Never answer a CORS preflight: cross-origin console access is
+        # dead by construction.
+        if self._reject_host():
+            return
+        self._send_json(405, {"error": "method_not_allowed"})
+
+    def _unauth(self, path):
+        if self._wants_html():
+            self._send(302, "", "text/plain", {"Location": "/login"})
+        else:
+            self._send_401()
+
+    # -- /api/v1 in-process proxy ------------------------------------------
+
+    def _proxy_api(self):
+        if self.api_ctx is None:
+            self._send_json(503, {"error": "api_unavailable",
+                                  "msg": "no /api/v1 context on this "
+                                         "server"})
+            return
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            self._send_json(400, {"error": "bad_content_length"})
+            return
+        if length > api.MAX_BODY_BYTES:
+            self._send_json(413, {"error": "body_too_large"})
+            return
+        body = self.rfile.read(length) if length > 0 else b""
+
+        split = urlsplit(self.path)
+        headers = {k.lower(): v for k, v in self.headers.items()}
+        req = api.Request(self.command, split.path,
+                          parse_qs(split.query), headers, body)
+
+        authz = headers.get("authorization", "")
+        if authz.lower().startswith("bearer "):
+            # Explicit Bearer (API key / sat1 token): the API's OWN
+            # authentication path, no console privileges implied.
+            principal = None
+        else:
+            # Cookie-session console caller.
+            if self.command not in ("GET", "HEAD") and \
+                    headers.get(CONSOLE_HEADER.lower()) != "1":
+                self._send_json(403, {
+                    "error": "missing_console_header",
+                    "msg": f"cookie-authenticated mutations must carry "
+                           f"{CONSOLE_HEADER}: 1 (CSRF defence)",
+                })
+                return
+            principal = {"type": "console", "id": "web-session",
+                         "name": "dashboard token",
+                         "scopes": set(CONSOLE_SCOPES)}
+        addr = self.client_address or ("?", 0)
+        try:
+            status, payload = api.dispatch_request(req, self.api_ctx,
+                                                   addr,
+                                                   principal=principal)
+        except Exception:
+            logger.exception("console proxy dispatch failure")
+            self._send_json(500, {"error": "internal_error"})
+            return
+        self._send_json(status, payload)
+
+    # -- login ---------------------------------------------------------------
+
     def _handle_login(self, query):
         """Exchange the dashboard token for an HttpOnly session cookie.
 
-        Only token holders can authenticate; wrong token => 401 and no
-        cookie (unauthorized-access test covers this).
+        Without a token query, renders the login page (static markup).
+        With one: wrong token => 401 and no cookie; throttled source =>
+        429 without EVER comparing the token.
 
         P2-11: failed logins are throttled per source address
-        (LOGIN_MAX_FAILS per sliding LOGIN_WINDOW_SECONDS window). While
-        throttled the token is never compared and the reply is 429 +
-        Retry-After, so a dashboard exposed with --web-allow-public is
-        not brute-forceable forever. Behind a reverse proxy every client
-        shares the proxy's source address - ALSO enable proxy-side rate
-        limiting (docs/dashboard-security.md §2).
+        (LOGIN_MAX_FAILS per sliding LOGIN_WINDOW_SECONDS window). Behind
+        a reverse proxy every client shares the proxy's source address -
+        ALSO enable proxy-side rate limiting (docs/dashboard-security.md
+        §2).
         """
+        supplied = (parse_qs(query).get("token") or [""])[0]
+        if not supplied:
+            self._send_html(200, LOGIN_HTML)
+            return
         source = self.client_address[0] if self.client_address else "?"
         limiter = self.login_limiter
         if limiter is not None:
             try:
                 limiter.check(source)
             except auth.AuthError:
-                logger.warning("Dashboard /login throttled for %s", source)
+                logger.warning("Console /login throttled for %s", source)
                 self._send_json(429, {"error": "Too many failed logins"},
                                 {"Retry-After": str(LOGIN_WINDOW_SECONDS)})
                 return
-        supplied = (parse_qs(query).get("token") or [""])[0]
-        if not self.token or not secrets.compare_digest(
+        if not secrets.compare_digest(
                 supplied.encode("utf-8", "surrogateescape"),
                 self.token.encode()):
             if limiter is not None:
@@ -475,6 +554,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
             "Path=/; HttpOnly; SameSite=Strict; Max-Age="
             + str(SESSION_TTL_SECONDS)
         )
+        if self.tls_active:
+            cookie += "; Secure"
         self._send_json(200, {"ok": True}, {"Set-Cookie": cookie})
 
     def log_message(self, fmt, *args):
@@ -482,53 +563,359 @@ class DashboardHandler(BaseHTTPRequestHandler):
 
 
 # ---------------------------------------------------------------------------
+# Console UI — static constants. NEVER interpolate peer data into HTML:
+# every dynamic value renders through textContent in app.js.
+# ---------------------------------------------------------------------------
+
+LOGIN_HTML = """<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>shomescale console — sign in</title>
+<link rel="stylesheet" href="/style.css">
+<script src="/login.js" defer></script>
+</head><body>
+<div class="header"><h1>shomescale</h1><p>Admin console</p></div>
+<div class="login-card">
+<label for="tok">Console token</label>
+<input id="tok" type="password" autocomplete="current-password">
+<button id="go" type="button">Sign in</button>
+<p id="msg" class="muted" role="status"></p>
+</div>
+<div class="footer">shomescale &middot; authenticated control plane</div>
+</body></html>"""
+
+LOGIN_JS = """"use strict";
+function post(){var t=document.getElementById('tok').value;var m=document.getElementById('msg');
+fetch('/login?token='+encodeURIComponent(t),{credentials:'same-origin'}).then(function(r){
+if(r.ok){location.href='/';return}return r.json().catch(function(){return {}}).then(function(d){
+m.textContent=(r.status===429?'Too many failed attempts — wait.':'Bad token.');});
+}).catch(function(){m.textContent='Network error.'})}
+document.getElementById('go').addEventListener('click',post);
+document.getElementById('tok').addEventListener('keydown',function(e){if(e.key==='Enter')post()});
+"""
+
+CONSOLE_HTML = """<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>shomescale console</title>
+<link rel="stylesheet" href="/style.css">
+<script src="/app.js" defer></script>
+</head><body>
+<div class="header"><h1>shomescale console</h1><p id="sub">control plane &middot; /api/v1</p></div>
+<div class="tabs">
+<button class="tab-btn active" data-tab="devices" type="button">Devices</button>
+<button class="tab-btn" data-tab="dns" type="button">DNS</button>
+<button class="tab-btn" data-tab="policy" type="button">Policy</button>
+<button class="tab-btn" data-tab="audit" type="button">Audit</button>
+<button class="tab-btn" data-tab="tokens" type="button">Tokens</button>
+</div>
+<div id="msgbar" class="msgbar hidden"></div>
+<div id="tab-devices" class="tab-panel active">
+<div class="stats">
+<div class="stat-card total"><div class="label">Total Peers</div><div class="value" id="totalPeers">&mdash;</div></div>
+<div class="stat-card online"><div class="label">Online</div><div class="value" id="onlinePeers">&mdash;</div></div>
+<div class="stat-card offline"><div class="label">Offline</div><div class="value" id="offlinePeers">&mdash;</div></div>
+<div class="stat-card uptime"><div class="label">Uptime</div><div class="value" id="uptime">&mdash;</div></div>
+</div>
+<div class="toolbar">
+<input id="devQ" type="search" placeholder="filter name / id / ip">
+<select id="devOnline"><option value="">online: any</option><option value="true">online</option><option value="false">offline</option></select>
+<select id="devRevoked"><option value="">state: any</option><option value="false">active</option><option value="true">removed</option></select>
+<button id="devFilter" type="button">Apply</button>
+<span id="devPage" class="muted"></span>
+<button id="devPrev" type="button">&laquo; prev</button>
+<button id="devNext" type="button">next &raquo;</button>
+</div>
+<table><thead><tr><th>Status</th><th>Name</th><th>UUID</th><th>IP</th><th>Endpoint</th><th>Tags</th><th>Last seen</th><th>Actions</th></tr></thead><tbody id="peerTable"></tbody></table>
+</div>
+<div id="tab-dns" class="tab-panel">
+<h2>Global DNS policy</h2>
+<textarea id="dnsDoc" rows="10" spellcheck="false"></textarea>
+<div class="toolbar"><button id="dnsSave" type="button">Save (PUT /api/v1/dns)</button></div>
+</div>
+<div id="tab-policy" class="tab-panel">
+<h2>Policy document</h2>
+<textarea id="polDoc" rows="14" spellcheck="false"></textarea>
+<div class="toolbar"><button id="polSave" type="button">Save (PUT /api/v1/policy)</button></div>
+<h2>History &mdash; revert restores the stored bytes byte-exactly</h2>
+<table><thead><tr><th>Version</th><th>Saved</th><th>Cause</th><th>Actor</th><th>Bytes</th><th></th></tr></thead><tbody id="polHistory"></tbody></table>
+</div>
+<div id="tab-audit" class="tab-panel">
+<div class="toolbar">
+<input id="logAction" type="search" placeholder="filter action, e.g. policy.put">
+<button id="logFilter" type="button">Apply</button>
+<button id="logVerify" type="button">Verify chain</button>
+<button id="logOlder" type="button">Older &raquo;</button>
+</div>
+<table><thead><tr><th>Seq</th><th>Time</th><th>Actor</th><th>Action</th><th>Target</th><th>Result</th><th></th></tr></thead><tbody id="logTable"></tbody></table>
+</div>
+<div id="tab-tokens" class="tab-panel">
+<h2>API tokens</h2>
+<table><thead><tr><th>Name</th><th>ID</th><th>Scopes</th><th>Status</th><th>Expires</th><th>Actions</th></tr></thead><tbody id="tokTable"></tbody></table>
+<h2>Create token</h2>
+<div class="toolbar">
+<input id="tokName" placeholder="name">
+<input id="tokDays" type="number" value="30" min="1" max="90" style="width:5rem">
+<button id="tokCreate" type="button">Create</button>
+</div>
+<div id="tokScopes" class="acl-members"></div>
+<pre id="tokSecret" class="mono-sm hidden"></pre>
+</div>
+<div class="footer">shomescale console &middot; every mutation lands in the audit chain</div>
+</body></html>"""
+
+CONSOLE_CSS = """:root{--bg:#0d1117;--card:#161b22;--border:#30363d;--text:#c9d1d9;--muted:#8b949e;--green:#238636;--red:#da3633;--accent:#58a6ff;--gold:#d29922}
+*{box-sizing:border-box;margin:0;padding:0}
+body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;background:var(--bg);color:var(--text);padding:20px}
+.hidden{display:none}
+.header{text-align:center;padding:20px 0 6px}
+.header h1{font-size:2em;color:var(--accent);margin-bottom:4px}
+.header p{color:var(--muted)}
+.login-card{max-width:340px;margin:40px auto;background:var(--card);border:1px solid var(--border);border-radius:12px;padding:24px;display:flex;flex-direction:column;gap:10px}
+.login-card input{background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:8px;padding:8px}
+.stats{display:flex;gap:16px;justify-content:center;flex-wrap:wrap;margin:16px 0}
+.stat-card{background:var(--card);border:1px solid var(--border);border-radius:12px;padding:12px 24px;text-align:center;min-width:130px}
+.stat-card .value{font-size:1.7em;font-weight:bold;margin:2px 0}
+.stat-card .label{color:var(--muted);font-size:.85em}
+.stat-card.online .value{color:var(--green)}
+.stat-card.offline .value{color:var(--red)}
+.stat-card.total .value{color:var(--accent)}
+.stat-card.uptime .value{color:var(--muted);font-size:1.2em}
+table{width:100%;border-collapse:collapse;margin-top:10px;background:var(--card);border-radius:12px;overflow:hidden}
+th,td{padding:8px 12px;text-align:left;border-bottom:1px solid var(--border);vertical-align:top}
+th{background:#1c2128;color:var(--muted);font-weight:600;font-size:.85em;text-transform:uppercase}
+tr:hover{background:#1c2128}
+.status-dot{display:inline-block;width:10px;height:10px;border-radius:50%;margin-right:6px;vertical-align:middle}
+.status-dot.online{background:var(--green)}
+.status-dot.offline{background:var(--red)}
+.status-dot.revoked{background:var(--gold)}
+.mono{font-family:'SF Mono',Consolas,monospace;font-size:.9em}
+.mono-sm{font-family:'SF Mono',Consolas,monospace;font-size:.85em}
+.mono-xs{font-family:'SF Mono',Consolas,monospace;font-size:.75em;color:#8b949e}
+.ago{color:var(--muted);font-size:.85em}
+.muted{color:var(--muted)}
+.footer{text-align:center;margin-top:20px;color:var(--muted);font-size:.8em}
+.tabs{display:flex;gap:4px;justify-content:center;margin:10px 0}
+.tab-btn{background:var(--card);color:var(--muted);border:1px solid var(--border);border-radius:8px;padding:8px 20px;cursor:pointer;font-size:.95em}
+.tab-btn.active{background:var(--accent);color:#fff;border-color:var(--accent)}
+.tab-panel{display:none}
+.tab-panel.active{display:block}
+.toolbar{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:10px 0}
+.toolbar input,.toolbar select{background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:8px;padding:6px 8px}
+button{background:var(--card);color:var(--text);border:1px solid var(--border);border-radius:8px;padding:6px 12px;cursor:pointer}
+button.primary{background:var(--accent);color:#fff;border-color:var(--accent)}
+button.danger{background:var(--red);color:#fff;border-color:var(--red)}
+textarea{width:100%;background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:8px;padding:10px;font-family:'SF Mono',Consolas,monospace;font-size:.9em}
+h2{font-size:1.05em;color:var(--muted);text-transform:uppercase;letter-spacing:1px;margin:18px 0 6px}
+.msgbar{background:var(--card);border:1px solid var(--border);border-left:4px solid var(--accent);border-radius:8px;padding:10px 14px;margin:8px 0}
+.msgbar.err{border-left-color:var(--red)}
+.msgbar.ok{border-left-color:var(--green)}
+.acl-members{display:flex;flex-wrap:wrap;gap:4px;margin:6px 0}
+.acl-chip{background:var(--border);border-radius:6px;padding:2px 8px;font-size:12px;color:var(--accent)}
+.acl-chip.sel{background:#1f6feb;color:#fff}
+.badge{border-radius:6px;padding:2px 8px;font-size:12px}
+.badge.valid{color:var(--green);border:1px solid var(--green)}
+.badge.revoked,.badge.expired{color:var(--red);border:1px solid var(--red)}
+"""
+
+# NOTE: this file is served with CSP `script-src 'self'` and must never use
+# innerHTML (or any other HTML sink). All dynamic values go through
+# textContent / setAttribute so peer-controlled strings cannot execute.
+CONSOLE_JS = """"use strict";
+var PAGE=50, devOffset=0, logCursor=null;
+function el(tag,cls,text){var e=document.createElement(tag);if(cls)e.className=cls;if(text!==undefined&&text!==null)e.textContent=String(text);return e}
+function ago(t){if(!t)return'--';var d=Math.round(Date.now()/1000-t);if(d<5)return'just now';if(d<60)return d+'s ago';if(d<3600)return Math.floor(d/60)+'m ago';return Math.floor(d/3600)+'h ago'}
+function fmtU(s){if(!s||s<0)return'--';var d=Math.floor(s/86400),h=Math.floor(s%86400/3600),m=Math.floor(s%3600/60);if(d>0)return d+'d '+h+'h '+m+'m';if(h>0)return h+'h '+m+'m';return m+'m'}
+function ts(t){return new Date(t*1000).toLocaleString()}
+function msg(text,kind){var b=document.getElementById('msgbar');b.textContent=text;b.className='msgbar'+(kind?' '+kind:'');setTimeout(function(){b.classList.add('hidden')},6000)}
+function api(method,path,body){var opt={method:method,credentials:'same-origin',headers:{}};
+if(method!=='GET'&&method!=='HEAD'){opt.headers['Content-Type']='application/json';opt.headers['X-Shomescale-Console']='1';opt.body=JSON.stringify(body===undefined?{}:body)}
+return fetch(path,opt).then(function(r){if(r.status===401){location.href='/login';throw new Error('unauthorized')}
+return r.json().catch(function(){return {}}).then(function(d){if(!r.ok)throw new Error(d.error?('HTTP '+r.status+' '+d.error):('HTTP '+r.status));return d})})}
+function showTab(n){document.querySelectorAll('.tab-panel').forEach(function(e){e.classList.remove('active')});
+document.querySelectorAll('.tab-btn').forEach(function(e){e.classList.remove('active')});
+var panel=document.getElementById('tab-'+n);if(panel)panel.classList.add('active');
+var btn=document.querySelector('.tab-btn[data-tab="'+n+'"]');if(btn)btn.classList.add('active');
+if(n==='devices'){loadDevices();loadMetrics()}if(n==='dns')loadDns();if(n==='policy'){loadPolicy();loadHistory()}
+if(n==='audit')loadLogs(true);if(n==='tokens'){loadTokens();loadScopes()}}
+// ---- overview ----
+function loadMetrics(){api('GET','/api/v1/metrics').then(function(m){var p=m.peers||{};
+document.getElementById('totalPeers').textContent=p.total==='undefined'?'--':p.total;
+document.getElementById('onlinePeers').textContent=p.online==='undefined'?'--':p.online;
+document.getElementById('offlinePeers').textContent=(p.total||0)-(p.online||0);
+document.getElementById('uptime').textContent=fmtU(m.uptime_seconds)}).catch(function(){})}
+// ---- devices ----
+function deviceRow(d){var tr=document.createElement('tr');
+var tdS=document.createElement('td');var cls=d.revoked?'revoked':(d.online?'online':'offline');
+tdS.appendChild(el('span','status-dot '+cls));tdS.appendChild(document.createTextNode(d.revoked?'Removed':(d.online?'Online':'Offline')));tr.appendChild(tdS);
+tr.appendChild(el('td',null,d.name||''));
+tr.appendChild(el('td','mono-xs',String(d.id||'').substring(0,8)));
+tr.appendChild(el('td','mono',d.internal_ip||''));
+tr.appendChild(el('td','mono-sm',d.endpoint||'N/A'));
+tr.appendChild(el('td',null,(d.tags||[]).join(', ')));
+tr.appendChild(el('td','ago',ago(d.last_seen)));
+var tdA=document.createElement('td');
+function act(label,cls,fn){var b=el('button',cls,label);b.addEventListener('click',fn);tdA.appendChild(b);tdA.appendChild(document.createTextNode(' '))}
+act('Rename','',function(){var n=window.prompt('Machine name for '+(d.name||d.id),d.name||'');if(n)api('PATCH','/api/v1/devices/'+encodeURIComponent(d.id),{name:n}).then(function(){msg('renamed','ok');loadDevices()}).catch(function(e){msg(e.message,'err')})});
+act('Approve','primary',function(){api('POST','/api/v1/devices/'+encodeURIComponent(d.id)+'/approve',{}).then(function(r){msg('approved routes: '+(r.approved_routes.join(', ')||'none pending')+(r.unrevoked?' (un-revoked)':''),'ok');loadDevices()}).catch(function(e){msg(e.message,'err')})});
+act('Remove','danger',function(){if(window.confirm('Remove device '+(d.name||d.id)+'? This revokes it on the mesh.'))api('DELETE','/api/v1/devices/'+encodeURIComponent(d.id),{}).then(function(){msg('device removed (revoked)','ok');loadDevices()}).catch(function(e){msg(e.message,'err')})});
+tr.appendChild(tdA);return tr}
+function loadDevices(){var qs='/api/v1/devices?limit='+PAGE+'&offset='+devOffset;
+var q=document.getElementById('devQ').value;if(q)qs+='&q='+encodeURIComponent(q);
+var o=document.getElementById('devOnline').value;if(o)qs+='&online='+o;
+var rv=document.getElementById('devRevoked').value;if(rv)qs+='&revoked='+rv;
+api('GET',qs).then(function(d){var tb=document.getElementById('peerTable');tb.textContent='';
+(d.devices||[]).forEach(function(p){tb.appendChild(deviceRow(p))});
+var pages=Math.max(1,Math.ceil((d.total||0)/PAGE)),cur=Math.floor(devOffset/PAGE)+1;
+document.getElementById('devPage').textContent='page '+cur+' / '+pages+' ('+d.total+' devices)'}).catch(function(e){msg(e.message,'err')})}
+// ---- dns ----
+function loadDns(){api('GET','/api/v1/dns').then(function(d){document.getElementById('dnsDoc').value=JSON.stringify(d,null,2)}).catch(function(e){msg(e.message,'err')})}
+function saveDns(){var doc;try{doc=JSON.parse(document.getElementById('dnsDoc').value)}catch(e){msg('invalid JSON','err');return}
+api('PUT','/api/v1/dns',{nameservers:doc.nameservers,search_paths:doc.search_paths}).then(function(){msg('DNS policy saved','ok')}).catch(function(e){msg(e.message,'err')})}
+// ---- policy ----
+function loadPolicy(){api('GET','/api/v1/policy').then(function(d){document.getElementById('polDoc').value=JSON.stringify(d.document,null,2);document.getElementById('polDoc').dataset.epoch=d.epoch}).catch(function(e){msg(e.message,'err')})}
+function savePolicy(){var doc;try{doc=JSON.parse(document.getElementById('polDoc').value)}catch(e){msg('invalid JSON','err');return}
+api('PUT','/api/v1/policy',doc).then(function(r){msg('policy saved; superseded '+(r.superseded_version||'(genesis)'),'ok');loadHistory()}).catch(function(e){msg(e.message,'err')})}
+function revertTo(vid){if(!window.confirm('Revert policy to '+vid+'? The current document is kept in history first.'))return;
+api('POST','/api/v1/policy/revert',{version:vid}).then(function(r){msg('reverted to '+r.reverted_to+' (sha '+String(r.sha256).substring(0,12)+')','ok');loadPolicy();loadHistory()}).catch(function(e){msg(e.message,'err')})}
+function loadHistory(){api('GET','/api/v1/policy/history?limit=50').then(function(d){var tb=document.getElementById('polHistory');tb.textContent='';
+(d.versions||[]).forEach(function(v){var tr=document.createElement('tr');
+tr.appendChild(el('td','mono-xs',v.id));tr.appendChild(el('td','ago',ts(v.saved_at)));
+tr.appendChild(el('td',null,v.cause));tr.appendChild(el('td',null,v.actor||''));
+tr.appendChild(el('td',null,v.size+' B'));
+var td=document.createElement('td');var b=el('button','primary','Revert');b.addEventListener('click',function(){revertTo(v.id)});td.appendChild(b);tr.appendChild(td);
+tb.appendChild(tr)})}).catch(function(e){msg(e.message,'err')})}
+// ---- audit ----
+function loadLogs(reset){if(reset)logCursor=null;
+var qs='/api/v1/logs?limit=50';if(logCursor)qs+='&before_seq='+logCursor;
+var a=document.getElementById('logAction').value;if(a)qs+='&action='+encodeURIComponent(a);
+api('GET',qs).then(function(d){var tb=document.getElementById('logTable');tb.textContent='';
+(d.events||[]).forEach(function(ev){var tr=document.createElement('tr');
+tr.appendChild(el('td',null,ev.seq));tr.appendChild(el('td','ago',ts(ev.ts)));
+var actor=(ev.actor&&ev.actor.name)||(ev.actor&&ev.actor.id)||'';tr.appendChild(el('td',null,actor));
+tr.appendChild(el('td','mono-xs',ev.action));tr.appendChild(el('td','mono-xs',ev.target));
+tr.appendChild(el('td',null,ev.result));
+var td=document.createElement('td');
+var sv=ev.detail&&ev.detail.audit_detail&&ev.detail.audit_detail.superseded_version;
+if(sv){var b=el('button','','Undo to here');b.addEventListener('click',function(){revertTo(sv)});td.appendChild(b)}
+tr.appendChild(td);tb.appendChild(tr)});
+logCursor=d.next_before_seq;
+document.getElementById('logOlder').disabled=!logCursor}).catch(function(e){msg(e.message,'err')})}
+// ---- tokens ----
+var ALL_SCOPES=['devices:read','devices:write','devices:keys','dns:read','dns:write','policy:read','policy:write','logs:read','logs:write','metrics:read','metrics:write'];
+function loadScopes(){var box=document.getElementById('tokScopes');if(box.childNodes.length)return;
+ALL_SCOPES.forEach(function(s){var c=el('span','acl-chip',s);c.addEventListener('click',function(){c.classList.toggle('sel')});box.appendChild(c)})}
+function loadTokens(){api('GET','/api/v1/tokens').then(function(d){var tb=document.getElementById('tokTable');tb.textContent='';
+(d.tokens||[]).forEach(function(t){var tr=document.createElement('tr');
+tr.appendChild(el('td',null,t.name||''));tr.appendChild(el('td','mono-xs',t.id));
+tr.appendChild(el('td','mono-xs',(t.scopes||[]).join(' ')));
+tr.appendChild(el('td','badge '+(t.status==='valid'?'valid':'revoked'),t.status));
+tr.appendChild(el('td','ago',t.expires_at?ts(t.expires_at):''));
+var td=document.createElement('td');
+function act(label,cls,fn){var b=el('button',cls,label);b.addEventListener('click',fn);td.appendChild(b);td.appendChild(document.createTextNode(' '))}
+if(t.status==='valid'){
+act('Rotate','primary',function(){api('POST','/api/v1/tokens/'+encodeURIComponent(t.id)+'/rotate',{}).then(function(r){var pre=document.getElementById('tokSecret');pre.textContent='NEW KEY (shown once): '+r.api_key;pre.classList.remove('hidden');loadTokens()}).catch(function(e){msg(e.message,'err')})});
+act('Revoke','danger',function(){api('POST','/api/v1/tokens/'+encodeURIComponent(t.id)+'/revoke',{}).then(function(){msg('token revoked','ok');loadTokens()}).catch(function(e){msg(e.message,'err')})})}
+tr.appendChild(td);tb.appendChild(tr)})}).catch(function(e){msg(e.message,'err')})}
+function createToken(){var scopes=[];document.querySelectorAll('#tokScopes .acl-chip.sel').forEach(function(c){scopes.push(c.textContent)});
+if(!scopes.length){msg('select at least one scope','err');return}
+api('POST','/api/v1/tokens',{name:document.getElementById('tokName').value||'console',scopes:scopes,days:parseInt(document.getElementById('tokDays').value||'30',10)}).then(function(r){
+var pre=document.getElementById('tokSecret');pre.textContent='NEW KEY (shown once): '+r.api_key;pre.classList.remove('hidden');loadTokens()}).catch(function(e){msg(e.message,'err')})}
+// ---- boot ----
+document.addEventListener('DOMContentLoaded',function(){
+document.querySelectorAll('.tab-btn').forEach(function(b){b.addEventListener('click',function(){showTab(b.getAttribute('data-tab'))})});
+document.getElementById('devFilter').addEventListener('click',function(){devOffset=0;loadDevices()});
+document.getElementById('devPrev').addEventListener('click',function(){devOffset=Math.max(0,devOffset-PAGE);loadDevices()});
+document.getElementById('devNext').addEventListener('click',function(){devOffset+=PAGE;loadDevices()});
+document.getElementById('dnsSave').addEventListener('click',saveDns);
+document.getElementById('polSave').addEventListener('click',savePolicy);
+document.getElementById('logFilter').addEventListener('click',function(){loadLogs(true)});
+document.getElementById('logOlder').addEventListener('click',function(){loadLogs(false)});
+document.getElementById('logVerify').addEventListener('click',function(){api('GET','/api/v1/logs/verify').then(function(v){msg(v.chain_ok?'audit chain OK':'CHAIN BROKEN at seq '+v.first_bad_seq,v.chain_ok?'ok':'err')}).catch(function(e){msg(e.message,'err')})});
+document.getElementById('tokCreate').addEventListener('click',createToken);
+showTab('devices')});
+"""
+
+
+# ---------------------------------------------------------------------------
 # Server bootstrap
 # ---------------------------------------------------------------------------
 
 def make_server(store, port=shared.DEFAULT_WEB_PORT, host=DEFAULT_WEB_HOST,
-                allow_public=False, token=None, audit=None):
-    """Build (but do not run) the dashboard HTTPServer.
+                allow_public=False, token=None, api_ctx=None,
+                allowed_hosts=None, tls=None, audit=None):
+    """Build (but do not run) the console HTTPS/HTTPServer.
 
     Raises ValueError for insecure configurations:
+      * no token (P6: the console always authenticates)
       * non-loopback bind without allow_public=True
-      * non-loopback bind without a token (auth would be impossible)
+      * non-loopback bind without TLS (TLS is in scope; a public
+        cleartext console is refused, not merely warned about)
+
+    ``tls``: optional (certfile, keyfile) pair. When supplied the socket
+    is wrapped server-side (TLS 1.2+). Reverse-proxy deployments bind to
+    loopback with TLS terminated upstream and list the public name(s) in
+    ``allowed_hosts`` so the Host defence still applies.
     """
+    if not token:
+        raise ValueError(
+            "the console requires a token: "
+            f"set ${TOKEN_ENV_VAR} or pass --web-token"
+        )
     if not is_loopback(host):
         if not allow_public:
             raise ValueError(
-                f"refusing to bind dashboard to public address {host}: "
+                f"refusing to bind console to public address {host}: "
                 "pass --web-allow-public to expose it explicitly"
             )
-        if not token:
+        if not tls:
             raise ValueError(
-                "dashboard bound to non-loopback address requires a token: "
-                f"set ${TOKEN_ENV_VAR} or pass --web-token"
+                f"console bound to public address {host} requires TLS: "
+                "pass --web-tls (or terminate TLS at a reverse proxy and "
+                "bind to loopback with --web-allowed-host)"
             )
 
-    handler = type("BoundDashboardHandler", (DashboardHandler,),
-                   {"store": store, "token": token, "audit": audit,
+    handler = type("BoundConsoleHandler", (ConsoleHandler,),
+                   {"store": store, "token": token,
+                    "api_ctx": api_ctx,
+                    "audit": audit,
+                    "allowed_hosts": make_allowed_hosts(host, allowed_hosts),
+                    "bound_port": port,
+                    "tls_active": bool(tls),
                     "login_limiter": auth.AuthRateLimiter(
                         LOGIN_MAX_FAILS, LOGIN_WINDOW_SECONDS)})
     srv = ThreadingHTTPServer((host, port), handler)
     srv.daemon_threads = True
+    if tls:
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        ctx.load_cert_chain(certfile=tls[0], keyfile=tls[1])
+        srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
     bound_host, bound_port = srv.server_address[0], srv.server_address[1]
+    handler.bound_port = bound_port
     if is_loopback(bound_host):
-        logger.info("Web dashboard listening on http://%s:%d (loopback only)",
-                    bound_host, bound_port)
+        logger.info(
+            "Console listening on %s://%s:%d (loopback only); allowed "
+            "Hosts: %s", "https" if tls else "http", bound_host, bound_port,
+            ", ".join(sorted(handler.allowed_hosts)))
     else:
         logger.warning(
-            "Web dashboard listening on http://%s:%d - PUBLIC bind with "
-            "token auth. TLS must be provided by a reverse proxy "
-            "(see docs/dashboard-security.md).", bound_host, bound_port)
+            "Console listening on https://%s:%d - PUBLIC bind with token "
+            "auth over TLS. Allowed Hosts: %s (Host defence is mandatory; "
+            "keep it enabled at any proxy too).", bound_host, bound_port,
+            ", ".join(sorted(handler.allowed_hosts)))
     return srv
 
 
 def run_web_server(store, port=shared.DEFAULT_WEB_PORT, host=DEFAULT_WEB_HOST,
-                   allow_public=False, token=None, audit=None):
+                   allow_public=False, token=None, api_ctx=None,
+                   allowed_hosts=None, tls=None, audit=None):
     if token is None:
         token = os.environ.get(TOKEN_ENV_VAR) or None
     srv = make_server(store, port=port, host=host,
-                      allow_public=allow_public, token=token, audit=audit)
+                      allow_public=allow_public, token=token,
+                      api_ctx=api_ctx, allowed_hosts=allowed_hosts,
+                      tls=tls, audit=audit)
     try:
         srv.serve_forever()
     finally:

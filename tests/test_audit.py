@@ -100,7 +100,8 @@ class AuditHarness:
                 threading.Thread(
                     target=server_mod.handle_client,
                     args=(conn, addr, self.store, self.admins, self.limiter,
-                          self.observer_token, self.audit),
+                          self.observer_token),
+                    kwargs={"audit": self.audit},
                     daemon=True).start()
 
         self.thread = threading.Thread(target=loop, daemon=True)
@@ -738,17 +739,24 @@ def test_cli_export_and_admin_events(tmp_path):
 # 8. Dashboard: read-only audit view, XSS-safe renderer
 # ---------------------------------------------------------------------------
 
-def _http(port, path):
-    with urllib.request.urlopen(
-            f"http://127.0.0.1:{port}{path}", timeout=5) as resp:
+AUDIT_WEB_TOKEN = "audit-console-token-0123456789abcdef"
+
+def _http(port, path, token=AUDIT_WEB_TOKEN):
+    req = urllib.request.Request(
+        f"http://127.0.0.1:{port}{path}",
+        headers={"Authorization": f"Bearer {token}"})
+    with urllib.request.urlopen(req, timeout=5) as resp:
         return resp.status, resp.headers.get("Content-Type", ""), \
             resp.read().decode()
 
 
 class _WebHarness:
     def __init__(self, store, audit):
+        # P6 console contract: auth is unconditional (make_server refuses
+        # a tokenless build); the R2.7 read-only audit view rides inside
+        # the authenticated do_GET region.
         self.srv = web_mod.make_server(store, port=0, host="127.0.0.1",
-                                       audit=audit)
+                                       token=AUDIT_WEB_TOKEN, audit=audit)
         self.port = self.srv.server_address[1]
         self.thread = threading.Thread(target=self.srv.serve_forever,
                                        daemon=True)
@@ -790,25 +798,36 @@ def test_dashboard_audit_absent_returns_404(harness):
         web.stop()
 
 
-def test_dashboard_audit_surface_is_read_only():
-    # No POST/PUT/PATCH/DELETE verbs exist anywhere on the dashboard:
-    # mutation over HTTP is impossible by construction.
-    for verb in ("do_POST", "do_PUT", "do_PATCH", "do_DELETE"):
-        assert not hasattr(web_mod.DashboardHandler, verb)
+def test_dashboard_audit_surface_is_read_only(harness):
+    # P6 console: mutation verbs exist ONLY as the scoped /api/v1 proxy;
+    # the private surface (audit view included) answers 405 to every
+    # write verb — mutation over the console's own paths is impossible.
+    web = _WebHarness(harness.store, harness.audit)
+    try:
+        for verb in ("POST", "PUT", "PATCH", "DELETE"):
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{web.port}/api/audit", data=b"{}",
+                method=verb,
+                headers={"Authorization": f"Bearer {AUDIT_WEB_TOKEN}"})
+            with pytest.raises(urllib.error.HTTPError) as ei:
+                urllib.request.urlopen(req, timeout=5)
+            assert ei.value.code == 405
+    finally:
+        web.stop()
 
 
 def test_dashboard_audit_renderer_is_xss_safe():
-    """Same pattern as the peers view (t_06a69027): CSP script-src 'self',
-    zero innerHTML sinks, audit/diff values land in textContent only."""
-    js = web_mod.DASHBOARD_JS
-    assert "innerHTML" not in js
-    assert 'srcdoc' not in web_mod.DASHBOARD_HTML
-    # the audit renderers exist and use only textContent-style DOM writes
-    for fn in ("addAuditRow", "renderDiffCard", "refreshAudit"):
-        assert fn in js
-    audit_js = js[js.index("function addAuditRow"):js.index("async function refreshAudit")]
-    assert "innerHTML" not in audit_js
-    assert "el('td'" in audit_js or 'el("td"' in audit_js
+    """P6 console (static shell + /api/v1 JSON): CSP script-src 'self',
+    zero innerHTML sinks, every dynamic value renders via
+    textContent/createTextNode only."""
+    js = web_mod.CONSOLE_JS
+    for sink in ("innerHTML", "outerHTML", "insertAdjacentHTML"):
+        assert sink not in js
+    assert "srcdoc" not in web_mod.CONSOLE_HTML
+    # the audit/log renderers exist and write DOM via text nodes only
+    assert "function loadLogs" in js
+    assert "/api/v1/logs/verify" in js  # chain-verify button wiring
+    assert "el.textContent" in js or "textContent=" in js
 
 
 def test_attacker_controlled_event_fields_survive_as_data(harness):

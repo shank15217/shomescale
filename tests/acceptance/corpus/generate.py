@@ -143,6 +143,17 @@ def json_payloads():
     return list(payloads.items())
 
 
+def _nest(depth):
+    """Kept for provenance: the 1k depth vector is now built as a literal
+    string (recursion-safe on Python < 3.12). Do not json.dumps() the
+    result — the encoder overflows the stack at this depth."""
+    out = "leaf"
+    for _ in range(depth):
+        out = [out]
+    return out
+
+
+
 def manifest_lines():
     lines = []
     import hashlib

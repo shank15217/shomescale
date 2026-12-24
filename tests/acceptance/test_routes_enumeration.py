@@ -56,10 +56,15 @@ ALLOWLIST = {
 }
 
 LOOPBACK_TOKENS = ("127.0.0.1", "localhost", "LOOPBACK", "::1")
-# Socket binds take an address TUPLE (or string): ".bind((". Method calls
-# named bind() that are not sockets (e.g. R2.2 DeviceEngine.bind) must not
+# Socket binds take an address TUPLE, a path STRING, or sit on an
+# obviously-socket receiver. Method calls named bind() that are not
+# sockets (e.g. R2.2 DeviceEngine.bind identity records) must not
 # false-positive on this gate; the gate's subject is host listeners.
-BIND_RE = re.compile(r"\.bind\(\s*[\(\"']")
+BIND_RE = re.compile(
+    r"\.bind\(\s*[\(\"']"
+    r"|\b(?:sock|socket|srv|server|listener|self\.srv|self\.server|"
+    r"self\.listener)\b\s*\.bind\(",
+    re.IGNORECASE)
 # Belt-and-braces: DeviceEngine bind records bind an IDENTITY RECORD
 # (R2.2 device key -> key), never a socket.
 SOCKET_EXCLUDE_RE = re.compile(r"devices\.bind\(|\.bind\(device_id")

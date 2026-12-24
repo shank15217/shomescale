@@ -63,7 +63,8 @@ class TestStartServerWiring:
 
         def fake_accept_loop(sock, store, limiter, admins=None,
                              observer_token=None, server_ctx=None,
-                             allow_plaintext=False, audit=None):
+                             allow_plaintext=False, audit=None,
+                             api_ctx=None):
             captured["sock"] = sock
             captured["store"] = store
             captured["limiter"] = limiter
@@ -72,6 +73,7 @@ class TestStartServerWiring:
             captured["server_ctx"] = server_ctx
             captured["allow_plaintext"] = allow_plaintext
             captured["audit"] = audit
+            captured["api_ctx"] = api_ctx
 
         monkeypatch.setattr(server_mod, "accept_loop", fake_accept_loop)
         port = _free_port()
@@ -87,6 +89,10 @@ class TestStartServerWiring:
         assert captured["server_ctx"] is not None, \
             "start_server did not wire the TLS server context"
         assert captured["allow_plaintext"] is False
+        # P5: the /api/v1 route group must be threaded to the accept loop
+        # (it is served ONLY through this single bounded loop).
+        assert captured["api_ctx"] is not None, \
+            "start_server did not wire the /api/v1 api context"
 
     def test_handle_client_applies_socket_timeout(self, tmp_path, monkeypatch):
         """handle_client must set the read deadline: with the peer silent,
