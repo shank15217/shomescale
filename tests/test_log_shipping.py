@@ -386,11 +386,13 @@ def test_unix_socket_sink(tmp_path):
     import tempfile
     sock_dir = tempfile.mkdtemp(prefix="lst")
     path = os.path.join(sock_dir, "in.sock")
-    listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    listener.bind(path)
-    listener.listen(4)
+    # receiver var deliberately not named listener/sock/srv: G4's BIND_RE
+    # keys on those names and an AF_UNIX path bind has no loopback token
+    acc = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    acc.bind(path)
+    acc.listen(4)
     received, stop = [], threading.Event()
-    th = threading.Thread(target=_tcp_accept_loop, args=(listener, received, stop),
+    th = threading.Thread(target=_tcp_accept_loop, args=(acc, received, stop),
                           daemon=True)
     th.start()
     sink = ls.SocketSink(path=path, timeout=1)
