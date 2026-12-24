@@ -1,0 +1,53 @@
+# vector.toml — R6.10c example collector for shomescale JSONL shipping
+#
+# Option A (simplest): shomescale-logship writes a rotated JSONL file,
+# vector tails it and forwards to a remote collector. Rotation is
+# handled inside shomescale-logship (rename whole files), so the tailed
+# path only ever contains complete lines.
+
+data_dir = "/var/lib/vector"
+
+[sources.shomescale_file]
+type = "file"
+include = ["/var/log/shomescale/shipping.jsonl"]
+read_from = "end"
+
+[transforms.parse]
+type = "remap"
+inputs = ["shomescale_file"]
+source = '''
+. = parse_json!(.message)
+# route by schema/kind: {"schema":"shomescale.log/1","kind":"audit"|"flow"|...}
+if .schema == "shomescale.log/1" && .kind == "audit" {
+    tags = ["shomescale", "audit"]
+} else if .schema == "shomescale.log/1" && .kind == "flow" {
+    tags = ["shomescale", "flow"]
+} else {
+    tags = ["shomescale"]
+}
+'''
+
+[sinks.remote_http]
+type = "http"
+inputs = ["parse"]
+uri = "https://siem.example.internal/ingest/shomescale"
+method = "post"
+encoding.codec = "json"
+framing.method = "newline_delimited"
+compression = "gzip"
+auth.user = "shomescale"
+auth.password.env = "VECTOR_SINK_PASSWORD"   # keep credentials out of this file
+batch.max_bytes = 1048576
+batch.timeout_secs = 2
+buffer.max_bytes = 268435456                 # 256 MiB disk buffer: collector
+                                             # downtime never blocks us either
+
+# Option B (push): point the shomescale-logship config at a vector socket
+# instead of a file:
+#
+#   [sources.shomescale_socket]
+#   type = "socket"
+#   address = "/run/vector/in.sock"   # matches {"type":"socket",
+#                                     #  "path":"/run/vector/in.sock"}
+#   mode = "unix"
+#   framing.method = "newline_delimited"

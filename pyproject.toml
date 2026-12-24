@@ -31,6 +31,8 @@ pg = [
 # P9: real console scripts — `python3 server.py start` is not an install.
 shomescale = "client:main"
 shomescaled = "shomescaled:main"
+# R6.10c: standalone read-only log shipper (file/socket/HTTP JSONL).
+shomescale-logship = "shomescale_logship:main"
 
 [tool.setuptools]
 # Flat-layout single-app repo: list top-level modules explicitly so
@@ -61,6 +63,7 @@ py-modules = [
     "shomescale_metrics",
     "shomescale_health",
     "shomescale_logging",
+    "shomescale_logship",
 ]
 
 [tool.pytest.ini_options]

@@ -1,0 +1,30 @@
+{
+  "source": "coordinator-01",
+  "buffer": {"max_buffer": 10000, "retry_budget": 60},
+  "sinks": [
+    {
+      "type": "file",
+      "path": "/var/log/shomescale/shipping.jsonl",
+      "max_bytes": 10485760,
+      "backup_count": 5
+    },
+    {
+      "type": "http",
+      "url": "https://siem.example.internal/ingest/shomescale",
+      "headers": {"Authorization": "env:SHOMESCALE_SINK_TOKEN"}
+    }
+  ],
+  "sources": {
+    "audit": {
+      "path": "/var/lib/shomescale/audit.jsonl",
+      "from": "head",
+      "interval": 1
+    },
+    "flows": {
+      "path": "/var/lib/shomescale/flows.db",
+      "interval": 5
+    }
+  },
+  "secret_env": ["SHOMESCALE_API_SECRET"],
+  "stats_interval": 300
+}
