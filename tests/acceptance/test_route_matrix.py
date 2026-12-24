@@ -102,7 +102,9 @@ def test_rt01_identical_prefix_ha_pair_accepted(tmp_path):
 # FLIPPED GREEN on feat/s2b-ha-subnet-routers @ J2b (t_42663ac9, 2026-12-22):
 # XPASS(strict) observed on this branch — non-identical overlap keeps the
 # 409 route_conflict naming BOTH nodes (T3 control kept under the D10 HA
-# rule). Unit provenance: tests/test_routes_ha_s2b.py AC2.
+# rule). Unit provenance: tests/test_routes_ha_s2b.py AC2. Also confirmed
+# flipped on S5a F1 (t_2220767b): XPASS here is the designed flip signal
+# named in this row's own marker text — S2 is merged into the train base.
 def test_rt02_nonidentical_overlap_still_conflicts(tmp_path):
     store = _store(tmp_path)
     _mk_router(store, "router-a", "192.168.77.1")

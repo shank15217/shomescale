@@ -158,7 +158,12 @@ PEER_ACTIONS = frozenset({"hello", "get_peers", "get_keys", "rotate",
                           # envelope); get_krl is a least-privilege
                           # public-material read like get_ca.
                           "ca_issue", "get_ca", "get_policy",
-                          "sshcert", "get_krl"})
+                          "sshcert", "get_krl",
+                          # S5a AC5: control-plane relay map distribution —
+                          # get_relay_map hands out the DERPMap-shaped relay
+                          # map, report_home_region stores the node's home
+                          # region for redistribution in get_peers.
+                          "get_relay_map", "report_home_region"})
 
 
 # Window during which a peer's PREVIOUS key may still authenticate, solely

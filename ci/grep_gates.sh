@@ -12,6 +12,23 @@ cd "$(dirname "$0")/.."   # -> repo root
 
 fail=0
 
+# G1b is placed FIRST: on branches where the G5 leg runs red, later
+# legs must not be silently skipped (see t_b2c76822).
+
+echo "== G1b: no committed WG debug keys (audit t_b2c76822) =="
+PRIVPAT='"priv"[[:space:]]*:[[:space:]]*"[A-Za-z0-9+/]{43}="'
+if git ls-files | grep -E '\.dbgkeys\.json$'; then
+  echo "G1b FAIL: debug-key file tracked"; exit 1
+fi
+if git grep -I -n --cached -E "$PRIVPAT" -- ; then
+  echo "G1b FAIL (tripwire): WireGuard private-key literal in tracked content"; exit 1
+fi
+if git rev-list --objects HEAD | grep -F '.dbgkeys.json'; then
+  echo "G1b FAIL (tripwire): debug-key blob in HEAD-reachable history"; exit 1
+fi
+echo "G1b PASS (no committed WG debug keys)"
+
+
 echo "== G5: no process-name KILL INVOCATIONS in python sources =="
 # G5 is a tripwire against killing processes BY NAME (a global pkill/killall
 # nukes other tenants' processes). It matches kill-INVOCATION forms only:

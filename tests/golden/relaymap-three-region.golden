@@ -1,0 +1,106 @@
+{
+  "homeParams": {
+    "regionScore": {
+      "900": 0.8,
+      "901": 1.2
+    }
+  },
+  "home_region": null,
+  "mapVersion": 1,
+  "nodes": [
+    {
+      "canPort80": true,
+      "certName": "sha256-raw:1111111111111111111111111111111111111111111111111111111111111111",
+      "derpPort": 0,
+      "hostName": "relay1.priv.home.arpa",
+      "ipv4": "192.0.2.10",
+      "ipv6": "2001:db8::10",
+      "stunOnly": false,
+      "stunPort": 0
+    },
+    {
+      "canPort80": true,
+      "certName": "sha256-raw:2222222222222222222222222222222222222222222222222222222222222222",
+      "derpPort": 0,
+      "hostName": "relay2.priv.home.arpa",
+      "ipv4": "192.0.2.11",
+      "ipv6": "2001:db8::11",
+      "stunOnly": false,
+      "stunPort": -1
+    }
+  ],
+  "omitDefaultRegions": true,
+  "region_id": 900,
+  "regions": {
+    "900": {
+      "latitude": null,
+      "longitude": null,
+      "nodes": [
+        {
+          "canPort80": true,
+          "certName": "sha256-raw:1111111111111111111111111111111111111111111111111111111111111111",
+          "derpPort": 0,
+          "hostName": "relay1.priv.home.arpa",
+          "ipv4": "192.0.2.10",
+          "ipv6": "2001:db8::10",
+          "stunOnly": false,
+          "stunPort": 0
+        },
+        {
+          "canPort80": true,
+          "certName": "sha256-raw:2222222222222222222222222222222222222222222222222222222222222222",
+          "derpPort": 0,
+          "hostName": "relay2.priv.home.arpa",
+          "ipv4": "192.0.2.11",
+          "ipv6": "2001:db8::11",
+          "stunOnly": false,
+          "stunPort": -1
+        }
+      ],
+      "regionCode": "priv-home",
+      "regionID": 900,
+      "regionName": "Private relay (primary site)",
+      "stunOnly": false
+    },
+    "901": {
+      "latitude": 50.1,
+      "longitude": 8.7,
+      "nodes": [
+        {
+          "canPort80": true,
+          "certName": null,
+          "derpPort": 0,
+          "hostName": "relay3.spoke.home.arpa",
+          "ipv4": "198.51.100.20",
+          "ipv6": "2001:db8:1::20",
+          "stunOnly": false,
+          "stunPort": 0
+        }
+      ],
+      "regionCode": "priv-spoke",
+      "regionID": 901,
+      "regionName": "Private relay (second site)",
+      "stunOnly": false
+    },
+    "902": {
+      "latitude": null,
+      "longitude": null,
+      "nodes": [
+        {
+          "canPort80": false,
+          "certName": null,
+          "derpPort": 0,
+          "hostName": "stun1.priv.home.arpa",
+          "ipv4": "192.0.2.9",
+          "ipv6": "2001:db8::9",
+          "stunOnly": true,
+          "stunPort": 0
+        }
+      ],
+      "regionCode": "priv-stun",
+      "regionID": 902,
+      "regionName": "STUN-only observer (no relay TLS)",
+      "stunOnly": true
+    }
+  }
+}

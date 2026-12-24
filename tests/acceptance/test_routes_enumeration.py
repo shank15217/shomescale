@@ -71,6 +71,18 @@ ALLOWLIST = {
         "the isolated s4c_gw network namespace and is torn down with it "
         "(never a host listener); same pattern as test_netns_s2.py; "
         "S4c t_1cbfe699",
+    "shomescale_relay.py": "S5a relay dataplane (t_8cf58e0d): bind() takes "
+        "operator host:port — default is loopback (tests), deployment "
+        "binds the relay's routable address (one relay per IP, no load "
+        "balancer, per R1 D3); same operator-listener class as server.py",
+    "relay_a.py": "S5-0 ADR bench harness (t_429aca04, docs/adr-relay-"
+        "dataplane.md): developer-run A/B underlay benches; bind 0.0.0.0 "
+        "to measure cross-host relay options on the lab network. Not a "
+        "shipped code path (experiments/); added on S5a F1 t_2220767b",
+    "relay_b.py": "S5-0 ADR bench harness (t_429aca04): see relay_a.py",
+    "shim_b.py": "S5-0 ADR bench harness (t_429aca04): see relay_a.py",
+    "dbg_a4.py": "S5-0 ADR bench debug script (t_429aca04): see relay_a.py",
+    "dbg_a5.py": "S5-0 ADR bench debug script (t_429aca04): see relay_a.py",
 }
 
 LOOPBACK_TOKENS = ("127.0.0.1", "localhost", "LOOPBACK", "::1")
