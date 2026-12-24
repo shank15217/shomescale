@@ -8,6 +8,15 @@ import os
 import re as _re
 
 # ---------------------------------------------------------------------------
+# Release identity (P9: shomescale --version, update downgrade guard)
+# ---------------------------------------------------------------------------
+VERSION = "0.1.0"
+
+# Lowest release that ships `shomescale update` itself. A downgrade target
+# below this can never run update afterwards, so the guard must refuse it.
+UPDATE_MIN_VERSION = "0.1.0"
+
+# ---------------------------------------------------------------------------
 # Network
 # ---------------------------------------------------------------------------
 INTERNAL_NETWORK = "100.64.0.0"

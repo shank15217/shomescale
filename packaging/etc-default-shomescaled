@@ -1,0 +1,5 @@
+# Options for /usr/lib/systemd/system/shomescaled.service
+# Word-split; keep flags space-separated. Examples:
+#   SHOMESCALED_ARGS="--ephemeral"
+#   SHOMESCALED_ARGS="--encrypt-state"    # requires TPM 2.0 (unit fails closed)
+SHOMESCALED_ARGS=""

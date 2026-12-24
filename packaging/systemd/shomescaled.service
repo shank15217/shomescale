@@ -1,0 +1,20 @@
+[Unit]
+Description=shomescale mesh daemon
+Documentation=man:shomescale(1)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=-/etc/default/shomescaled
+Environment=SHOMESCALE_STATE_DIR=/var/lib/shomescale
+StateDirectory=shomescale
+ExecStart=/usr/bin/shomescaled ${SHOMESCALED_ARGS}
+Restart=on-failure
+RestartSec=2
+# Identity + metrics/health snapshots live under /var/lib/shomescale and
+# survive package upgrades (StateDirectory is never removed on upgrade).
+KillMode=control-group
+
+[Install]
+WantedBy=multi-user.target

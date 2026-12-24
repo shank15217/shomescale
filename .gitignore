@@ -20,3 +20,5 @@ server.pid
 uv.lock
 .worktrees/
 shomescale.egg-info/
+dist/
+packaging/rpm-staging/

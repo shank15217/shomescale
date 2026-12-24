@@ -27,14 +27,21 @@ pg = [
     "psycopg[binary]>=3.1",
 ]
 
+[project.scripts]
+# P9: real console scripts — `python3 server.py start` is not an install.
+shomescale = "client:main"
+shomescaled = "shomescaled:main"
+
 [tool.setuptools]
 # Flat-layout single-app repo: list top-level modules explicitly so
 # setuptools does not try auto-discovery over the repo root.
 py-modules = [
     "server",
     "client",
+    "shomescaled",
     "client_daemon",
     "client_dns",
+    "client_resolvers",
     "client_wireguard",
     "shared",
     "shomescale_dns",
@@ -45,6 +52,8 @@ py-modules = [
     "shomescale_protocol",
     "shomescale_transport",
     "shomescale_rotation",
+    "shomescale_state",
+    "shomescale_lifecycle",
     "shomescale_store",
     "shomescale_store_acls",
     "shomescale_audit",

@@ -1,0 +1,12 @@
+#!/bin/sh
+# remove: package files gone (state under /var/lib/shomescale intentionally
+# survives; DNS already reverted in prerm). purge: drop config + sshd drop-in.
+if [ "$1" = "purge" ]; then
+    rm -f /etc/ssh/sshd_config.d/shomescale.conf
+    rm -f /etc/default/shomescaled
+    rm -rf /etc/shomescale
+    if [ -d /run/systemd/system ]; then
+        systemctl daemon-reload || true
+    fi
+fi
+exit 0

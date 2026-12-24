@@ -1,0 +1,22 @@
+#!/bin/sh
+set -e
+if [ "$1" = "configure" ]; then
+    install -d -m 0700 /var/lib/shomescale
+    install -d -m 0755 /etc/shomescale
+    # CA trust drop-in (R5 §5.2): enable ONLY with a real, non-empty CA file.
+    if [ -d /etc/ssh/sshd_config.d ]; then
+        if [ -s /etc/shomescale/trusted_ca_keys.pub ]; then
+            install -m 0644 /usr/share/shomescale/sshd/shomescale.conf \
+                /etc/ssh/sshd_config.d/shomescale.conf
+        else
+            install -m 0644 /usr/share/shomescale/sshd/shomescale.conf.disabled \
+                /etc/ssh/sshd_config.d/shomescale.conf
+        fi
+    fi
+    if [ -d /run/systemd/system ]; then
+        systemctl daemon-reload || true
+        # We deliberately do NOT start or enable shomescaled: enrol first
+        # with `shomescale register`, then
+        # `systemctl enable --now shomescaled`.
+    fi
+fi
