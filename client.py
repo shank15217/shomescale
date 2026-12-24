@@ -650,7 +650,6 @@ def cmd_diag(paths):
     ladder_file = os.path.join(os.path.dirname(paths["config"]),
                                "path_state.json")
     try:
-        import json
         from client_path import render_ladder
         with open(ladder_file) as f:
             payload = json.load(f)
