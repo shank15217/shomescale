@@ -375,10 +375,10 @@ class TestNetmap:
             {"name": "node-a1", "internal_ip": "100.64.0.2", "pubkey": "APUB",
              "endpoint": "1.2.3.4:51820"},
             {"name": "node-b1", "internal_ip": "100.64.0.3", "pubkey": "BPUB",
-             "endpoint": "5.6.7.8:51820"}], config_epoch=7)
+             "endpoint": "5.6.7.8:51820"}], policy_epoch=7)
         assert netmap["policy_version"] == 3
         assert netmap["policy_hash"] == eng.policy_hash
-        assert netmap["config_epoch"] == 7
+        assert netmap["policy_epoch"] == 7
         assert [p["name"] for p in netmap["peers"]] == ["node-b1"]  # self excluded
         entry = netmap["peers"][0]
         assert entry["allowed_ips"] == ["100.64.0.3/32"]

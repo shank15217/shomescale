@@ -44,7 +44,6 @@ import client_nat
 logger = logging.getLogger("shomescale-store")
 
 EPOCH_FILE_SUFFIX = ".epoch.json"
-STORE_STATE_FILE = "store_state.json"
 SEQ_FILE_SUFFIX = ".seq.json"
 
 # How many recent netmap frames one watch window retains. A reconnecting
@@ -81,7 +80,7 @@ class PeersStore(RoutesStoreMixin, DnsPolicyStoreMixin):
 
     Key lifecycle (R2.5): every key carries an optional ``expires_at``
     (see shomescale_lifecycle). Enforcement is "empty netmap + peer-side
-    drop", propagated by ONE ``config_epoch`` bump per transition:
+    drop", propagated by ONE policy epoch bump per transition:
     an expired node receives an empty peer list and cannot fetch key
     material, and every OTHER peer's next map omits it. The server clock
     is injectable via ``set_clock`` (tests/HA never sleep on wall time).
@@ -147,9 +146,6 @@ class PeersStore(RoutesStoreMixin, DnsPolicyStoreMixin):
             os.path.join(base_dir, ident.SERVER_IDENTITY_FILE))
         self.devices = ident.DeviceEngine(
             os.path.join(base_dir, ident.DEVICES_FILE), self.signer)
-        self._state_file = os.path.join(base_dir, STORE_STATE_FILE)
-        self.config_epoch = 0           # monotonic netmap/ACL epoch (S6)
-        self._load_state()
         self.audit = lifecycle.AuditLog(
             os.path.join(base_dir, lifecycle.AUDIT_FILE),
             clock=lambda: self.clock())
@@ -253,23 +249,6 @@ class PeersStore(RoutesStoreMixin, DnsPolicyStoreMixin):
         self.clock = clock
         self.keys.clock = clock
 
-    def _load_state(self):
-        if os.path.exists(self._state_file):
-            try:
-                with open(self._state_file) as f:
-                    data = json.load(f)
-                self.config_epoch = int(data.get("config_epoch", 0))
-            except Exception:
-                self.config_epoch = 0
-
-    def _bump_epoch_unlocked(self):
-        """Advance the netmap epoch and persist it IMMEDIATELY (a crash
-        must not rewind it: peers cached an epoch-N map)."""
-        self.config_epoch += 1
-        shared.write_private_json(self._state_file,
-                                  {"config_epoch": self.config_epoch})
-        return self.config_epoch
-
     def _is_expired_unlocked(self, uid) -> bool:
         """Expiry verdict for a KNOWN uid (never for revoked ones:
         revocation is the stricter, separate state)."""
@@ -302,7 +281,7 @@ class PeersStore(RoutesStoreMixin, DnsPolicyStoreMixin):
                                "emptied, peers drop it on next map",
                                info.get("name"), uid)
         if transitions:
-            self._bump_epoch_unlocked()
+            self._bump_unlocked()
         return transitions
 
     def enforce_expiry(self):
@@ -737,7 +716,7 @@ class PeersStore(RoutesStoreMixin, DnsPolicyStoreMixin):
             self.peers[uid]["key_expired"] = False
             self.audit.emit("peer_revoked", device_id=uid,
                             name=self.peers[uid].get("name"))
-            self._bump_epoch_unlocked()
+            self._bump_unlocked()
             self._save_unlocked()
             # S6b: revocation is exactly the policy mutation the epoch
             # exists to certify; a bump here is what makes "the
@@ -785,7 +764,7 @@ class PeersStore(RoutesStoreMixin, DnsPolicyStoreMixin):
             self.peers[uid]["revoked"] = False
             self.audit.emit("peer_unrevoked", device_id=uid,
                             name=self.peers[uid].get("name"))
-            self._bump_epoch_unlocked()
+            self._bump_unlocked()
             self._save_unlocked()
             # S6b: an un-revocation is a POLICY change — certify it.
             self._bump_unlocked()
@@ -835,13 +814,13 @@ class PeersStore(RoutesStoreMixin, DnsPolicyStoreMixin):
                             minutes=minutes, expires_at=new_expires,
                             was_expired=was_expired)
             if was_expired:
-                self._bump_epoch_unlocked()
+                self._bump_unlocked()
             self._save_unlocked()
             return True, {"status": "ok", "uuid": uid,
                           "name": self.peers[uid].get("name"),
                           "key_expires_at": new_expires,
                           "extended_minutes": minutes,
-                          "config_epoch": self.config_epoch}
+                          "policy_epoch": self.policy_epoch}
 
     def set_key_expiry(self, name_or_uuid, days=None, disable=None):
         """Per-device expiry policy: `days` (1..180), or
@@ -874,13 +853,13 @@ class PeersStore(RoutesStoreMixin, DnsPolicyStoreMixin):
                                 key_expires_at=expires_at,
                                 reason="policy-set")
             if was_expired and not self._is_expired_unlocked(uid):
-                self._bump_epoch_unlocked()
+                self._bump_unlocked()
             self._save_unlocked()
             return True, {"status": "ok", "uuid": uid,
                           "name": self.peers[uid].get("name"),
                           "key_expires_at": expires_at,
                           "expiry_disabled": disabled,
-                          "config_epoch": self.config_epoch}
+                          "policy_epoch": self.policy_epoch}
 
     # -- public, lock-protected methods --
 
@@ -1109,7 +1088,7 @@ class PeersStore(RoutesStoreMixin, DnsPolicyStoreMixin):
                 self.audit.emit(lifecycle.EVENT_ROTATED, device_id=device_id,
                                 name=name, key_generation=res[1],
                                 path="enroll-recovery")
-                self._bump_epoch_unlocked()
+                self._bump_unlocked()
                 self._save_unlocked()
                 rec = self.devices.get(device_id) or {}
                 return True, {
@@ -1319,7 +1298,7 @@ class PeersStore(RoutesStoreMixin, DnsPolicyStoreMixin):
             self.audit.emit(lifecycle.EVENT_ROTATED, device_id=device_id,
                             name=info["name"], key_generation=gen,
                             path="rotate")
-            self._bump_epoch_unlocked()
+            self._bump_unlocked()
             self._save_unlocked()
 
         return True, {
@@ -1368,8 +1347,6 @@ class PeersStore(RoutesStoreMixin, DnsPolicyStoreMixin):
                         "key_generation": gen,
                         "privkey": privkey,
                     })
-            if rotated:
-                self._bump_epoch_unlocked()
             self._save_unlocked()
             if rotated:
                 self._bump_unlocked()
@@ -1784,7 +1761,6 @@ class PeersStore(RoutesStoreMixin, DnsPolicyStoreMixin):
             "key_expired": sum(1 for p in peers if p["key_expired"]),
             "policy_epoch": self.policy_epoch,
             "netmap_seq": self.netmap_seq,
-            "config_epoch": self.config_epoch,
             "writer_lease": "held" if self.holds_write_lease else "standby",
             "peers": peers,
         }

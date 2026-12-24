@@ -920,7 +920,7 @@ class PgStore:
 
     def revoke_peer(self, name_or_uuid):
         """Revoke a peer by name or uuid. One transaction: flags the
-        keyset revoked, marks the peer offline, bumps config_epoch."""
+        keyset revoked, marks the peer offline, bumps the policy epoch + netmap seq."""
         with self.lock:
             self._connect()
             try:

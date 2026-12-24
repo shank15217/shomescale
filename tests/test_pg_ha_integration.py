@@ -238,7 +238,7 @@ def test_admin_revoke_unrevoke_over_wire(clean_pg_dsn, tmp_path):
     contract shared with the JSON backend:
       * revoked peer vanishes from every other peer's get_peers view,
       * its authenticated hello is denied with the unified revoked:true,
-      * config_epoch bumps (membership mutation),
+      * policy_epoch/netmap_seq bumps (membership mutation),
       * unrevoke lifts the flag but the peer returns ONLY after its own
         hello (online stays FALSE until it checks in).
     """

@@ -167,7 +167,8 @@ def test_peers_drop_expired_node_within_one_epoch(tmp_path):
                            key_expiry_days=90)
     uid_b = b["uuid"]
 
-    epoch_before = store.config_epoch
+    epoch_before = store.policy_epoch
+    seq_before = store.netmap_seq
     assert any(p["uuid"] == uid_b
                for p in store.get_peers(source_name="router"))
 
@@ -177,11 +178,11 @@ def test_peers_drop_expired_node_within_one_epoch(tmp_path):
     assert all(p["uuid"] != uid_b for p in view), \
         "peers' next map still carries the expired node"
     # exactly ONE epoch bump for the transition, no re-bump on later polls
-    assert store.config_epoch == epoch_before + 1
+    assert store.policy_epoch == epoch_before + 1
     store.get_peers(source_name="router")
     store.get_status()
-    assert store.config_epoch == epoch_before + 1
-    assert store.get_status()["netmap_seq"] == store.config_epoch
+    assert store.policy_epoch == epoch_before + 1
+    assert store.get_status()["netmap_seq"] == seq_before + 1
 
 
 # ---------------------------------------------------------------------------
@@ -331,7 +332,7 @@ def test_expired_node_authenticates_but_is_confined(tmp_path):
                   "privkey": peer["node_priv"]})
         assert r["status"] == "ok"
         assert all(p["name"] != "edge1" for p in r["peers"])
-        assert r["config_epoch"] >= 1
+        assert r["epoch"] >= 1
     finally:
         srv.stop()
 
@@ -587,11 +588,12 @@ def test_lifecycle_state_survives_store_restart(tmp_path):
         time.time() - lifecycle.CLOCK_SKEW_TOLERANCE_SECONDS - 1)
     store.keys._save()
     store.enforce_expiry()
-    epoch = store.config_epoch
+    epoch = store.policy_epoch
     assert epoch >= 1
 
+    store.release_writer_lease()  # S6b: graceful shutdown hands off the lease
     reopened = PeersStore(path)
-    assert reopened.config_epoch == epoch          # epoch never rewinds
+    assert reopened.policy_epoch == epoch          # epoch never rewinds
     assert reopened.get_status()["key_expired"] == 1
     assert reopened.get_peers(source_uuid=uid) == []
 

@@ -502,7 +502,7 @@ class AuditLog:
                details: Optional[Dict[str, Any]] = None,
                policy_version: Optional[int] = None,
                policy_hash: Optional[str] = None,
-               config_epoch: Optional[int] = None,
+               policy_epoch: Optional[int] = None,
                ts: Optional[float] = None) -> Dict[str, Any]:
         """Append one event. The ONLY write path into the live chain.
 
@@ -534,7 +534,7 @@ class AuditLog:
             "details": details,
             "policy_version": policy_version,
             "policy_hash": policy_hash,
-            "config_epoch": config_epoch,
+            "policy_epoch": policy_epoch,
         }
         with self._lock:
             fd = os.open(self.path,

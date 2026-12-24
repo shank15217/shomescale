@@ -153,6 +153,12 @@ ROUTE_TABLE = {
     # R2.6 lock relay: publish = state change, since-read = public chain
     # material like get_ca.
     "lock_aum_publish": {"class": CONFIG, "audit": "lock_aum_published"},
+    # P2 DNS policy stack (train-side classification; DNS audit rides
+    # the policy-events sidecar, the chain records policy changes).
+    "set_device_prefs": {"class": CONFIG, "audit": "device_prefs_updated"},
+    "set_dns_policy": {"class": CONFIG, "audit": "dns_policy_updated"},
+    "get_dns_policy": {"class": READ, "audit": None},
+    "get_dns_audit": {"class": READ, "audit": None},
     "lock_aum_since": {"class": READ, "audit": None,
                        "reason": "public chain material; no state change"},
     "nodekey_sig_publish": {"class": CONFIG,
@@ -161,7 +167,7 @@ ROUTE_TABLE = {
 
 
 def _epoch_of(store):
-    """config_epoch for audit context, tolerant of both store backends."""
+    """policy epoch for audit context, tolerant of both store backends."""
     epoch = getattr(store, "epoch", None)
     if isinstance(epoch, int):
         return epoch
@@ -191,14 +197,14 @@ def _emit_audit(audit, action, actor, target=None, diff=None, details=None,
     if audit is None:
         return
     policy_version, policy_hash = (None, None)
-    config_epoch = None
+    policy_epoch = None
     if store is not None:
         policy_version, policy_hash = _policy_context(store)
-        config_epoch = _epoch_of(store)
+        policy_epoch = _epoch_of(store)
     try:
         audit.append(action, actor, target=target, diff=diff,
                      details=details, policy_version=policy_version,
-                     policy_hash=policy_hash, config_epoch=config_epoch)
+                     policy_hash=policy_hash, policy_epoch=policy_epoch)
     except Exception:
         logger.critical(
             "AUDIT APPEND FAILED for action=%s actor=%s/%s — the audit "
@@ -1124,10 +1130,6 @@ def _dispatch_peer(action, req, ident, addr, store, audit=None):
                 # (a standby raised StoreUnavailable above). Clients gate
                 # acceptance on this flag (EpochGuard lease gate).
                 "lease_confirmed": True}
-        # R2.5: lifecycle/config-change counter, distinct from the HA
-        # wire epoch; only backends that track it advertise it.
-        if hasattr(store, "config_epoch"):
-            resp["config_epoch"] = store.config_epoch
         # P2: the DNS policy document rides the netmap (design decision:
         # DNS is state delivered in the peer payload; the client renders
         # and materialises it locally, so a later directory outage cannot

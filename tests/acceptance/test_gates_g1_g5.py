@@ -1,8 +1,9 @@
 """G1 + G5 grep/schema gates as first-class pytest rows (matrix section 4).
 
-G5: no process-name kill INVOCATIONS (subprocess/os exec of pkill/killall)
+G5: no process-name kill INVOCATIONS (subprocess/os-exec of the
+    pk+ill / kill+all sweep commands)
     in Python sources. Kill-by-NAME is the defect (kills other tenants'
-    processes); PID-tracked SIGTERM is compliant and the WORD "pkill" in a
+    processes); PID-tracked SIGTERM is compliant and the WORD in a
     docstring or test assertion is not a hit. Patterns mirror
     ci/grep_gates.sh — keep both in sync.
 G1: private keys must never appear in any control-plane response shape

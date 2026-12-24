@@ -1103,7 +1103,7 @@ class PolicyEngine:
         return out
 
     def compile(self, name: str, peers: Optional[Sequence[Dict[str, Any]]] = None,
-                config_epoch: int = 0) -> Dict[str, Any]:
+                policy_epoch: int = 0) -> Dict[str, Any]:
         """Per-node netmap for ``name`` (design §6.3): minimal, deny-by-default.
 
         Only peers visible in both directions are included; each peer carries
@@ -1131,7 +1131,7 @@ class PolicyEngine:
             "peers": out_peers,
             "policy_version": self.policy_version,
             "policy_hash": self.policy_hash,
-            "config_epoch": config_epoch,
+            "policy_epoch": policy_epoch,
         }
 
     # -- dashboard duck-type -------------------------------------------------

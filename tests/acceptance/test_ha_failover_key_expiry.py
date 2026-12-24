@@ -366,12 +366,6 @@ def test_ha07_no_duplicate_ip_across_100_failovers(tmp_path):
 # ---------------------------------------------------------------------------
 
 @pytest.mark.acceptance(id="KEY-03")
-@pytest.mark.xfail(
-    strict=True,
-    reason="KEY-03 RED (R2.5): KeyEngine has no expiry at all (no clock "
-           "injection, no expires_at, no tagged-device disable, no admin "
-           "extend) — R2 7.5 defaults: node key 180 d, config 1..180, tagged "
-           "expiry-disabled, rescue extend 30 min; clock ONLY via F6 FakeClock")
 def test_key03_expiry_defaults_with_injected_clock(tmp_path):
     from shomescale_rotation import KeyEngine
 
