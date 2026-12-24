@@ -12,6 +12,7 @@ import json
 import logging
 import os
 import sys
+import time
 
 import shared
 from shomescale_protocol import send_json, recv_json
@@ -39,6 +40,11 @@ def _resolve_paths():
         "wg_conf": os.path.join(d, "wg0.conf"),
         "pid":     os.path.join(d, "client.pid"),
         "log":     os.path.join(d, "client.log"),
+        # P7 snapshot files maintained by the daemon (atomic writes)
+        "health":  os.path.join(d, "health.json"),
+        "metrics": os.path.join(d, "metrics.prom"),
+        # P8 flow store (created only when flows_enabled)
+        "flows":   os.path.join(d, "flows.db"),
     }
 
 
@@ -391,14 +397,53 @@ def cmd_stop(paths):
         os.remove(paths["pid"])
 
 
-def cmd_status(server_host, server_port, paths):
+def cmd_status(server_host, server_port, paths, as_json=False):
     from client_wireguard import is_up
     from client_daemon import daemonize_check_stale, load_config as load_conf
 
     config = load_conf(paths["config"])
     running = daemonize_check_stale(paths["pid"])
+    iface_up = is_up()
+
+    if as_json:
+        # P7: machine-readable status. The health array is the SAME
+        # object the daemon's gauge is computed from (health.json),
+        # plus locally observed conditions. No server round-trip —
+        # `status --json` must work during a control-plane outage.
+        import shomescale_health
+        health_msgs = []
+        if os.path.exists(paths["health"]):
+            try:
+                with open(paths["health"]) as f:
+                    health_msgs = json.load(f).get("messages", [])
+            except (OSError, ValueError):
+                health_msgs = []
+        seen = {m.get("code") for m in health_msgs}
+        for code, active in (("daemon_stopped", not running),
+                             ("interface_down", not iface_up),
+                             ("not_registered", not config)):
+            if active and code not in seen:
+                meta = shomescale_health.HEALTH_CODES[code]
+                health_msgs.append({"code": code,
+                                    "severity": meta["severity"],
+                                    "title": meta["title"],
+                                    "since": None, "ids": {},
+                                    "fields": {"observed_by": "cli"}})
+                seen.add(code)
+        print(json.dumps({
+            "daemon_running": running,
+            "interface_up": iface_up,
+            "name": config["name"] if config else None,
+            "internal_ip": config["internal_ip"] if config else None,
+            "listen_port": config["listen_port"] if config else None,
+            "health": health_msgs,
+            "metrics_file": paths["metrics"]
+                            if os.path.exists(paths["metrics"]) else None,
+        }, indent=2))
+        return
+
     print(f"Daemon running: {running}")
-    print(f"WireGuard interface up: {is_up()}")
+    print(f"WireGuard interface up: {iface_up}")
     if config:
         print(f"Name: {config['name']}")
         print(f"Internal IP: {config['internal_ip']}")
@@ -466,6 +511,88 @@ def cmd_status(server_host, server_port, paths):
                 print(f"Peer fetch failed: {resp.get('msg', resp.get('code'))}")
     else:
         print("Provide --server to fetch online peers.")
+
+
+def cmd_metrics(operation, args, paths):
+    """P7: expose the daemon's Prometheus snapshot (print | write <file>).
+
+    The daemon publishes metrics.prom atomically every tick; this command
+    either shows it or copies it into the node-exporter textfile
+    directory — also atomically (tmp + rename), so a collector never
+    reads a torn file.
+    """
+    import shomescale_metrics
+    source = paths["metrics"]
+    if not os.path.exists(source):
+        print("No metrics snapshot yet (daemon not running with "
+              "metrics_port configured?).")
+        sys.exit(1)
+    with open(source, encoding="utf-8") as f:
+        text = f.read()
+    if operation == "print":
+        sys.stdout.write(text)
+        return
+    # "write": re-publish atomically at the requested path
+    shomescale_metrics.write_textfile(args.file, text)
+    print(f"Metrics written to {args.file}")
+
+
+def cmd_flows(args, paths):
+    """P8: read the local flow store (created only when flows_enabled).
+
+    Table by default; --json for machines; --reconcile shows the
+    double-entry pairing hint; --export/--ingest move reports between
+    nodes (ingested rows are labelled provenance=reported and can never
+    shadow a locally observed row). Exit-node columns stay empty unless
+    flows_exit_fields was configured on the recording node.
+    """
+    import shomescale_flows
+    if not os.path.exists(paths["flows"]):
+        print("No flow store yet — flow visibility is off by default. "
+              "Set flows_enabled=true in config.json and restart the "
+              "daemon to start recording.")
+        sys.exit(1)
+    cfg = _load_config(paths["config"]) or {}
+    node = str(cfg.get("uuid") or "local")
+    store = shomescale_flows.FlowStore(
+        paths["flows"], node=node,
+        exit_fields=bool(cfg.get("flows_exit_fields", False)))
+    try:
+        if args.ingest:
+            with open(args.ingest, encoding="utf-8") as f:
+                report = json.load(f)
+            rows = report.get("rows", report) if isinstance(report, dict) \
+                else report
+            from_node = str(report.get("node", args.from_node)) \
+                if isinstance(report, dict) else args.from_node
+            stats = store.ingest_reported(rows, from_node=from_node)
+            print(f"Ingested {stats['ingested']} reported rows from "
+                  f"{from_node}; {stats['shadowed_local']} shadowed by "
+                  f"local rows; {stats['rejected']} rejected.")
+            return
+        since = time.time() - args.since * 3600.0 if args.since else None
+        if args.export:
+            report = {"node": node,
+                      "rows": store.export_report(since=since)}
+            with open(args.export, "w", encoding="utf-8") as f:
+                json.dump(report, f)
+            print(f"Exported {len(report['rows'])} local rows to "
+                  f"{args.export}")
+            return
+        if args.reconcile:
+            data = store.reconcile()
+            if args.json:
+                print(json.dumps(data, indent=2))
+            else:
+                print(shomescale_flows.render_table(data))
+            return
+        data = store.rows(limit=args.limit, since=since)
+        if args.json:
+            print(json.dumps(data, indent=2))
+        else:
+            print(shomescale_flows.render_table(data))
+    finally:
+        store.close()
 
 
 def cmd_diag(paths):
@@ -1391,6 +1518,36 @@ def main():
     p_stat = subparsers.add_parser("status")
     p_stat.add_argument("--server")
     p_stat.add_argument("--server-port", type=int, default=shared.DEFAULT_PORT)
+    p_stat.add_argument("--json", action="store_true",
+                        help="machine-readable status incl. the P7 health "
+                             "array (local only; works offline)")
+
+    p_metrics = subparsers.add_parser(
+        "metrics", help="P7 metrics snapshot (node-exporter textfile)")
+    metrics_sub = p_metrics.add_subparsers(dest="metrics_command",
+                                           required=True)
+    metrics_sub.add_parser("print", help="Print current Prometheus text")
+    m_write = metrics_sub.add_parser(
+        "write", help="Atomically publish for the textfile collector")
+    m_write.add_argument("file", help="Target .prom file path")
+
+    p_flows = subparsers.add_parser(
+        "flows", help="P8 opt-in local flow visibility (off by default)")
+    p_flows.add_argument("--json", action="store_true",
+                         help="machine-readable rows / reconcile")
+    p_flows.add_argument("--limit", type=int, default=200)
+    p_flows.add_argument("--since", type=float, metavar="HOURS",
+                         help="only flows active in the last HOURS hours")
+    p_flows.add_argument("--reconcile", action="store_true",
+                         help="double-entry pairing hint (local vs "
+                              "peer-reported)")
+    p_flows.add_argument("--export", metavar="FILE",
+                         help="write local rows as a JSON report for a peer")
+    p_flows.add_argument("--ingest", metavar="FILE",
+                         help="ingest a peer report as provenance=reported")
+    p_flows.add_argument("--from-node", default="peer",
+                         help="peer identity for --ingest (trusted "
+                              "transport context, clamps row claims)")
 
     subparsers.add_parser("diag", help="read-only dataplane diagnostics")
 
@@ -1597,7 +1754,12 @@ def main():
     elif args.command == "stop":
         cmd_stop(paths)
     elif args.command == "status":
-        cmd_status(args.server, args.server_port, paths)
+        cmd_status(args.server, args.server_port, paths,
+                   as_json=args.json)
+    elif args.command == "metrics":
+        cmd_metrics(args.metrics_command, args, paths)
+    elif args.command == "flows":
+        cmd_flows(args, paths)
     elif args.command == "diag":
         cmd_diag(paths)
     elif args.command == "lock":

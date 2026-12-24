@@ -375,6 +375,27 @@ class PathManager:
             }
         return snap
 
+    def path_labels(self):
+        """{pubkey: vendor path label} for P7 metrics (direct/relay split).
+
+        Vendor label set (shomescale_metrics.PATHS): direct_ipv4,
+        direct_ipv6, relay. BLOCKED peers are OMITTED — a peer with no
+        path carries no traffic, and inventing a label for it would
+        mislabel zero-byte series as if they were healthy.
+        """
+        out = {}
+        for key, tr in self._tracks.items():
+            if tr.state == RELAY:
+                out[key] = "relay"
+            elif tr.state in (LAN_DIRECT, OBSERVED_DIRECT):
+                ep = tr.endpoint() or ""
+                host = ep.rsplit(":", 1)[0].strip("[]") if ep else ""
+                if host.count(":") >= 2:
+                    out[key] = "direct_ipv6"
+                else:
+                    out[key] = "direct_ipv4"
+        return out
+
     def take_transitions(self):
         """Drain the event log, keeping only real state changes (report_path
         payload: from != to). Same-state retry evidence stays in the log."""

@@ -58,6 +58,9 @@ py-modules = [
     "shomescale_store_acls",
     "shomescale_audit",
     "shomescale_web",
+    "shomescale_metrics",
+    "shomescale_health",
+    "shomescale_logging",
 ]
 
 [tool.pytest.ini_options]
