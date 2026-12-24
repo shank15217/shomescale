@@ -76,8 +76,10 @@ SCOPE_KEYS_ROTATE = "keys:rotate"
 SCOPE_ACLS_RELOAD = "acls:reload"
 SCOPE_KEYS_REVOKE = "keys:revoke"
 SCOPE_ROUTES_ADMIN = "routes:admin"
+# R2.4 enrollment administration: auth keys, device approval, tag minting.
+SCOPE_ENROLL_MANAGE = "enroll:manage"
 ALL_SCOPES = (SCOPE_STATUS_READ, SCOPE_KEYS_ROTATE, SCOPE_ACLS_RELOAD,
-              SCOPE_KEYS_REVOKE, SCOPE_ROUTES_ADMIN)
+              SCOPE_KEYS_REVOKE, SCOPE_ROUTES_ADMIN, SCOPE_ENROLL_MANAGE)
 
 # Action -> required admin scope. Anything here REQUIRES an authenticated
 # scoped admin credential.
@@ -90,11 +92,30 @@ ADMIN_ACTIONS = {
     "approve_route": SCOPE_ROUTES_ADMIN,
     "revoke_route": SCOPE_ROUTES_ADMIN,
     "list_routes": SCOPE_ROUTES_ADMIN,
+    # R2.4 enrollment plane (auth keys + device approval). Kept in ONE
+    # scope: minting an enrollment credential and approving its devices
+    # are the same authority (tagOwners further gates WHAT a key may
+    # carry, independent of WHO may mint).
+    "keys_create": SCOPE_ENROLL_MANAGE,
+    "keys_list": SCOPE_ENROLL_MANAGE,
+    "keys_revoke": SCOPE_ENROLL_MANAGE,
+    "approve": SCOPE_ENROLL_MANAGE,
+    "unapprove": SCOPE_ENROLL_MANAGE,
+    "pending_list": SCOPE_ENROLL_MANAGE,
+    "set_approval": SCOPE_ENROLL_MANAGE,
 }
 
 # Actions that REQUIRES an authenticated peer identity.
-PEER_ACTIONS = frozenset({"hello", "get_peers", "get_keys",
-                          "report_path"})
+# `logout` (R2.4): an ephemeral node removes itself immediately (S6);
+# a persistent node is merely marked offline.
+PEER_ACTIONS = frozenset({"hello", "get_peers", "get_keys", "rotate",
+                          "report_path", "logout",
+                          # R2.6 tailnet lock (opaque relay carrier):
+                          # any authenticated peer may publish/replicate
+                          # AUMs and node-key signatures; validation is
+                          # done exclusively by NODES, never here.
+                          "lock_aum_publish", "lock_aum_since",
+                          "nodekey_sig_publish"})
 
 
 # Window during which a peer's PREVIOUS key may still authenticate, solely
@@ -461,11 +482,17 @@ def check_enroll_token(provided):
 # ---------------------------------------------------------------------------
 
 def authed_request(host, port, req, peer=None, admin=None,
-                   enroll_token=None, timeout=10, connect=None):
+                   enroll_token=None, timeout=10, connect=None,
+                   proof_fields=None):
     """Send `req`, transparently completing the auth challenge if asked.
 
     peer:  {"uuid": str, "privkey": b64}   (from client config.json)
     admin: {"admin_id": str, "secret": str}
+    proof_fields: extra top-level fields for the SECOND (post-challenge)
+        message — carries the v2 rotate payload (new_node_pub, device_sig…)
+        so it rides on the authenticated connection. May be a callable
+        taking the challenge's server_nonce (the v2 rotate signature is
+        bound to it, so the fields can only be built once known).
     Returns the final response dict.
     """
     import socket as _socket
@@ -508,7 +535,13 @@ def authed_request(host, port, req, peer=None, admin=None,
                                 "server issued a challenge we cannot answer")
             auth["server_nonce"] = server_nonce
             auth["proof"] = proof
-            send_json(sock, req)
+            msg2 = req
+            if proof_fields:
+                fields = (proof_fields(server_nonce)
+                          if callable(proof_fields) else proof_fields)
+                msg2 = dict(req)
+                msg2.update(fields)
+            send_json(sock, msg2)
             resp = recv_json(sock)
         return resp
     finally:

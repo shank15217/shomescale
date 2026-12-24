@@ -38,6 +38,8 @@ py-modules = [
     "client_wireguard",
     "shared",
     "shomescale_dns",
+    "shomescale_policy",
+    "shomescale_policy_v3",
     "shomescale_protocol",
     "shomescale_rotation",
     "shomescale_store",

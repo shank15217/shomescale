@@ -27,17 +27,29 @@ import shomescale_auth as auth
 import server as server_mod
 from tests.test_auth import ServerHarness, fake_generate_keypair
 
-PEER_ONLY = ("hello", "get_peers", "get_keys", "report_path")
+PEER_ONLY = ("hello", "get_peers", "get_keys", "report_path", "logout")
+# R2.2: `rotate` is peer-gated but needs a signed payload beyond a bare
+# uuid, so it rides the DENIAL sweeps (all of them) and the gate
+# enumeration, while the bare-payload positive control keeps PEER_ONLY.
+# R2.6 lock relay actions are peer-gated like `rotate` (they carry a
+# payload beyond a bare uuid, and the relayless harness store answers
+# not_supported), so they ride the denial sweeps + gate enumeration but
+# NOT the bare-payload positive control.
+PEER_GATED = PEER_ONLY + ("rotate", "lock_aum_publish", "lock_aum_since",
+                          "nodekey_sig_publish")
 ADMIN_ONLY = ("rotate_keys", "reload_acls", "get_status", "revoke", "unrevoke",
-              "approve_route", "revoke_route", "list_routes")
-ALL_PRIVILEGED = PEER_ONLY + ADMIN_ONLY
+              "approve_route", "revoke_route", "list_routes",
+              # R2.4 enrollment plane (all gated by enroll:manage)
+              "keys_create", "keys_list", "keys_revoke",
+              "approve", "unapprove", "pending_list", "set_approval")
+ALL_PRIVILEGED = PEER_GATED + ADMIN_ONLY
 
 
 def _extra(action, uuid):
     """Minimal extra fields each action needs to reach its real logic."""
     if action == "hello":
         return {"port": 51820}
-    if action == "get_keys":
+    if action in ("get_keys", "rotate"):
         return {"uuid": uuid}
     if action in ("revoke", "unrevoke"):
         return {"peer": "someone"}
@@ -68,11 +80,12 @@ class SweepTestBase(unittest.TestCase):
 
 class TestActionEnumeration(SweepTestBase):
     def test_every_privileged_action_has_exactly_one_gate(self):
-        """PEER_ACTIONS ∪ ADMIN_ACTIONS covers exactly the 8 gated actions.
+        """PEER_ACTIONS ∪ ADMIN_ACTIONS covers exactly the gated actions.
 
         register is the ONLY unauthenticated action (bootstrap trust
         anchor, optional enroll token). Any new action must be added to
-        one of the two gates or this fails.
+        one of the two gates or this fails. (9 actions since R2.2 added
+        the peer-gated `rotate`.)
         """
         gated = set(auth.PEER_ACTIONS) | set(auth.ADMIN_ACTIONS)
         self.assertEqual(gated, set(ALL_PRIVILEGED))
@@ -88,7 +101,7 @@ class TestActionEnumeration(SweepTestBase):
 
 
 class TestAnonymousSweep(SweepTestBase):
-    def test_all_eight_actions_denied_anonymously(self):
+    def test_all_privileged_actions_denied_anonymously(self):
         for action in ALL_PRIVILEGED:
             resp = self.srv.raw({"action": action,
                                  **_extra(action, self.alice_uid)})
@@ -136,7 +149,7 @@ class TestWrongScopeAdminSweep(SweepTestBase):
 
     def test_admin_credential_denied_every_peer_action(self):
         """An admin-hmac credential (any scope) must not satisfy peer gates."""
-        for action in PEER_ONLY:
+        for action in PEER_GATED:
             for ident in ((self.viewer_id, self.viewer_secret),
                           (self.ops_id, self.ops_secret)):
                 resp = self.srv.admin({"action": action,

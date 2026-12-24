@@ -21,6 +21,7 @@ from client_router import RouterApplier, enumerate_interfaces, \
     candidate_routes, filter_local_overlaps
 from client_path import PathManager
 import client_nat
+import shomescale_lock as lockmod
 
 logger = logging.getLogger("shomescale-daemon")
 
@@ -57,6 +58,9 @@ def fetch_my_keys(server_host, server_port, node_id, peer_auth=None):
     """Fetch current keypair from server. Updates config if server gen is newer.
 
     Raises PeerRevokedError when the server reports this node revoked.
+    A v2 (client-generated key) peer gets no private material back: the
+    server answers `rotation_required` plus the current generation, and
+    the daemon must drive v2_key_sync() itself.
     """
     keys_resp = send_request(server_host, server_port, {
         "action": "get_keys", "uuid": node_id
@@ -65,7 +69,91 @@ def fetch_my_keys(server_host, server_port, node_id, peer_auth=None):
         raise PeerRevokedError(keys_resp.get("msg", "Peer revoked"))
     if keys_resp["status"] == "ok" and "keys" in keys_resp:
         return keys_resp["keys"]
+    if keys_resp.get("code") == "rotation_required":
+        return {"rotation_required": True,
+                "key_generation": keys_resp.get("key_generation", 0)}
     return None
+
+
+def _save_config(config_file, config):
+    with open(config_file, "w") as f:
+        json.dump(config, f, indent=2)
+    os.chmod(config_file, 0o600)
+
+
+def v2_key_sync(server_host, server_port, config, config_file, peer_auth,
+                migrate=False):
+    """Client-side node-key rotation for key hierarchy v2 (R2.2).
+
+    Generates a fresh node key and proves possession of BOTH keys, as
+    Tailscale does for key replacement: the CURRENT node key answers the
+    auth-v1 wg-keyproof challenge, and the DEVICE key signs the canonical
+    rotate message bound to this connection's server nonce.
+
+    migrate=True is the one-time hop off the legacy server escrow: the
+    auth envelope is answered with the old (server-minted) private key
+    still held in config.json and the rotate message carries device_pub
+    for the first device binding; the server then DELETES its quarantined
+    private key. The node keeps its uuid, IP, name and ACL position.
+
+    Returns True when the server accepted the new node key and local
+    state was updated.
+    """
+    import shomescale_identity as ident
+    from shomescale_auth import authed_request
+    state_dir = os.path.dirname(config_file) or "."
+    device_pub, device_seed = ident.load_or_create_device_key(state_dir)
+    if migrate:
+        # The current (server-minted) key rides the auth envelope from
+        # config.json; our fresh node key is only PERSISTED once the
+        # server accepts it — a half-written node.key the server has
+        # never seen would poison the next boot.
+        old_pub = config.get("pubkey") or ident.node_pub_for(
+            config["privkey"])
+    else:
+        _old_priv, old_pub = ident.load_or_create_node_key(state_dir)
+    new_priv = ident.new_node_key()
+    new_pub = ident.node_pub_for(new_priv)
+    uid = config["uuid"]
+
+    def proof_fields(server_nonce):
+        msg, sig = ident.sign_rotate(device_seed, uid, old_pub, new_pub,
+                                     server_nonce)
+        fields = {"new_node_pub": new_pub, "rotate": msg,
+                  "device_sig": sig}
+        if migrate:
+            fields["device_pub"] = device_pub
+        return fields
+
+    try:
+        resp = authed_request(server_host, server_port,
+                              {"action": "rotate", "uuid": uid},
+                              peer=peer_auth, proof_fields=proof_fields)
+    except Exception as e:
+        # Coordinator unreachable / protocol too old to even answer /
+        # unusable local state: migration is opportunistic, the node
+        # keeps its current keys and retries next boot.
+        logger.info("v2 migration attempt failed (continuing as-is): %s", e)
+        return False
+    if resp.get("status") != "ok":
+        logger.warning("v2 node-key rotation not accepted (%s): %s",
+                       resp.get("code") or resp.get("status"),
+                       resp.get("msg", ""))
+        return False
+    ident.save_node_key(state_dir, new_priv)
+    config["pubkey"] = new_pub
+    config["key_generation"] = resp.get("key_generation",
+                                        config.get("key_generation", 0) + 1)
+    config["key_schema"] = 2
+    if resp.get("device_id"):
+        config["device_id"] = resp["device_id"]
+    if config.get("privkey"):
+        config["privkey"] = ""  # drop the local copy of the old escrowed key
+    _save_config(config_file, config)
+    peer_auth["privkey"] = new_priv
+    logger.info("Node key rotated client-side (gen %s, device %s)",
+                config["key_generation"], config.get("device_id", uid))
+    return True
 
 
 def handle_revocation(config_file, wg_conf_file=None):
@@ -92,6 +180,19 @@ def handle_revocation(config_file, wg_conf_file=None):
                 os.remove(path)
         except OSError:
             pass
+    # Key hierarchy v2: the node identity lives in state files — a
+    # revoked node must lose them too, or revocation is decorative.
+    # Re-enrollment mints fresh device/node keys (the server refuses the
+    # revoked device record anyway).
+    try:
+        import shomescale_identity as ident
+        state_dir = os.path.dirname(config_file) or "."
+        for name in (ident.NODE_KEY_FILE, ident.DEVICE_KEY_FILE):
+            p = os.path.join(state_dir, name)
+            if os.path.exists(p):
+                os.remove(p)
+    except Exception as e:
+        logger.warning("Could not remove local key files: %s", e)
     try:
         config = load_config(config_file)
         if config:
@@ -101,6 +202,29 @@ def handle_revocation(config_file, wg_conf_file=None):
                 os.chmod(config_file, 0o600)
     except Exception as e:
         logger.warning("Could not wipe private key from config: %s", e)
+
+def lock_filter_peers(engine, peers, state_dir):
+    """R2.6 data-path enforcement: split the netmap by node-key sig.
+
+    A peer whose node key does NOT carry a valid approval signature from
+    a TLK trusted at OUR local head never reaches wg0, dnsmasq or the
+    peer cache. Dropped peers are written to state/locked_out.json with
+    the EXACT approval command an operator must run on a signing node.
+    Pure over `peers`; the only side effect is the locked_out report.
+    """
+    kept, dropped = [], []
+    for p in peers:
+        (kept if engine.verify_peer(p) else dropped).append(p)
+    locked_out = [{"pubkey": p.get("pubkey"), "name": p.get("name"),
+                   "cmd": "client lock sign nodekey:%s tlpub:%s"
+                          % (p.get("pubkey"), engine.tlpub)}
+                  for p in dropped]
+    shared.write_private_json(
+        os.path.join(state_dir, lockmod.LOCKED_OUT_FILE),
+        {"updated": time.time(), "head": engine.head(),
+         "peers": locked_out})
+    return kept, locked_out
+
 
 def _persist_config(config, config_file):
     with open(config_file, "w") as f:
@@ -129,18 +253,36 @@ def run(config, config_file, server_host=None, server_port=None):
 
     # Use UUID for identity if available (newer servers), fall back to name
     node_id = config.get("uuid") or config["name"]
-    # Authenticated identity for every coordination request (shomescale-auth-v1).
-    if not (config.get("uuid") and config.get("privkey")):
-        logger.error("config.json lacks uuid/privkey; server now requires "
-                     "authenticated requests. If this node was revoked, "
-                     "unrevoking it on the server does NOT restore local "
-                     "credentials — the daemon never re-registers itself. "
-                     "Recover manually (README 'Recovering a revoked node'): "
-                     "restore the escrowed keypair into config.json, or "
-                     "re-enroll this node via 'register' behind the "
-                     "enrollment gate.")
+    # Authenticated identity for every coordination request
+    # (shomescale-auth-v1). Key hierarchy v2 (R2.2): the node key comes
+    # from the local state/node.key, NEVER from the server. A legacy node
+    # whose config still holds the server-minted private key makes a
+    # one-time migration attempt now (proving BOTH the old node key and a
+    # fresh device key); if that cannot complete this run the node keeps
+    # operating on the legacy dual-accept path.
+    import shomescale_identity as ident
+    state_dir = os.path.dirname(config_file) or "."
+    has_node_key = os.path.exists(os.path.join(state_dir,
+                                               ident.NODE_KEY_FILE))
+    if config.get("uuid") and config.get("privkey") and not has_node_key:
+        peer_auth = {"uuid": config["uuid"], "privkey": config["privkey"]}
+        if v2_key_sync(server_host, server_port, config, config_file,
+                       peer_auth, migrate=True):
+            config = load_config(config_file)
+            logger.info("Migrated to client-generated keys; the server "
+                        "deleted its quarantined private key for this node")
+    elif has_node_key or config.get("key_schema") == 2:
+        node_priv, _node_pub = ident.load_or_create_node_key(state_dir)
+        peer_auth = {"uuid": config["uuid"], "privkey": node_priv}
+    else:
+        logger.error("config.json lacks uuid/privkey and no local node.key "
+                     "exists; server requires authenticated requests. If "
+                     "this node was revoked, unrevoking it on the server "
+                     "does NOT restore local credentials — the daemon "
+                     "never re-registers itself. Recover manually (README "
+                     "'Recovering a revoked node') or re-enroll via "
+                     "'register'.")
         return
-    peer_auth = {"uuid": config["uuid"], "privkey": config["privkey"]}
 
     # Detect local LAN IP for local mesh (direct LAN connections)
     local_ip = get_local_ip()
@@ -203,10 +345,17 @@ def run(config, config_file, server_host=None, server_port=None):
     active_host, active_port = _server()
     setup_dns(active_host, server_dns_port=53)
 
-    # Fetch current keypair from server (handles key rotation recovery).
+    # Fetch current keypair state from the server (handles rotation
+    # recovery). v2 peers drive their own client-side rotation; legacy
+    # escrowed peers fetch the server-minted keypair.
     # A PeerRevokedError here is fatal-by-design: it propagates.
     keys = fetch_my_keys(*_server(), node_id, peer_auth=peer_auth)
-    if keys:
+    if keys and keys.get("rotation_required"):
+        if keys["key_generation"] > config.get("key_generation", 0) or \
+                config.get("key_schema") != 2:
+            v2_key_sync(*_server(), config, config_file, peer_auth)
+            config = load_config(config_file)
+    elif keys:
         local_gen = config.get("key_generation", 0)
         server_gen = keys["key_generation"]
         if server_gen > local_gen:
@@ -311,6 +460,26 @@ def run(config, config_file, server_host=None, server_port=None):
         beacon_endpoint = canon_beacon
         nat_mgr = PathManager(interface=shared.WG_INTERFACE)
 
+    # --- R2.6 tailnet lock ------------------------------------------------
+    # The TLK is ALWAYS load-or-create (LockEngine ctor does it even when
+    # the lock is off) so this node can sign the moment a chain appears.
+    # Enforcement state lives in our own tka.json: the coordinator only
+    # relays opaque bytes. Adoption of a coordinator-advertised chain is
+    # TOFU-at-enablement (documented limitation, docs/THREAT_MODEL.md).
+    lock_engine = lockmod.LockEngine(state_dir,
+                                     no_state=bool(
+                                         config.get("lock_no_state")))
+    if lock_engine.enabled:
+        logger.info("lock: ENFORCING (head %s, %d signing key(s), "
+                    "can_sign=%s)", str(lock_engine.head())[:12],
+                    lock_engine.key_count(), lock_engine.can_sign())
+    lock_warned = set()   # log-once discipline per warning key
+
+    def _lock_warn_once(key, msg, *args):
+        if key not in lock_warned:
+            lock_warned.add(key)
+            logger.warning(msg, *args)
+
     while not _stop_requested:
         active_host, active_port = _server()
         try:
@@ -343,10 +512,24 @@ def run(config, config_file, server_host=None, server_port=None):
 
             now = time.time()
             if now - last_peer_check > shared.PEER_CHECK_INTERVAL:
-                # Fetch my latest keys from server
+                # Reconcile our keys with the server: legacy escrowed
+                # peers FETCH the server-minted keypair; v2 peers answer
+                # a generation bump with their own proven client-side
+                # rotation (the server cannot mint keys for them).
                 keys = fetch_my_keys(active_host, active_port, node_id,
                                      peer_auth=peer_auth)
-                if keys:
+                if keys and keys.get("rotation_required"):
+                    if keys["key_generation"] > last_key_gen:
+                        logger.info("Forced rotation requested by server: "
+                                    "gen %d -> %d (client-side)",
+                                    last_key_gen, keys["key_generation"])
+                        if v2_key_sync(server_host, server_port, config,
+                                       config_file, peer_auth):
+                            config = load_config(config_file)
+                            last_key_gen = config.get("key_generation",
+                                                      keys["key_generation"])
+                            last_peers_hash = None
+                elif keys:
                     server_gen = keys["key_generation"]
                     if server_gen > last_key_gen:
                         logger.info("Key rotation detected: gen %d -> %d",
@@ -360,6 +543,90 @@ def run(config, config_file, server_host=None, server_port=None):
                         last_key_gen = server_gen
                         # Force WG update regardless of peer hash
                         last_peers_hash = None
+
+                # --- R2.6 lock: replicate chain + self-approval ----------
+                # Fetch (and TOFU-adopt) the AUM chain BEFORE enforcing,
+                # so verification runs against the freshest head we know.
+                if lock_engine.enabled or response.get("lock_head"):
+                    try:
+                        cs = send_request(active_host, active_port,
+                                          {"action": "lock_aum_since",
+                                           "head": lock_engine.head()},
+                                          peer_auth=peer_auth)
+                        if cs.get("status") == "ok":
+                            old_head = lock_engine.head()
+                            adopting = (old_head is None
+                                        and bool(cs.get("aums")))
+                            if cs.get("aums"):
+                                lock_engine.ingest(cs["aums"])
+                            if lock_engine.head() != old_head:
+                                logger.info("lock: chain head -> %s (%d "
+                                            "signing key(s))",
+                                            str(lock_engine.head())[:12],
+                                            lock_engine.key_count())
+                                if adopting:
+                                    logger.warning(
+                                        "lock: ADOPTED the coordinator's "
+                                        "chain (head %s) — first sight is "
+                                        "TOFU. Verify the hash out-of-band: "
+                                        "`client lock verify`",
+                                        str(lock_engine.head())[:12])
+                                # Head move can change who verifies: force
+                                # a wg0 re-sync this tick.
+                                last_peers_hash = None
+                        elif cs.get("code") == "not_supported":
+                            _lock_warn_once(
+                                "backend",
+                                "lock is ON locally but this coordinator's "
+                                "store backend carries no lock relay; the "
+                                "chain cannot replicate — nodes will "
+                                "diverge")
+                    except (ConnectionError, OSError, RuntimeError) as e:
+                        logger.warning("lock chain fetch failed (%s); "
+                                       "enforcing on local TKA state", e)
+                    # Our OWN node key must carry a valid sig too, else WE
+                    # are the peer everyone locks out. Auto self-approve
+                    # iff our TLK is trusted (covers post-rotation re-sig).
+                    if lock_engine.enforcing:
+                        own = config.get("pubkey", "")
+                        own_ok = lock_engine.verify_peer(
+                            {"pubkey": own,
+                             "node_key_sig":
+                                 response.get("own_node_key_sig") or {}})
+                        if not own_ok:
+                            own_sig = lock_engine.sign_own_node_key(own)
+                            if own_sig:
+                                try:
+                                    sig_resp = send_request(
+                                        active_host, active_port,
+                                        {"action": "nodekey_sig_publish",
+                                         "node_pub": own,
+                                         "tlpub": own_sig["tlpub"],
+                                         "sig": own_sig["sig"]},
+                                        peer_auth=peer_auth)
+                                    if sig_resp.get("status") == "ok":
+                                        logger.info(
+                                            "lock: self-approved own node "
+                                            "key under TLK %s",
+                                            own_sig["tlpub"][:24])
+                                    else:
+                                        logger.warning(
+                                            "lock: self-approval publish "
+                                            "failed: %s",
+                                            sig_resp.get("msg"))
+                                except (ConnectionError, OSError,
+                                        RuntimeError) as e:
+                                    logger.warning(
+                                        "lock: self-approval publish error:"
+                                        " %s", e)
+                            else:
+                                _lock_warn_once(
+                                    "own-unsigned",
+                                    "lock: own node key %s… is NOT approved "
+                                    "and local TLK %s… is not in the "
+                                    "signing set. On a signing node run: "
+                                    "`client lock sign nodekey:%s`",
+                                    own[:12], lock_engine.tlpub[:24], own)
 
                 # Fetch peer list. Identity rides the AUTH ENVELOPE
                 # (security-train wg-keyproof), so the server can compute
@@ -376,6 +643,14 @@ def run(config, config_file, server_host=None, server_port=None):
                 if peers_resp.get("code") == 503:
                     logger.warning("Active server is store-unavailable; "
                                    "keeping cached peer set")
+                elif peers_resp.get("status") == "pending_approval":
+                    # R2.4: enrolled but awaiting operator approval — the
+                    # server refuses every netmap until `server approve`.
+                    logger.warning(
+                        "Device %s awaits approval (operator: shomescale "
+                        "server approve %s); no peers served yet.",
+                        config.get("name"),
+                        config.get("device_id") or config.get("uuid", "?"))
                 elif peers_resp.get("status") == "ok":
                     accept, reason = guard.consider(peers_resp)
                     if not accept:
@@ -387,6 +662,23 @@ def run(config, config_file, server_host=None, server_port=None):
                             len(cached_peers), guard.last_good_epoch)
                     else:
                         peers = peers_resp["peers"]
+                        # R2.6 data-path enforcement BEFORE wg0/DNS/cache:
+                        # a peer without a valid node-key approval sig is
+                        # dropped into state/locked_out.json (with the
+                        # exact sign command) and never touches wg0.
+                        if lock_engine.enabled:
+                            peers, locked_out = lock_filter_peers(
+                                lock_engine, peers, state_dir)
+                            if lock_engine.enforcing:
+                                for ent in locked_out:
+                                    _lock_warn_once(
+                                        "drop:" + str(ent["pubkey"]),
+                                        "lock: dropped peer %s (%s…): node "
+                                        "key has no valid approval "
+                                        "signature. Approve it on a signing "
+                                        "node: %s",
+                                        ent["name"],
+                                        str(ent["pubkey"])[:12], ent["cmd"])
                         if features.get("subnet_routing"):
                             # Prefix-collision guard at APPLY time (two homes
                             # both on 192.168.1.0/24 must never install the
