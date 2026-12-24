@@ -11,7 +11,7 @@ import time
 import shared
 from shomescale_ha import (EpochGuard, FailoverManager, load_peer_cache,
                            save_peer_cache, servers_from_config)
-from client_wireguard import (ensure as ensure_wg, generate_conf, get_local_ip, is_up,
+from client_wireguard import (ensure as ensure_wg, generate_conf, get_local_ip, is_configured, is_up,
                                verify_listening_port, restart as wg_restart,
                                update as wg_update, wg_down)
 from client_dns import (setup_dns, clean_dns, resync_dns,
@@ -52,6 +52,33 @@ def _signal_handler(signum, frame):
     global _stop_requested
     _stop_requested = True
     logger.info("Received signal %d, stopping gracefully.", signum)
+
+
+def _write_route_ha_diag(path, route_mgr, route_ha):
+    """S2b: persist the route-HA snapshot `shomescale diag` reads.
+
+    The hairpin line is the standby footgun made visible (R1 §2.8/D10):
+    a router that advertises a prefix AND sees it served via a peer is
+    suppressing the tunnel route instead of hairpinning its own LAN.
+    """
+    line = ("route-ha-hairpin: %s SUPPRESSED (own advertised prefix served "
+            "via tunnel — standby)" % ",".join(sorted(route_mgr.hairpin_suppressed))
+            if route_mgr.hairpin_suppressed else "route-ha-hairpin: clear")
+    doc = {"line": line,
+           "policy": route_ha.get("policy"),
+           "failover_s": route_ha.get("failover_s"),
+           "settle_s": route_ha.get("settle_s"),
+           "prefixes": route_ha.get("prefixes") or [],
+           "blackholes": sorted(route_mgr.blackholes),
+           "hairpin_events": route_mgr.hairpin_events}
+    try:
+        tmp = path + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(doc, f, sort_keys=True)
+        os.replace(tmp, path)
+    except OSError as e:
+        logger.warning("could not persist route-HA diag: %s", e)
+
 
 def load_config(config_file):
     import shomescale_state
@@ -241,7 +268,7 @@ def handle_revocation(config_file, wg_conf_file=None):
     if wg_conf_file is None:
         wg_conf_file = os.path.join(os.path.dirname(config_file), "wg0.conf")
     try:
-        if is_up():
+        if is_configured():
             wg_down(wg_conf_file)
     except Exception as e:
         logger.warning("WireGuard teardown failed: %s", e)
@@ -518,6 +545,9 @@ def _run_daemon(config, config_file, server_host=None, server_port=None):
     state_dir = os.path.dirname(config_file) or "."
     epoch_file = os.path.join(state_dir, "epoch.json")
     peer_cache_file = os.path.join(state_dir, "peers_cache.json")
+    # S2b: route-HA snapshot `shomescale diag` reads (daemon writes,
+    # CLI read-only — same pattern as peers_cache.json).
+    route_ha_diag_file = os.path.join(state_dir, "route_ha.json")
 
     last_good_epoch = config.get("last_good_epoch")
     if last_good_epoch is None and os.path.exists(epoch_file):
@@ -904,8 +934,18 @@ def _run_daemon(config, config_file, server_host=None, server_port=None):
                 req["local_endpoint"] = f"{local_ip}:{config['listen_port']}"
             # S2: advertise LAN prefixes as REQUESTS (T3: approval gates them).
             if router_applier is not None:
-                req["advertised_routes"] = [
-                    c["cidr"] for c in candidate_routes(enumerate_interfaces())]
+                prefixes = [c["cidr"] for c in
+                            candidate_routes(enumerate_interfaces())]
+                # S2b presence gate: with wg0 down this node CANNOT serve a
+                # prefix, so it withdraws its advertisements instead of
+                # staying electable. Withdraw is the fast failover trigger
+                # (ROUTE_FAILOVER_WITHDRAW_S path, client_routes.py); the
+                # FailoverRig mirrors this exact gate.
+                if prefixes and not is_up():
+                    logger.info("wg0 not up: withdrawing advertised routes "
+                                "(S2b HA presence gate)")
+                    prefixes = []
+                req["advertised_routes"] = prefixes
             if nat_mgr:
                 req["nat_type"] = nat_type
             response = send_request(active_host, active_port, req,
@@ -1154,6 +1194,22 @@ def _run_daemon(config, config_file, server_host=None, server_port=None):
                             peers, _skipped = filter_local_overlaps(
                                 peers, enumerate_interfaces())
 
+                        # S2b route-HA wiring. Only when the server actually
+                        # ships route_ha (a pre-S2b server keeps the old
+                        # code path untouched): own approved prefixes arm
+                        # the hairpin guard (warning + diag line), and the
+                        # per-prefix blackhole pins carry the no-fallback
+                        # rule (R1 D10).
+                        route_ha = peers_resp.get("route_ha")
+                        if route_mgr is not None and route_ha is not None:
+                            own = sorted({
+                                r["cidr"] for r in
+                                (peers_resp.get("routes_self") or [])
+                                if r.get("approved") and r.get("present")})
+                            route_mgr.set_own_prefixes(own)
+                            route_mgr.set_blackholes(
+                                route_ha.get("blackholes") or [])
+
                         nat = None
                         if nat_mgr:
                             contexts = nat_mgr.peer_contexts(
@@ -1218,6 +1274,23 @@ def _run_daemon(config, config_file, server_host=None, server_port=None):
                         # up too). Rejected epochs never reach this line.
                         payload_proven["ok"] = True
                         _dns_apply_once()
+                        # S2b: the HA selection state (which router is
+                        # primary, which prefixes are blackholed) can change
+                        # without the peer hash changing — with route_ha in
+                        # the netmap, routes reconcile EVERY peer check,
+                        # the same rollback contract as the router role
+                        # (§7.4: "<= 1 peer-check interval"). The diag
+                        # snapshot feeds `shomescale diag` (hairpin line +
+                        # per-prefix primary visibility).
+                        if route_mgr is not None and route_ha is not None:
+                            try:
+                                route_mgr.tick(peers, features,
+                                               me=config["name"])
+                                _write_route_ha_diag(route_ha_diag_file,
+                                                     route_mgr, route_ha)
+                            except Exception as e:
+                                logger.error("route HA reconcile failed: %s",
+                                             e)
                     last_peer_check = now
                 else:
                     logger.error("Peer fetch rejected: %s", peers_resp.get("msg"))
@@ -1291,7 +1364,7 @@ def _run_daemon(config, config_file, server_host=None, server_port=None):
 
 def stop(config_file):
     """Bring down WireGuard, clean DNS config."""
-    if is_up():
+    if is_configured():
         wg_conf_file = os.path.join(os.path.dirname(config_file), "wg0.conf")
         wg_down(wg_conf_file)
     clean_dns()

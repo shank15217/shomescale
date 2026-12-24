@@ -102,6 +102,9 @@ ADMIN_ACTIONS = {
     "approve_route": SCOPE_ROUTES_ADMIN,
     "revoke_route": SCOPE_ROUTES_ADMIN,
     "list_routes": SCOPE_ROUTES_ADMIN,
+    # S2b (R1 D10): tailnet-wide route-selection policy (stored, explicit).
+    "get_route_policy": SCOPE_ROUTES_ADMIN,
+    "set_route_policy": SCOPE_ROUTES_ADMIN,
     # R2.4 enrollment plane (auth keys + device approval). Kept in ONE
     # scope: minting an enrollment credential and approving its devices
     # are the same authority (tagOwners further gates WHAT a key may

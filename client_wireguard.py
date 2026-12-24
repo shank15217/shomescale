@@ -360,8 +360,11 @@ def wg_down(wg_conf_file="wg0.conf"):
         return False
 
 
-def is_up(wg_interface=WG_INTERFACE):
-    """Check if the WireGuard interface is up."""
+def is_configured(wg_interface=WG_INTERFACE):
+    """True iff the WG interface EXISTS (config loaded in the kernel),
+    regardless of operational state. This is what `wg show` actually
+    proves; teardown call sites need existence, not state (a configured
+    but admin-down device must still be brought down cleanly)."""
     try:
         subprocess.check_call(
             ["wg", "show", wg_interface],
@@ -371,3 +374,27 @@ def is_up(wg_interface=WG_INTERFACE):
         return True
     except subprocess.CalledProcessError:
         return False
+
+
+def is_up(wg_interface=WG_INTERFACE):
+    """True iff the WG interface exists AND is operationally UP.
+
+    `wg show` alone succeeds on an admin-DOWN interface (netlink
+    getdevice is state-independent — verified on the runner 2026-12-22),
+    so existence would keep a dead-data-path router electable and defeat
+    the S2b presence-withdraw gate (the fast failover trigger,
+    ROUTE_FAILOVER_WITHDRAW_S in client_routes.py). Point-to-point
+    devices report operstate UNKNOWN even when running, so the honest
+    evidence is the IFF flags set: UP + LOWER_UP."""
+    try:
+        out = subprocess.check_output(
+            ["ip", "-o", "link", "show", wg_interface],
+            stderr=subprocess.DEVNULL,
+        ).decode()
+    except (subprocess.CalledProcessError, OSError):
+        return False
+    start, end = out.find("<"), out.rfind(">")
+    if start < 0 or end <= start:
+        return False
+    flags = {tok.strip() for tok in out[start + 1:end].split(",")}
+    return "UP" in flags and "LOWER_UP" in flags
