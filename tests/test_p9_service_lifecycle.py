@@ -139,9 +139,11 @@ class TestAtomicWrites:
                 os.remove(os.path.join(st.state_dir(), n))
 
     def test_daemon_and_cli_writers_use_the_atomic_engine(self):
-        """G7 static gate over the three QA-L DEP-01 sites."""
+        """G7 static gate over the QA-L DEP-01 sites (incl. the train's
+        client_daemon._save_config, added after P9 branched)."""
         import client_daemon
         src = (inspect.getsource(client_mod._save_config)
+               + inspect.getsource(client_daemon._save_config)
                + inspect.getsource(client_daemon._persist_config)
                + inspect.getsource(client_daemon.handle_revocation)
                + inspect.getsource(client_daemon.run))

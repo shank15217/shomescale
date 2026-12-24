@@ -146,9 +146,11 @@ def fetch_my_keys(server_host, server_port, node_id, peer_auth=None):
 
 
 def _save_config(config_file, config):
-    with open(config_file, "w") as f:
-        json.dump(config, f, indent=2)
-    os.chmod(config_file, 0o600)
+    # G7 / QA-L DEP-01: route through the single crash-proof writer
+    # (tmp+fsync+os.replace, rotating .bak{1..5}); mode 0600 matches the
+    # old explicit chmod. The live path is never opened for direct write.
+    import shomescale_state
+    shomescale_state.write_json_atomic(config_file, config)
 
 
 def v2_key_sync(server_host, server_port, config, config_file, peer_auth,
