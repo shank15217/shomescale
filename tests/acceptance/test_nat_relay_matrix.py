@@ -343,11 +343,6 @@ NATCHECK_FIELDS = {"udp", "ipv4", "ipv6", "mapping_varies_by_dest",
 
 
 @pytest.mark.acceptance(id="NAT-06")
-@pytest.mark.xfail(strict=True, reason=(
-    "RED NAT-06 (S4c): netcheck-equivalent struct must emit udp, ipv4, ipv6, "
-    "mapping_varies_by_dest, port_mapping, hairpin, udp_blocked (R1 D6) and "
-    "be exposed via `shomescale diag` + report_path; control plane RECORDS it "
-    "but must not select path on self-report"))
 def test_nat06_netcheck_field_set(tmp_path):
     mod = _req(NATCHECK_MODULES, "NAT-06", "S4c t_1cbfe699",
                "R1 D6 netcheck field set")
@@ -366,10 +361,6 @@ def test_nat06_netcheck_field_set(tmp_path):
 
 
 @pytest.mark.acceptance(id="NAT-06")
-@pytest.mark.xfail(strict=True, reason=(
-    "RED NAT-06 (S4c): EIM vs EDM classification from >=2 F3 responders; "
-    "control plane records the self-report but path selection must be driven "
-    "by handshake evidence, not the report (R1 D6)"))
 def test_nat06_eim_vs_edm_classification_from_two_responders():
     mod = _req(NATCHECK_MODULES, "NAT-06", "S4c t_1cbfe699",
                "R1 D6: mapping_varies_by_dest true for EDM")
@@ -418,17 +409,25 @@ class FakePcpGateway(threading.Thread):
                 continue
             except OSError:
                 break
-            if len(data) >= 48 and data[0] == 2 and data[1] & 0x80:  # v2 REQUEST, MAP opcode 1?
+            # S4c harness fix (t_1cbfe699): per RFC 6887 §7 the R bit
+            # (0x80) is set only in RESPONSES; a REQUEST's MAP opcode
+            # byte is 0x01 (bit 7 in a request is the optional S /
+            # short-lifetime bit), so the old `data[1] & 0x80` filter
+            # never matched a real MAP request and everything fell into
+            # the ANNOUNCE branch. The request's Client IP field is at
+            # offset 8 (Figure 2: ver(1) op(1) resv(2) lifetime(4)
+            # client-ip(16)), not 24. ANNOUNCE is opcode 0, not 8.
+            if len(data) >= 48 and data[0] == 2 and (data[1] & 0x7F) == 1:
                 ver, opcode = data[0], data[1]
                 lifetime = struct.unpack("!I", data[4:8])[0]
-                self.mappings[(addr, lifetime, bytes(data[24:40]))] = True
+                self.mappings[(addr, lifetime, bytes(data[8:24]))] = True
                 # ANSWER: v2, opcode|0x80, lifetime echo, epoch (RFC 6887 §19.2)
                 resp = struct.pack("!BBHIII", ver, opcode | 0x80, 0, lifetime,
                                    self.epoch, 0) + b"\x00" * 16 + b"\x00" * 16 + b"\x00" * 12
                 self.sock.sendto(resp, addr)
             else:
-                # ANNOUNCE poll (opcode 8) — answer with current epoch
-                resp = struct.pack("!BBHIII", 2, 8 | 0x80, 0, 0, self.epoch, 0) + b"\x00" * 44
+                # ANNOUNCE poll (opcode 0) — answer with current epoch
+                resp = struct.pack("!BBHIII", 2, 0 | 0x80, 0, 0, self.epoch, 0) + b"\x00" * 44
                 self.sock.sendto(resp, addr)
 
     def stop(self):
@@ -441,11 +440,6 @@ class FakePcpGateway(threading.Thread):
 
 
 @pytest.mark.acceptance(id="NAT-07")
-@pytest.mark.xfail(strict=True, reason=(
-    "RED NAT-07 (S4c): PCP (RFC 6887) then NAT-PMP (RFC 6886) mapper, plain "
-    "UDP to default gateway; 250 ms probe window, 10-min re-verification; "
-    "EPOCH change => re-create mapping; ANNOUNCE => router-reboot path; "
-    "UPnP default-OFF (R1 D7)"))
 def test_nat07_pcp_mapping_created_against_fake_gateway():
     mod = _req(PORTMAP_MODULES, "NAT-07", "S4c t_1cbfe699", "R1 D7 PCP mapper")
     gw = FakePcpGateway()
@@ -462,9 +456,6 @@ def test_nat07_pcp_mapping_created_against_fake_gateway():
 
 
 @pytest.mark.acceptance(id="NAT-07")
-@pytest.mark.xfail(strict=True, reason=(
-    "RED NAT-07 (S4c): PCP EPOCH change (router reboot) must re-create the "
-    "mapping without a DERP fallback (R1 D7/D12 row 'NAT mapping lost')"))
 def test_nat07_epoch_change_recreates_mapping():
     mod = _req(PORTMAP_MODULES, "NAT-07", "S4c t_1cbfe699",
                "R1 D7 EPOCH mismatch => re-create mapping")
