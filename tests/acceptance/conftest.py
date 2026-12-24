@@ -53,3 +53,24 @@ def netns_testbed():
     finally:
         tb.repair()
         tb.cleanup()
+
+
+@pytest.fixture(autouse=True)
+def _quiesce_lab_transports(request):
+    """Deterministic teardown between netns rows (t_38500a03).
+
+    A row that fails mid-body (strict-xfail rows run their bodies) may
+    leak a lab ClientPath: daemon thread, wg0 interfaces and a UDP splice
+    in qah-mid that keep touching whatever the next row builds. Sweep
+    after every netns-tier row. Guarded import: the ladder facade is
+    branch-optional for this red-first suite."""
+    yield
+    if request.node.get_closest_marker("netns") is None:
+        return
+    try:
+        import client_path
+    except ImportError:
+        return
+    quiesce = getattr(client_path, "quiesce_lab_transports", None)
+    if quiesce is not None:
+        quiesce()

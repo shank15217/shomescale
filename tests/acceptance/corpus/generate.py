@@ -118,7 +118,9 @@ def json_payloads():
         # (1000) on Python <3.12, where the JSON encoder counts each level
         # against it (3.12+ has a separate 5000-level C recursion budget),
         # and the corpus must stay deterministic and hash-lockable across
-        # interpreter versions.
+        # interpreter versions. This also fixes the F5 corpus gate drift on
+        # recent CPython 3.11.x patch releases (C recursion guard rejected
+        # json.dumps; failed F5 on every branch, S4b E2 t_81f436ac).
         # Do NOT switch back to json.dumps — it breaks the 3.9-3.11 CI legs.
         "json-depth-bomb-1k-list": "[" * 1000 + '"leaf"' + "]" * 1000,
         "json-key-huge": json.dumps({"k" * 100000: 1}),

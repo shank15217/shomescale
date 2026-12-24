@@ -464,21 +464,23 @@ class TestHealth:
         def fake_track(key, state, endpoint):
             ctx = {"name": "n-" + key, "pubkey": key}
             ladder = []
-            if state in (client_path.LAN_DIRECT, client_path.OBSERVED_DIRECT,
-                         client_path.RELAY):
+            if state in (client_path.DIRECT_LAN, client_path.DIRECT_WAN,
+                         client_path.PEER_RELAY, client_path.DERP_RELAY):
                 ladder = [state]
                 ctx[state] = endpoint
             tr = client_path._PeerTrack(ctx, ladder, 0)
             pm._tracks[key] = tr
             return tr
 
-        fake_track("KA=", client_path.LAN_DIRECT, "192.168.1.9:51820")
-        fake_track("KB=", client_path.OBSERVED_DIRECT, "[fd00::5]:51820")
-        fake_track("KC=", client_path.RELAY, "100.64.0.9:443")
+        fake_track("KA=", client_path.DIRECT_LAN, "192.168.1.9:51820")
+        fake_track("KB=", client_path.DIRECT_WAN, "[fd00::5]:51820")
+        fake_track("KC=", client_path.PEER_RELAY, "100.64.0.9:443")
+        fake_track("KE=", client_path.DERP_RELAY, "derp1:443")
         fake_track("KD=", client_path.BLOCKED, "")
         assert pm.path_labels() == {"KA=": "direct_ipv4",
                                     "KB=": "direct_ipv6",
-                                    "KC=": "relay"}
+                                    "KC=": "relay",
+                                    "KE=": "relay"}
 
 
 # ---------------------------------------------------------------------------

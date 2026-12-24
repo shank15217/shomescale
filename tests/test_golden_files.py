@@ -143,3 +143,56 @@ def test_golden_wg0_conf_flag_off_unchanged():
                            subnet="192.168.35.0/24")
     assert legacy == _render(None)          # nat=None changes nothing
     assert "beacon" not in legacy.lower()
+
+
+# ---------------------------------------------------------------------------
+# S4b: ``shomescale diag`` connection ladder (per-peer tier + evidence)
+# ---------------------------------------------------------------------------
+
+DIAG_LADDER_SNAPSHOT = {
+    "node-a": {
+        "state": "DERP_RELAY", "aim": "DERP_RELAY",
+        "aim_endpoint": "198.51.100.2:51820",
+        "ladder": ["DIRECT_LAN", "DIRECT_WAN", "DERP_RELAY"],
+        "fails": 0, "cooldown": 60.0,
+        "evidence": {"tier": "DERP_RELAY", "assumed": False,
+                     "last_handshake_age": 12.0, "rx_bytes": 45678,
+                     "endpoint": "198.51.100.2:51820",
+                     "consecutive_failures": 0},
+        "last_transition": {"kind": "promote", "from": "BLOCKED",
+                            "to": "DERP_RELAY", "ts": 1797000000.0},
+        "netcheck": None,
+    },
+    "node-b": {
+        "state": "DIRECT_WAN", "aim": "DIRECT_LAN",
+        "aim_endpoint": "192.168.35.9:51820",
+        "ladder": ["DIRECT_LAN", "DIRECT_WAN", "DERP_RELAY"],
+        "fails": 1, "cooldown": 120.0,
+        "evidence": {"tier": "DIRECT_WAN", "assumed": False,
+                     "last_handshake_age": 3.0, "rx_bytes": 1234,
+                     "endpoint": "71.1.1.1:40000",
+                     "consecutive_failures": 1},
+        "last_transition": {"kind": "promote", "from": "DERP_RELAY",
+                            "to": "DIRECT_WAN", "ts": 1797000120.0},
+        "netcheck": None,
+    },
+    "node-c": {
+        "state": "BLOCKED", "aim": "DERP_RELAY",
+        "aim_endpoint": "203.0.113.5:51820",
+        "ladder": ["DERP_RELAY"],
+        "fails": 3, "cooldown": 60.0,
+        "evidence": {"tier": "BLOCKED", "assumed": False,
+                     "last_handshake_age": None, "rx_bytes": 0,
+                     "endpoint": None, "consecutive_failures": 3},
+        "last_transition": {"kind": "exhausted", "from": "DERP_RELAY",
+                            "to": "BLOCKED", "ts": 1797000240.0},
+        "netcheck": None,
+    },
+}
+
+
+def test_golden_diag_path_ladder():
+    """diag's per-peer ladder block: tier + evidence for every peer."""
+    from client_path import render_ladder
+    assert_golden("diag-path-ladder",
+                  render_ladder(DIAG_LADDER_SNAPSHOT) + "\n")
