@@ -41,7 +41,9 @@ ADMIN_ONLY = ("rotate_keys", "reload_acls", "get_status", "revoke", "unrevoke",
               "approve_route", "revoke_route", "list_routes",
               # R2.4 enrollment plane (all gated by enroll:manage)
               "keys_create", "keys_list", "keys_revoke",
-              "approve", "unapprove", "pending_list", "set_approval")
+              "approve", "unapprove", "pending_list", "set_approval",
+              # R2.5 lifecycle admin actions (both gated keys:rotate)
+              "extend_key", "set_expiry")
 ALL_PRIVILEGED = PEER_GATED + ADMIN_ONLY
 
 
@@ -51,7 +53,7 @@ def _extra(action, uuid):
         return {"port": 51820}
     if action in ("get_keys", "rotate"):
         return {"uuid": uuid}
-    if action in ("revoke", "unrevoke"):
+    if action in ("revoke", "unrevoke", "extend_key", "set_expiry"):
         return {"peer": "someone"}
     return {}
 
@@ -98,6 +100,9 @@ class TestActionEnumeration(SweepTestBase):
         self.assertEqual(auth.ADMIN_ACTIONS["rotate_keys"], auth.SCOPE_KEYS_ROTATE)
         self.assertEqual(auth.ADMIN_ACTIONS["reload_acls"], auth.SCOPE_ACLS_RELOAD)
         self.assertEqual(auth.ADMIN_ACTIONS["get_status"], auth.SCOPE_STATUS_READ)
+        # R2.5 lifecycle actions ride the keys:rotate scope.
+        self.assertEqual(auth.ADMIN_ACTIONS["extend_key"], auth.SCOPE_KEYS_ROTATE)
+        self.assertEqual(auth.ADMIN_ACTIONS["set_expiry"], auth.SCOPE_KEYS_ROTATE)
 
 
 class TestAnonymousSweep(SweepTestBase):

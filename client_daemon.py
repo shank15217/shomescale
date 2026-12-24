@@ -72,6 +72,12 @@ def fetch_my_keys(server_host, server_port, node_id, peer_auth=None):
     if keys_resp.get("code") == "rotation_required":
         return {"rotation_required": True,
                 "key_generation": keys_resp.get("key_generation", 0)}
+    if keys_resp.get("key_expired") or keys_resp.get("code") == "key_expired":
+        # R2.5: the node key is out of life. Credentials are NOT
+        # fetchable; the daemon must drive a proven rotate to
+        # re-authenticate (admin extend is the offline rescue).
+        return {"key_expired": True,
+                "key_generation": keys_resp.get("key_generation", 0)}
     return None
 
 
@@ -350,7 +356,15 @@ def run(config, config_file, server_host=None, server_port=None):
     # escrowed peers fetch the server-minted keypair.
     # A PeerRevokedError here is fatal-by-design: it propagates.
     keys = fetch_my_keys(*_server(), node_id, peer_auth=peer_auth)
-    if keys and keys.get("rotation_required"):
+    if keys and keys.get("key_expired"):
+        # R2.5 self-recovery: expired key + both keys still on disk =
+        # rotate to re-authenticate. This is exactly what an ONLINE
+        # expired node is supposed to do without operator help.
+        logger.warning("Node key expired at boot; driving client-side "
+                       "rotation to re-authenticate...")
+        if v2_key_sync(*_server(), config, config_file, peer_auth):
+            config = load_config(config_file)
+    elif keys and keys.get("rotation_required"):
         if keys["key_generation"] > config.get("key_generation", 0) or \
                 config.get("key_schema") != 2:
             v2_key_sync(*_server(), config, config_file, peer_auth)
@@ -498,7 +512,24 @@ def run(config, config_file, server_host=None, server_port=None):
                                     peer_auth=peer_auth)
             if response.get("revoked"):
                 raise PeerRevokedError("server rejected heartbeat: peer revoked")
-
+            if response.get("key_expired"):
+                # R2.5: our node key expired while running. The server
+                # still accepts our proofs but confines us to the re-auth
+                # path; rotate NOW (both keys are on disk) to rejoin in
+                # the same heartbeat cycle. NOT a teardown: keep wg0.
+                logger.warning("Node key EXPIRED (server heartbeat). "
+                               "Driving client-side rotation to "
+                               "re-authenticate...")
+                if v2_key_sync(*_server(), config, config_file, peer_auth):
+                    config = load_config(config_file)
+                    last_key_gen = config.get("key_generation",
+                                              last_key_gen)
+                    last_peers_hash = None
+                else:
+                    logger.error("Re-auth rotation failed; staying out of "
+                                 "the mesh. Offline rescue: admin runs "
+                                 "'server extend %s --minutes 30' (see "
+                                 "docs/KEY-LIFECYCLE.md).", node_id)
             if response["status"] != "ok":
                 logger.warning("Heartbeat failed: %s", response.get("msg"))
                 consecutive_failures += 1
@@ -518,7 +549,18 @@ def run(config, config_file, server_host=None, server_port=None):
                 # rotation (the server cannot mint keys for them).
                 keys = fetch_my_keys(active_host, active_port, node_id,
                                      peer_auth=peer_auth)
-                if keys and keys.get("rotation_required"):
+                if keys and keys.get("key_expired"):
+                    logger.info("Server reports our key expired "
+                                "(gen %s): rotating client-side to "
+                                "re-authenticate",
+                                keys.get("key_generation"))
+                    if v2_key_sync(active_host, active_port, config,
+                                   config_file, peer_auth):
+                        config = load_config(config_file)
+                        last_key_gen = config.get("key_generation",
+                                                  last_key_gen)
+                        last_peers_hash = None
+                elif keys and keys.get("rotation_required"):
                     if keys["key_generation"] > last_key_gen:
                         logger.info("Forced rotation requested by server: "
                                     "gen %d -> %d (client-side)",

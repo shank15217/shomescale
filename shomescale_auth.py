@@ -103,6 +103,11 @@ ADMIN_ACTIONS = {
     "unapprove": SCOPE_ENROLL_MANAGE,
     "pending_list": SCOPE_ENROLL_MANAGE,
     "set_approval": SCOPE_ENROLL_MANAGE,
+    # R2.5 key lifecycle: both are key-management operations, so they
+    # ride the keys:rotate scope (least privilege: an admin that can
+    # rotate keys wholesale can certainly nudge one device's expiry).
+    "extend_key": SCOPE_KEYS_ROTATE,
+    "set_expiry": SCOPE_KEYS_ROTATE,
 }
 
 # Actions that REQUIRES an authenticated peer identity.

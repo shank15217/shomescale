@@ -60,7 +60,14 @@ def _send_request(host, port, req, timeout=10):
 # ---------------------------------------------------------------------------
 
 def cmd_register(server_host, server_port, name, listen_port, paths,
-                 legacy=False, auth_key=None):
+                 legacy=False, auth_key=None, key_expiry_days=None):
+    if key_expiry_days is not None:
+        import shomescale_lifecycle as lifecycle
+        try:
+            key_expiry_days = lifecycle.validate_expiry_days(key_expiry_days)
+        except ValueError as e:
+            logger.error("Bad --key-expiry: %s (allowed: 1..180 days)", e)
+            sys.exit(2)
     from client_wireguard import ensure, get_local_ip
     ensure()
     state_dir = os.path.dirname(paths["config"]) or "."
@@ -113,6 +120,8 @@ def cmd_register(server_host, server_port, name, listen_port, paths,
             "action": "register", "name": name, "pubkey": "",
             "port": listen_port,
         }
+        if key_expiry_days is not None:
+            req["key_expiry_days"] = key_expiry_days
         if enroll:
             req["enroll_token"] = enroll
         if local_endpoint:
@@ -155,6 +164,8 @@ def cmd_register(server_host, server_port, name, listen_port, paths,
         "device_pub": device_pub, "node_pub": node_pub,
         "enroll": enroll_msg, "device_sig": device_sig,
     }
+    if key_expiry_days is not None:
+        req["key_expiry_days"] = key_expiry_days
     if auth_key:
         # R2.4: the auth key REPLACES the shared enrollment token and is
         # NEVER persisted — it lives only inside this one request.
@@ -212,6 +223,57 @@ def cmd_register(server_host, server_port, name, listen_port, paths,
                        name, config["device_id"] or config["uuid"])
     else:
         logger.error("Registration failed: %s", resp.get("msg", "Unknown error"))
+
+
+def cmd_rotate(server_host, server_port, paths):
+    """`client rotate` (R2.5): client-driven node-key rotation proving
+    BOTH the current node key (auth-v1 proof-of-possession) and the
+    device key (Ed25519 over the canonical rotate message). This is the
+    operator one-liner for routine key churn AND the sanctioned re-auth
+    for a node whose key just expired.
+    """
+    from client_daemon import v2_key_sync, load_config
+    config = load_config(paths["config"])
+    if not config or not config.get("uuid"):
+        logger.error("Not registered (no config.json with uuid). Run "
+                     "'register' first.")
+        sys.exit(1)
+    host = server_host or config.get("server_host")
+    port = server_port or config.get("server_port") or shared.DEFAULT_PORT
+    if not host:
+        logger.error("No server host: pass --server or register first.")
+        sys.exit(1)
+    import shomescale_identity as ident
+    state_dir = os.path.dirname(paths["config"]) or "."
+    has_node_key = os.path.exists(os.path.join(state_dir,
+                                               ident.NODE_KEY_FILE))
+    if has_node_key or config.get("key_schema") == 2:
+        node_priv, _node_pub = ident.load_or_create_node_key(state_dir)
+        peer_auth = {"uuid": config["uuid"], "privkey": node_priv}
+        migrate = False
+    elif config.get("privkey"):
+        # Legacy escrowed node: rotate doubles as the one-time migration
+        # off the server-held private key.
+        peer_auth = {"uuid": config["uuid"], "privkey": config["privkey"]}
+        migrate = True
+    else:
+        logger.error("No usable node key (and no escrowed privkey to "
+                     "migrate from). If this node was revoked, re-enroll "
+                     "(README 'Recovering a revoked node').")
+        sys.exit(1)
+    ok = v2_key_sync(host, port, config, paths["config"], peer_auth,
+                     migrate=migrate)
+    if ok:
+        config = load_config(paths["config"])
+        from shomescale_auth import AUTH_GRACE_SECONDS
+        logger.info("Node key rotated (generation %s). The old key may "
+                    "still fetch keys for %ds, then dies.",
+                    config.get("key_generation"), AUTH_GRACE_SECONDS)
+    else:
+        logger.error("Rotation refused by the server (see messages above). "
+                     "If the node key is EXPIRED and rotation failed, ask "
+                     "an admin: server extend <name> --minutes 30.")
+        sys.exit(1)
 
 
 def cmd_start(server_host, server_port, bg=False, paths=None):
@@ -670,6 +732,11 @@ def main():
                        help="enrollment auth key (skey-...) minted with "
                             "`server keys create` (R2.4; replaces "
                             "$SHOMESCALE_ENROLL_TOKEN)")
+    p_reg.add_argument("--key-expiry", type=int, default=None,
+                       metavar="DAYS",
+                       help="node-key lifetime in days, 1..180 (default "
+                            "180; tagged devices default to expiry-disabled "
+                            "server-side — passing this overrides that)")
     p_reg.add_argument("--legacy", action="store_true",
                        help="use the pre-R2.2 protocol where the SERVER "
                             "mints the WireGuard keypair and hands back the "
@@ -686,6 +753,14 @@ def main():
     p_up.add_argument("--auth-key", default=None,
                       help="enrollment auth key (skey-...)")
     p_up.add_argument("--bg", action="store_true", help="Background daemon mode")
+
+    p_rot = subparsers.add_parser(
+        "rotate",
+        help="client-driven node-key rotation proving BOTH keys (routine "
+             "churn and the re-auth path for an expired node key)")
+    p_rot.add_argument("--server", default=None,
+                       help="coordinator host (default: from config.json)")
+    p_rot.add_argument("--server-port", type=int, default=None)
 
     p_start = subparsers.add_parser("start")
     p_start.add_argument("--server", required=True)
@@ -751,7 +826,8 @@ def main():
     if args.command == "register":
         cmd_register(args.server, args.server_port, args.name,
                      args.listen_port, paths, legacy=args.legacy,
-                     auth_key=args.auth_key)
+                     auth_key=args.auth_key,
+                     key_expiry_days=args.key_expiry)
     elif args.command == "up":
         cmd_register(args.server, args.server_port, args.name,
                      args.listen_port, paths, auth_key=args.auth_key)
@@ -761,6 +837,8 @@ def main():
                          "starting")
             return
         cmd_start(args.server, args.server_port, args.bg, paths)
+    elif args.command == "rotate":
+        cmd_rotate(args.server, args.server_port, paths)
     elif args.command == "start":
         if args.safe_mode:
             cfg = _load_config(paths["config"])

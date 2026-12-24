@@ -206,6 +206,7 @@ def handle_client(conn, addr, api_or_store, admins=None, limiter=None,
                     enroll_msg=req.get("enroll"),
                     device_sig=req.get("device_sig"),
                     auth_caps=auth_caps,
+                    key_expiry_days=req.get("key_expiry_days"),
                 )
             else:
                 # LEGACY dual-accept window (pre-v2 clients, e.g. the
@@ -218,6 +219,7 @@ def handle_client(conn, addr, api_or_store, admins=None, limiter=None,
                     req["pubkey"],
                     f"{addr[0]}:{port}",
                     local_endpoint=local_endpoint,
+                    key_expiry_days=req.get("key_expiry_days"),
                 )
                 if ok:
                     # Private key goes ONLY to the registering peer itself.
@@ -282,6 +284,10 @@ def handle_client(conn, addr, api_or_store, admins=None, limiter=None,
                 # WireGuard on the boolean `revoked` field, whatever the
                 # auth layer's error code shape is.
                 resp["revoked"] = True
+            if e.code == "key_expired":
+                # R2.5: NOT a teardown signal. The daemon keeps its key
+                # files and drives a client-side rotate to re-auth.
+                resp["key_expired"] = True
             send_json(conn, resp)
         except Exception:
             pass
@@ -390,6 +396,12 @@ def _auth_peer(req, addr, store, limiter, conn):
         # The issued nonce binds any second-message payload (e.g. the
         # `rotate` device signature) to THIS authenticated connection.
         ident["server_nonce"] = issued_nonce
+        # R2.5: an EXPIRED key authenticates (TLS + PoP succeeded) but
+        # dispatch restricts it to get_keys/rotate-class actions until
+        # the client re-authenticates with a proven rotation. This is
+        # deliberately checked AFTER proof verification: expiry never
+        # changes the auth exchange's shape (no oracle).
+        ident["expired"] = bool(store.is_key_expired(uid))
         # Dispatch acts on the AUTHENTICATED second message, which is
         # where rotate payloads ride (first message carries only auth).
         return ident, req2
@@ -448,7 +460,10 @@ def _verify_peer_proof(uid, registered_pub_b64, eph_priv, client_nonce,
     # Grace path: old key right after rotation.
     if store is not None:
         prev_pub_b64, rotated_at = store.keys.get_prev_pubkey(uid)
-        if prev_pub_b64 and time.time() - rotated_at < auth.AUTH_GRACE_SECONDS:
+        # The grace window is judged on the STORE clock (injectable in
+        # tests/HA); last_rotated_at was stamped from the same clock.
+        if prev_pub_b64 and (store.clock() - rotated_at
+                             < auth.AUTH_GRACE_SECONDS):
             try:
                 shared_prev = auth.x25519(eph_priv, auth._b64d(prev_pub_b64))
             except auth.AuthError:
@@ -518,6 +533,14 @@ def _dispatch_peer(action, req, ident, addr, store):
     PREVIOUS key inside the rotation grace window: only get_keys is allowed,
     so a rotated client can fetch its new keypair and nothing else."""
     uid = ident["uuid"]
+    if ident.get("expired") and action not in ("get_keys", "rotate"):
+        # R2.5: an expired key authenticates but is confined to the
+        # re-auth path (get_keys/rotate-class) until it proves a fresh
+        # node key. Its netmap is empty and peers have dropped it; the
+        # daemon must rotate (or an admin must extend) to rejoin.
+        raise auth.AuthError("key_expired",
+                             "node key expired; drive a client-side "
+                             "rotate to re-authenticate")
     if ident.get("grace") and action != "get_keys":
         raise auth.AuthError("stale_key",
                              "peer key rotated; fetch new keys first")
@@ -594,6 +617,10 @@ def _dispatch_peer(action, req, ident, addr, store):
             # teardown trigger fires on the boolean field.
             raise auth.AuthError("revoked", "peer key material revoked")
         resp = {"status": "ok", "peers": peers, "epoch": epoch}
+        # R2.5: lifecycle/config-change counter, distinct from the HA
+        # wire epoch; only backends that track it advertise it.
+        if hasattr(store, "config_epoch"):
+            resp["config_epoch"] = store.config_epoch
         # Router-role payload (S2 design §4.2.4, T4): own route state +
         # server-rendered per-prefix source sets so the router enforces the
         # SAME ACL the control plane advertises. S2 routes live in the
@@ -678,6 +705,14 @@ def _dispatch_peer(action, req, ident, addr, store):
             # before dispatch; never answer with a bare error that could be
             # mistaken for a transient failure by a revoked daemon.
             raise auth.AuthError("revoked", "peer key material revoked")
+        if store.is_key_expired(uid):
+            # R2.5: expired credentials are NOT fetchable. The daemon
+            # must drive a proven rotate (the sanctioned re-auth), not
+            # treat this as a transient key-fetch failure.
+            _pv, _pu, gen = store.keys.get_keypair(uid)
+            return {"status": "error", "code": "key_expired",
+                    "key_expired": True, "key_generation": gen,
+                    "msg": "node key expired; rotate to re-authenticate"}
         # F2: migrated legacy peers have no server-side private key;
         # under key-hierarchy v2 NO peer has one. Tell the daemon
         # explicitly (with the current generation so it can tell a
@@ -722,6 +757,24 @@ def _dispatch_admin(action, req, store, admin_rec=None):
     if action in ("keys_create", "keys_list", "keys_revoke", "approve",
                   "unapprove", "pending_list", "set_approval"):
         return _handle_enrollment_admin(store, action, req, admin_rec)
+    if action == "extend_key":
+        # R2.5 rescue: push an expired/soon-expiring device's node-key
+        # expiry out by N minutes (default 30, Tailscale-style).
+        ok, resp = store.extend_key(req.get("peer", ""),
+                                    minutes=req.get("minutes", 30))
+        if ok:
+            logger.info("Key extended by admin: %s (+%s min)",
+                        resp.get("name"), req.get("minutes", 30))
+        return resp
+    if action == "set_expiry":
+        ok, resp = store.set_key_expiry(req.get("peer", ""),
+                                        days=req.get("days"),
+                                        disable=req.get("disable"))
+        if ok:
+            logger.info("Key expiry policy set by admin: %s "
+                        "(days=%s disable=%s)", resp.get("name"),
+                        req.get("days"), req.get("disable"))
+        return resp
     return {"status": "error", "msg": f"Unknown action: {action}"}
 
 
@@ -793,7 +846,6 @@ def _handle_enrollment_admin(store, action, req, admin_rec):
     if action == "set_approval":
         return store.set_require_approval(bool(req.get("enabled")),
                                           actor=actor)
-    return {"status": "error", "msg": f"Unknown action: {action}"}
 
 
 # ---------------------------------------------------------------------------
@@ -1289,6 +1341,44 @@ def main():
                                help="Toggle the device-approval gate")
     am.add_argument("state", choices=("on", "off"))
     _admin_cli_args(am)
+    # -- R2.5 key-lifecycle operator commands --
+    xp = subparsers.add_parser(
+        "extend",
+        help="Rescue a stranded/expired device: push its node-key expiry "
+             "out by N minutes (default 30) so it can reconnect")
+    xp.add_argument("peer", help="Peer name or uuid")
+    xp.add_argument("--minutes", type=int, default=30,
+                    help="Extension window in minutes (1..1440, default 30)")
+    xp.add_argument("--host", default="127.0.0.1")
+    xp.add_argument("--port", type=int, default=shared.DEFAULT_PORT)
+    xp.add_argument("--admin-id", default=os.environ.get(shared.ADMIN_ID_ENV),
+                    help=f"Admin credential id (or ${shared.ADMIN_ID_ENV})")
+    xp.add_argument("--admin-secret",
+                    default=os.environ.get(shared.ADMIN_SECRET_ENV),
+                    help=f"Admin secret (or ${shared.ADMIN_SECRET_ENV}); "
+                         "needs the keys:rotate scope")
+
+    ep = subparsers.add_parser(
+        "expiry",
+        help="Per-device node-key expiry policy (R2.5): set days "
+             "(1..180) or disable expiry entirely (long-lived infra)")
+    ep.add_argument("peer", help="Peer name or uuid")
+    eg = ep.add_mutually_exclusive_group(required=True)
+    eg.add_argument("--days", type=int,
+                    help="New node-key lifetime, 1..180 days")
+    eg.add_argument("--disable", action="store_true",
+                    help="Disable expiry for this device (tagged-infra "
+                         "pattern: subway/router/pvellm-class boxes)")
+    eg.add_argument("--enable", action="store_true",
+                    help="Re-enable expiry with the stored/default policy")
+    ep.add_argument("--host", default="127.0.0.1")
+    ep.add_argument("--port", type=int, default=shared.DEFAULT_PORT)
+    ep.add_argument("--admin-id", default=os.environ.get(shared.ADMIN_ID_ENV),
+                    help=f"Admin credential id (or ${shared.ADMIN_ID_ENV})")
+    ep.add_argument("--admin-secret",
+                    default=os.environ.get(shared.ADMIN_SECRET_ENV),
+                    help=f"Admin secret (or ${shared.ADMIN_SECRET_ENV}); "
+                         "needs the keys:rotate scope")
 
     ap = subparsers.add_parser(
         "admin", help="Manage scoped admin credentials (server-side hashes only)")
@@ -1390,6 +1480,38 @@ def main():
         if resp.get("secret"):
             print("\nAUTH KEY (shown ONCE — not recoverable):\n  %s"
                   % resp["secret"])
+    elif args.command == "extend":
+        if not args.admin_id or not args.admin_secret:
+            print(f"Admin credentials required: pass --admin-id/--admin-secret "
+                  f"or set ${shared.ADMIN_ID_ENV}/${shared.ADMIN_SECRET_ENV} "
+                  f"(create one with: server admin create --name ops "
+                  f"--scopes {auth.SCOPE_KEYS_ROTATE})")
+            sys.exit(2)
+        resp = auth.authed_request(
+            args.host, args.port,
+            {"action": "extend_key", "peer": args.peer,
+             "minutes": args.minutes},
+            admin={"admin_id": args.admin_id, "secret": args.admin_secret})
+        print(json.dumps(resp, indent=2))
+        sys.exit(0 if resp.get("status") == "ok" else 1)
+    elif args.command == "expiry":
+        if not args.admin_id or not args.admin_secret:
+            print(f"Admin credentials required: pass --admin-id/--admin-secret "
+                  f"or set ${shared.ADMIN_ID_ENV}/${shared.ADMIN_SECRET_ENV} "
+                  f"(create one with: server admin create --name ops "
+                  f"--scopes {auth.SCOPE_KEYS_ROTATE})")
+            sys.exit(2)
+        req = {"action": "set_expiry", "peer": args.peer}
+        if args.days is not None:
+            req["days"] = args.days
+        elif args.disable:
+            req["disable"] = True
+        elif args.enable:
+            req["disable"] = False
+        resp = auth.authed_request(
+            args.host, args.port, req,
+            admin={"admin_id": args.admin_id, "secret": args.admin_secret})
+        print(json.dumps(resp, indent=2))
         sys.exit(0 if resp.get("status") == "ok" else 1)
 
 
