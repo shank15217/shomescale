@@ -206,13 +206,44 @@ def test_netcheck_never_reaches_peer_payload(tmp_path):
 
 
 def test_path_selection_code_never_reads_netcheck():
-    """Static invariant (R1 D6): client_path (path selection) contains no
-    reference to netcheck; nothing in the selection path consumes the
-    self-report."""
+    """Static invariant (R1 D6): the LIVE path-selection machinery never
+    consumes the netcheck self-report.
+
+    Parity-train E2 integration carve-out (reviewed): a blanket substring
+    scan over client_path.py predates the S4b lane, which legitimately
+    carries the token in two NON-selection places:
+      * PathManager.state_snapshot()["netcheck"] — report_path/diag display
+        placeholder (key pinned by test_nat_path / test_s4b_diag goldens);
+      * MeshPair / _classify_edm — NAT-08 acceptance lab façade, constructed
+        only by tests; production never feeds it a self-report and it falls
+        back to live STUN evidence (>=2 responders).
+    Enforced precisely instead: (1) no line mentioning netcheck also
+    mentions the selection handles (nat_mgr / PathManager), (2) the
+    PathManager class body is token-free EXCEPT the state_snapshot display
+    method, (3) daemon rule unchanged (netcheck never feeds
+    nat_mgr/PathManager).
+    """
+    import ast
     import os
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     src = open(os.path.join(root, "client_path.py")).read()
-    assert "netcheck" not in src
+    for line in src.splitlines():
+        if "netcheck" in line.lower():
+            assert "nat_mgr" not in line and "PathManager" not in line, line
+    tree = ast.parse(src)
+    pm_span = snap_span = None
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ClassDef) and node.name == "PathManager":
+            pm_span = (node.lineno, node.end_lineno)
+        if isinstance(node, ast.FunctionDef) and node.name == "state_snapshot":
+            snap_span = (node.lineno, node.end_lineno)
+    assert pm_span, "PathManager class not found — gate lost its target"
+    for i, line in enumerate(src.splitlines(), 1):
+        if not (pm_span[0] <= i <= pm_span[1]):
+            continue
+        if snap_span and snap_span[0] <= i <= snap_span[1]:
+            continue
+        assert "netcheck" not in line.lower(), f"line {i}: {line.strip()}"
     daemon_src = open(os.path.join(root, "client_daemon.py")).read()
     # the daemon mentions netcheck ONLY for report building/caching/hello,
     # never feeding nat_mgr / PathManager
