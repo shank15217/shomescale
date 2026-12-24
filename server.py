@@ -175,6 +175,24 @@ ROUTE_TABLE = {
                        "reason": "public chain material; no state change"},
     "nodekey_sig_publish": {"class": CONFIG,
                             "audit": "nodekey_sig_published"},
+    # S5a relay map (parity-E2 G8 classification). get_relay_map ships the
+    # operator-published DERPMap-shaped relay material plus the node's own
+    # stored home region — a plain read like get_ca/list_routes.
+    # report_home_region is the peer's SELF-reported relay reachability
+    # preference: same trust class as hello's endpoint/nat_type churn and
+    # report_path (ephemeral per-peer path telemetry; grants no privilege,
+    # and region validity is enforced by the map itself). The audited
+    # configuration change is the operator publishing the map out-of-band.
+    "get_relay_map": {"class": READ, "audit": None,
+                      "reason": "operator-published relay map material + "
+                                "self read of own home region; no state "
+                                "change"},
+    "report_home_region": {"class": TELEMETRY, "audit": None,
+                           "reason": "self-reported per-node relay "
+                                     "preference; path telemetry like "
+                                     "endpoint/nat_type (grants no "
+                                     "capability; map enforces region "
+                                     "validity)"},
     # P5 /api/v1 credential plane (admin, gated api:admin): each mutation
     # is audited EXACTLY ONCE on the API's own hash chain
     # (shomescale_api.AuditChain -> api_audit.jsonl). The event names are
