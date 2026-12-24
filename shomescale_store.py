@@ -11,13 +11,24 @@ import uuid
 import shared
 from shomescale_store_acls import AclEngine
 from shomescale_rotation import KeyEngine
+from shomescale_routes import RoutesStoreMixin
+import client_nat
 
 logger = logging.getLogger("shomescale-store")
 
-class PeersStore:
+EPOCH_FILE_SUFFIX = ".epoch.json"
+
+
+class PeersStore(RoutesStoreMixin):
     """Thread-safe peers registry backed by a JSON file.
 
     Keys are uuid4 strings. Human names are display names only.
+
+    S6: carries a monotonic ``config_epoch`` persisted alongside
+    peers.json. Mutations that change peer *configuration* (register,
+    key rotation, route approvals) bump it; ``get_peers_with_epoch``
+    ships the pair so clients can refuse stale payloads (design §4.6.3).
+    Single-node only — HA requires PgStore (shared linearizable store).
 
     Revocation model:
     - The keystore (shomescale_rotation.KeyEngine) is the revocation
@@ -27,6 +38,8 @@ class PeersStore:
       and for the case where a keystore entry is rebuilt from peers.json.
     - All credential / peer-distribution paths (get_peers, get_peer_keys,
       register, hello, DNS records) enforce revocation.
+
+    Route advertisement/approval behaviour comes from RoutesStoreMixin (S2).
     """
 
     def __init__(self, peers_file, acls_file=None):
@@ -36,6 +49,7 @@ class PeersStore:
         self.peers = {}
         self.name_index = {}
         self.ip_counter = 1
+        self.epoch = 0
         self.start_time = time.time()
         self.acls = AclEngine(acls_file)
         self.keys = KeyEngine(base_dir)
@@ -49,7 +63,28 @@ class PeersStore:
         self._min_octet = int(str(_hosts[0]).rsplit(".", 1)[1])
         self._max_octet = int(str(_hosts[-1]).rsplit(".", 1)[1])
 
+        # Single config epoch (RoutesStoreMixin sidecar file, S2 §4.2 /
+        # S6 §4.6.3 — one counter for routes AND peer-config changes).
+        # The legacy S6 JSON sidecar (peers.json.epoch.json) is only read
+        # by shomescale_migrate as a floor when importing into PgStore.
+        self.epoch_file = peers_file + EPOCH_FILE_SUFFIX
+        self._load_epoch()
         self._load()
+
+    # -- epoch ------------------------------------------------------------
+
+    def _bump_unlocked(self):
+        """Mutations already under self.lock bump + persist in-place."""
+        return self._bump_epoch_locked()
+
+    def next_epoch(self):
+        """Bump the global config epoch (caller holds no lock)."""
+        with self.lock:
+            return self._bump_unlocked()
+
+    def current_epoch(self):
+        with self.lock:
+            return self.epoch
 
     def _load(self):
         if os.path.exists(self.peers_file):
@@ -160,6 +195,8 @@ class PeersStore:
         registration instead of emitting invalid/out-of-range addresses).
         """
         used = {info.get("internal_ip") for info in self.peers.values()}
+        # S4: the observer-beacon address is never allocated.
+        used.add(client_nat.BEACON_MESH_IP)
         span = self._max_octet - self._min_octet + 1
         octet = self.ip_counter
         if octet < self._min_octet or octet > self._max_octet:
@@ -296,10 +333,12 @@ class PeersStore:
             node_uuid = str(uuid.uuid4())
             internal_ip = self._allocate_ip_unlocked()
             if internal_ip is None:
-                return False, {
-                    "status": "error",
-                    "msg": "Internal IP pool exhausted",
-                }
+                # S6/T10: explicit typed exhaustion, never a bogus octet.
+                # The SERVER maps this to a 409 pool_exhausted wire error.
+                from shomescale_store_pg import PoolExhaustedError
+                raise PoolExhaustedError(
+                    f"Internal IP pool {self._ip_prefix}.1.."
+                    f"{self._ip_prefix}.{self._max_octet} exhausted")
             privkey, pubkey = self.keys.create_keypair(node_uuid)
             now = time.time()
             self.peers[node_uuid] = {
@@ -318,12 +357,14 @@ class PeersStore:
             }
             self.name_index[name] = node_uuid
             self._save_unlocked()
+            self._bump_unlocked()
 
         return True, {
             "status": "ok",
             "internal_ip": internal_ip,
             "uuid": node_uuid,
             "name": name,
+            "epoch": self.epoch,
         }
 
     def rotate_keys(self):
@@ -351,10 +392,13 @@ class PeersStore:
                         "privkey": privkey,
                     })
             self._save_unlocked()
+            if rotated:
+                self._bump_unlocked()
             logger.info("Rotated keys for %d peers", len(rotated))
         return rotated
 
-    def hello(self, name_or_uuid, endpoint, local_endpoint=None):
+    def hello(self, name_or_uuid, endpoint, local_endpoint=None,
+              nat_type=None, observed_udp_endpoint=None):
         """Update heartbeat. Accepts name or uuid.
 
         Revoked peers are rejected with ``revoked: True`` so their daemon
@@ -363,6 +407,9 @@ class PeersStore:
         Args:
             endpoint: the public/NAT'd endpoint.
             local_endpoint: the LAN endpoint reported by the client (optional).
+            nat_type: client's own STUN classification (S4, optional).
+            observed_udp_endpoint: client's best guess of its tunnel tuple
+                (S4, informational; the observer's tuple wins on distribution).
 
         Endpoint fields are refused unless strictly canonical IPv4:port
         (see register() — same wg0.conf injection defence).
@@ -394,13 +441,68 @@ class PeersStore:
             self.peers[uid]["endpoint"] = endpoint
             if local_endpoint is not None:
                 self.peers[uid]["local_endpoint"] = local_endpoint
+            if nat_type is not None:
+                if nat_type in client_nat.NAT_TYPES:
+                    self.peers[uid]["nat_type"] = nat_type
+                else:
+                    logger.warning("Ignoring unknown nat_type %r from %s",
+                                   nat_type, name_or_uuid)
+            if observed_udp_endpoint is not None:
+                # S4 informational field: validated like every other
+                # client-supplied endpoint (fail-soft: ignored, never
+                # stored raw — a future consumer must not inherit
+                # unvalidated client input).
+                canon = shared.canonical_ipv4_endpoint(observed_udp_endpoint)
+                if canon is None:
+                    logger.warning(
+                        "Ignoring non-canonical observed_udp_endpoint %r "
+                        "from %s", observed_udp_endpoint, name_or_uuid)
+                else:
+                    self.peers[uid]["observed_candidate"] = canon
             self.peers[uid]["last_hello"] = time.time()
             self.peers[uid]["online"] = True
             self._save_unlocked()
 
         return True, {"status": "ok"}
 
-    def get_peers(self, source_name=None, source_uuid=None, all_peers=False):
+    # -- S4: observed endpoints (passive observer) and path reporting --------
+
+    def record_observed(self, pubkey, observed, ts=None):
+        """Attribute an observer-recorded tunnel tuple to the peer holding
+        that WireGuard public key. Returns the matched uuid or None."""
+        ts = time.time() if ts is None else ts
+        with self.lock:
+            for uid, info in self.peers.items():
+                if info.get("pubkey") == pubkey:
+                    if info.get("observed_endpoint") != observed:
+                        logger.info("observed_endpoint %s: %s -> %s",
+                                    info.get("name"),
+                                    info.get("observed_endpoint"), observed)
+                    info["observed_endpoint"] = observed
+                    info["observed_last_seen"] = ts
+                    self._save_unlocked()
+                    return uid
+            return None
+
+    def record_path(self, name_or_uuid, paths):
+        """Store per-peer path states reported by a node (report_path).
+
+        ``paths`` maps peer name -> {state, evidence, ...}; kept for the
+        dashboard ("why is this pair relayed?").
+        """
+        with self.lock:
+            uid = self.peers.get(name_or_uuid, {}).get("uuid")
+            if uid is None:
+                uid = self.name_index.get(name_or_uuid)
+            if uid is None:
+                return False
+            self.peers[uid]["paths"] = paths
+            self.peers[uid]["paths_updated"] = time.time()
+            self._save_unlocked()
+        return True
+
+    def get_peers(self, source_name=None, source_uuid=None,
+                  all_peers=False, include_self=False):
         """Return list of online peers the requesting peer is allowed to see.
 
         Identity resolution: source_uuid wins, then source_name (a name or a
@@ -409,12 +511,33 @@ class PeersStore:
 
         Deny-by-default: a request whose identity cannot be resolved gets an
         empty list — anonymous peer-list requests must never bypass ACL
-        filtering. The requester's own entry is always excluded.
+        filtering. The requester's own entry is excluded unless
+        include_self=True (store-level router convenience; the SERVER
+        protocol keeps self-exclusion unconditionally).
+
+        ``allowed_ips`` is computed per VIEWER (S2 design §4.2.3):
+        ``[internal_ip/32] + [approved prefixes the ACL closure allows]``.
+        An unresolvable identity fails closed — /32 only, never prefixes.
 
         all_peers=True skips ACL/self filtering entirely. Trusted admin
         surfaces (web dashboard) only — never reachable via the client
         protocol.
         """
+        return self.get_peers_with_epoch(
+            source_name, source_uuid, include_self, all_peers)[1]
+
+    def get_peers_with_epoch(self, source_name=None, source_uuid=None,
+                             include_self=False, all_peers=False):
+        """Return (epoch, peers). The epoch certifies the peer payload
+        (§4.6.3 wire contract: clients refuse payloads whose epoch is
+        below their last good epoch). Signature matches PgStore."""
+        epoch = self.current_epoch()
+        return epoch, self._get_peers_impl(
+            source_name, source_uuid, all_peers, include_self)
+
+    def _get_peers_impl(self, source_name=None, source_uuid=None,
+                        all_peers=False, include_self=False):
+        """Peer-view computation (ACL/revocation filtering). Caller holds no lock."""
         with self.lock:
             # Resolve identity -> (uuid, canonical name)
             resolved_uuid = None
@@ -452,11 +575,30 @@ class PeersStore:
                     source_uuid or source_name)
                 return []
 
-            candidates = [
-                self._peer_entry(uid, info)
-                for uid, info in self.peers.items()
-                if info["online"] and uid != resolved_uuid
-            ]
+            candidates = []
+            for uid, info in self.peers.items():
+                if not info["online"]:
+                    continue
+                if not include_self and uid == resolved_uuid:
+                    continue
+                # Per-VIEWER prefix closure (S2 design §4.2.3): /32 plus
+                # the approved prefixes the ACL closure allows for THIS
+                # viewer. Computed only for a resolved identity — an
+                # unresolvable one never reaches this loop ([] return).
+                entry = self._peer_entry(uid, info)
+                approved = self._routes_for_candidate(
+                    resolved_name, info.get("name", uid), info, self.peers)
+                if approved:
+                    entry["allowed_ips"] += ", " + ", ".join(approved)
+                    entry["approved_routes"] = ", ".join(approved)
+                # S4: NAT classification + fresh observed tuple (beacon).
+                entry["nat_type"] = info.get("nat_type")
+                observed = info.get("observed_endpoint")
+                if observed and time.time() - info.get("observed_last_seen", 0) \
+                        > client_nat.OBSERVED_TTL:
+                    observed = None  # stale beacon: do not aim at a dead mapping
+                entry["observed_endpoint"] = observed
+                candidates.append(entry)
 
             # Apply ACL filtering against the canonical name
             allowed = self.acls.filter_peers(resolved_name, candidates)
@@ -473,6 +615,7 @@ class PeersStore:
             "local_endpoint": info.get("local_endpoint"),
             "internal_ip": info["internal_ip"],
             "allowed_ips": info["internal_ip"] + "/32",
+            "approved_routes": "",
             "key_generation": self.keys.get_pubkey(uid)[1],
         }
 
@@ -537,7 +680,7 @@ class PeersStore:
         return records
 
     def timeout_check(self):
-        """Mark peers stale as offline."""
+        """Mark peers stale as offline; prune dead route requests."""
         now = time.time()
         with self.lock:
             changed = False
@@ -550,6 +693,7 @@ class PeersStore:
                     changed = True
             if changed:
                 self._save_unlocked()
+        self.prune_route_requests(now=now)
 
     def reload_acls(self):
         """Reload ACL configuration from disk."""

@@ -75,8 +75,9 @@ SCOPE_STATUS_READ = "status:read"
 SCOPE_KEYS_ROTATE = "keys:rotate"
 SCOPE_ACLS_RELOAD = "acls:reload"
 SCOPE_KEYS_REVOKE = "keys:revoke"
+SCOPE_ROUTES_ADMIN = "routes:admin"
 ALL_SCOPES = (SCOPE_STATUS_READ, SCOPE_KEYS_ROTATE, SCOPE_ACLS_RELOAD,
-              SCOPE_KEYS_REVOKE)
+              SCOPE_KEYS_REVOKE, SCOPE_ROUTES_ADMIN)
 
 # Action -> required admin scope. Anything here REQUIRES an authenticated
 # scoped admin credential.
@@ -86,10 +87,14 @@ ADMIN_ACTIONS = {
     "get_status": SCOPE_STATUS_READ,
     "revoke": SCOPE_KEYS_REVOKE,
     "unrevoke": SCOPE_KEYS_REVOKE,
+    "approve_route": SCOPE_ROUTES_ADMIN,
+    "revoke_route": SCOPE_ROUTES_ADMIN,
+    "list_routes": SCOPE_ROUTES_ADMIN,
 }
 
 # Actions that REQUIRES an authenticated peer identity.
-PEER_ACTIONS = frozenset({"hello", "get_peers", "get_keys"})
+PEER_ACTIONS = frozenset({"hello", "get_peers", "get_keys",
+                          "report_path"})
 
 
 # Window during which a peer's PREVIOUS key may still authenticate, solely

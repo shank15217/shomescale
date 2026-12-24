@@ -1,0 +1,4 @@
+ip route replace 10.9.0.0/24 dev wg0 proto static
+ip route replace 100.64.0.2/32 dev wg0 proto static
+ip route replace 100.64.0.3/32 dev wg0 proto static
+ip route del 100.64.0.9/32 dev wg0

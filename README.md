@@ -237,7 +237,10 @@ See [ROADMAP.md](ROADMAP.md) for the full feature roadmap and technical debt tra
 
 ## Requirements
 
-- Python 3.9+ (runtime is stdlib-only; dev/test deps in `requirements-dev.txt`)
+- Python 3.9+ (core runtime is stdlib-only; dev/test deps in `requirements-dev.txt`)
+- Optional Postgres HA backend (`server.py --backend pg --dsn ...`): `psycopg[binary]` v3
+  (psycopg2 fallback). Not needed for the default JSON store — install via
+  `uv sync --extra pg` or `pip install "psycopg[binary]"`. See `docs/HA-OPERATIONS.md`.
 - WireGuard (`wg`, `wg-quick`)
 - `dnsmasq` (client DNS forwarding)
 - `dnspython` (test suite only)

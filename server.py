@@ -23,6 +23,8 @@ import time
 import shared
 from shomescale_protocol import send_json, recv_json
 from shomescale_store import PeersStore
+from shomescale_ha import StoreUnavailable
+from shomescale_store_pg import PgStore, PoolExhaustedError
 from shomescale_dns import DNSServer
 from shomescale_web import run_web_server
 import shomescale_auth as auth
@@ -40,10 +42,78 @@ def _default_admins(store):
 
 
 # ---------------------------------------------------------------------------
+# Route admin (design §4.2.2 step 4 — authenticated admin action, S2 gate)
+# ---------------------------------------------------------------------------
+
+def _handle_route_admin(store, action, req):
+    # NOTE (network train): the legacy `store.check_admin_token` gate was
+    # removed here — approve/revoke/list route now ride the unified
+    # admin-hmac ADMIN_ACTIONS gate in handle_client (one admin authority).
+    if not hasattr(store, "list_routes"):
+        # HA/Postgres backend does not carry S2 routes (JSON sidecar only).
+        return {"status": "error", "msg": "routes require the JSON store backend"}
+    if action == "list_routes":
+        return {"status": "ok", "routes": store.list_routes(),
+                "epoch": store.epoch}
+    if action == "approve_route":
+        _, resp = store.approve_route(
+            req.get("uuid") or req.get("name", ""),
+            req.get("cidr", ""),
+            mode=req.get("mode", "nat"),
+        )
+        return resp
+    if action == "revoke_route":
+        _, resp = store.revoke_route(
+            req.get("uuid") or req.get("name", ""), req.get("cidr", ""))
+        return resp
+    return {"status": "error", "msg": "unreachable"}
+
+
+# ---------------------------------------------------------------------------
+# HA coordination front (S6 design §4.6): stateless front over an
+# authoritative store; a store-less replica fails closed with 503.
+# ---------------------------------------------------------------------------
+
+# Actions that mutate authoritative state. A replica that lost the store
+# refuses these (§4.6.6: reads only) with 503 store_unavailable.
+MUTATING_ACTIONS = {"register", "rotate_keys", "reload_acls", "get_keys",
+                    "hello"}
+
+
+class ApiFront:
+    """Stateless coordination front over an authoritative store.
+
+    Holds NO mutable local state. When configured for the Postgres store
+    but the store is unreachable at startup, it degrades to 503s from a
+    startup snapshot; a background reconnect probe swaps the live store
+    back in and adopts the STORE's epoch (never its own). With the
+    security-train wire, authentication itself needs the authoritative
+    keystore, so a store-less replica serves NO data-plane reads.
+    """
+
+    def __init__(self, store=None, read_only_snapshot=None,
+                 reconnect_probe=None):
+        self.store = store
+        self.snapshot = read_only_snapshot or {}
+        self.probe = reconnect_probe
+
+    @property
+    def read_only(self):
+        return self.store is None
+
+    def get_store(self):
+        return self.store
+
+
+# ---------------------------------------------------------------------------
 # Client handler
 # ---------------------------------------------------------------------------
 
-def handle_client(conn, addr, store, admins=None, limiter=None):
+def handle_client(conn, addr, api_or_store, admins=None, limiter=None,
+                  observer_token=None):
+    # Back-compat: callers (and older tests) may pass a raw store object.
+    api = (api_or_store if isinstance(api_or_store, ApiFront)
+           else ApiFront(store=api_or_store))
     limiter = limiter or _AUTH_LIMITER
     try:
         # Read/write deadline so stalled clients cannot hold a worker forever.
@@ -60,6 +130,25 @@ def handle_client(conn, addr, store, admins=None, limiter=None):
     response = {}
     try:
         action = req.get("action")
+
+        if api.read_only and action in MUTATING_ACTIONS:
+            # §4.6.6: replica without the store refuses allocation/approval.
+            response = {"status": "error", "code": 503,
+                        "msg": "store_unavailable (read-only replica)"}
+            send_json(conn, response)
+            return
+
+        store = api.get_store()
+        if store is None:
+            # Peer/admin proofs verify against the AUTHORITATIVE keystore:
+            # a degraded replica cannot authenticate anyone, so even reads
+            # fail closed with 503 (the client keeps its cached peer set).
+            # Anonymous snapshot reads are not an option: the auth envelope
+            # is the only peer-view authority on this train.
+            response = {"status": "error", "code": 503,
+                        "msg": "store_unavailable (read-only replica)"}
+            send_json(conn, response)
+            return
 
         if action in auth.PEER_ACTIONS:
             ident = _auth_peer(req, addr, store, limiter, conn)
@@ -90,9 +179,37 @@ def handle_client(conn, addr, store, admins=None, limiter=None):
                 # Private key goes ONLY to the registering peer itself.
                 uid = response.get("uuid")
                 if uid:
-                    privkey, _, gen = store.keys.get_keypair(uid)
+                    privkey, _, gen = store.keys.get_keypair(uid) \
+                        if hasattr(store, "keys") else store.get_keypair(uid)
                     if privkey:
                         response["privkey"] = privkey
+                # S2: registration may carry first route advertisement.
+                adv = req.get("advertised_routes")
+                if uid and adv is not None and hasattr(store, "advertise"):
+                    _, adv_resp = store.advertise(uid, adv)
+                    response["routes"] = adv_resp
+        elif action == "report_observed":
+            # S4: relay observer -> control plane. Internal action with
+            # its OWN token gate (deny when the server has none
+            # configured); constant-time compare, never a bare !=.
+            presented = str(req.get("observer_token", ""))
+            if not observer_token or not hmac.compare_digest(
+                    presented, str(observer_token)):
+                response = {"status": "error", "msg": "unauthenticated observer"}
+                logger.warning("report_observed rejected (bad/missing observer "
+                               "token) from %s", addr[0])
+            elif not hasattr(store, "record_observed"):
+                response = {"status": "error",
+                            "msg": "observer not supported by this "
+                                   "store backend"}
+            else:
+                matched = 0
+                for item in req.get("observations", []):
+                    if store.record_observed(item.get("pubkey"),
+                                             item.get("observed"),
+                                             item.get("last_seen")):
+                        matched += 1
+                response = {"status": "ok", "matched": matched}
         else:
             response = {"status": "error", "msg": f"Unknown action: {action}"}
         send_json(conn, response)
@@ -115,16 +232,35 @@ def handle_client(conn, addr, store, admins=None, limiter=None):
             send_json(conn, resp)
         except Exception:
             pass
+    except PoolExhaustedError as e:
+        # Explicit pool-exhaustion contract (T10), not a generic error.
+        logger.error("IP pool exhausted for %s: %s", addr, e)
+        try:
+            send_json(conn, {"status": "error", "code": 409,
+                             "reason": "pool_exhausted", "msg": str(e)})
+        except Exception:
+            pass
+    except StoreUnavailable as e:
+        logger.error("Store unavailable handling %s from %s: %s",
+                     req.get("action") if isinstance(req, dict) else "?",
+                     addr, e)
+        try:
+            send_json(conn, {"status": "error", "code": 503,
+                             "msg": "store_unavailable"})
+        except Exception:
+            pass
     except KeyError as e:
         logger.warning("Missing key in request from %s: %s", addr, e)
         try:
             send_json(conn, {"status": "error", "msg": f"Missing field: {e}"})
         except Exception:
             pass
-    except Exception as e:
+    except Exception:
         logger.exception("Error handling client %s", addr)
         try:
-            send_json(conn, {"status": "error", "msg": str(e)})
+            # Error contract §5.3: do not leak internal exception text.
+            send_json(conn, {"status": "error", "code": 500,
+                             "msg": "internal_error"})
         except Exception:
             pass
     finally:
@@ -334,26 +470,60 @@ def _dispatch_peer(action, req, ident, addr, store):
         if local_endpoint is not None:
             local_endpoint = auth.require_ipv4_endpoint(local_endpoint)
         ok, response = store.hello(uid, f"{addr[0]}:{port}",
-                                   local_endpoint=local_endpoint)
+                                   local_endpoint=local_endpoint,
+                                   nat_type=req.get("nat_type"),
+                                   observed_udp_endpoint=req.get(
+                                       "observed_udp_endpoint"))
+        response["epoch"] = store.epoch
+        # S2: heartbeat may carry/refresh route ADVERTISEMENTS (T3: the
+        # admin approve gate makes them effective, never the client).
+        adv = req.get("advertised_routes")
+        if adv is not None and hasattr(store, "advertise"):
+            ok_a, adv_resp = store.advertise(uid, adv)
+            if ok_a and (adv_resp.get("accepted")
+                         or adv_resp.get("rejected")):
+                response["routes"] = adv_resp
         return response
     if action == "get_peers":
-        # ACL filtering is bound to the AUTHENTICATED identity. Anonymous
-        # or self-claimed names can no longer bypass ACL filtering.
-        # NOTE: AclEngine matches on peer NAMES, so resolve the
-        # authenticated uuid -> name here; passing the uuid silently
-        # bypasses name-based isolation groups.
-        with store.lock:
-            name = store.peers.get(uid, {}).get("name")
-        if name is None:
-            return {"status": "error", "msg": "Unknown peer"}
-        peers = store.get_peers(source_name=name)
+        # ACL filtering is bound to the AUTHENTICATED identity: the store
+        # resolves uuid -> canonical name INTERNALLY (AclEngine matches on
+        # names), so a client-claimed name is not an input here. The epoch
+        # certifies the payload (§4.6.3 wire contract).
+        epoch, peers = store.get_peers_with_epoch(source_uuid=uid)
         if peers is None:
             # Fail-closed store denial for a revoked identity: never
             # serialize as {"status":"ok","peers":null}. Convert to the
             # unified revoked signal (code + boolean) so the daemon's
             # teardown trigger fires on the boolean field.
             raise auth.AuthError("revoked", "peer key material revoked")
-        return {"status": "ok", "peers": peers}
+        resp = {"status": "ok", "peers": peers, "epoch": epoch}
+        # Router-role payload (S2 design §4.2.4, T4): own route state +
+        # server-rendered per-prefix source sets so the router enforces the
+        # SAME ACL the control plane advertises. S2 routes live in the
+        # JSON store sidecar; the Postgres HA backend does not carry them
+        # yet, so such routers simply receive no rules.
+        if hasattr(store, "routes_self_and_rules"):
+            with store.lock:
+                name = store.peers.get(uid, {}).get("name")
+            if name is None:
+                return {"status": "error", "msg": "Unknown peer"}
+            routes_self, router_rules = store.routes_self_and_rules(name)
+            if routes_self:
+                resp["routes_self"] = routes_self
+            if router_rules:
+                resp["router_rules"] = router_rules
+        return resp
+    if action == "report_path":
+        # S4: per-peer path state for the dashboard ("why relayed?").
+        # Identity is the AUTHENTICATED uuid — the client-claimed
+        # uuid/name in the payload is ignored. Path telemetry has no
+        # Postgres HA table yet: ack as a no-op rather than crash.
+        if not hasattr(store, "record_path"):
+            return {"status": "ok", "msg": "path telemetry not stored "
+                    "by this backend"}
+        if store.record_path(uid, req.get("paths") or {}):
+            return {"status": "ok"}
+        return {"status": "error", "msg": "Unknown node"}
     if action == "get_keys":
         # Least privilege: a peer may retrieve ONLY its own keypair.
         requested = req.get("uuid", "")
@@ -389,6 +559,8 @@ def _dispatch_admin(action, req, store):
         return {"status": "ok", "msg": "ACLs reloaded"}
     if action == "get_status":
         return {"status": "ok", "data": store.get_status()}
+    if action in ("approve_route", "revoke_route", "list_routes"):
+        return _handle_route_admin(store, action, req)
     if action in ("revoke", "unrevoke"):
         engine = store.revoke_peer if action == "revoke" else store.unrevoke_peer
         ok, resp = engine(req.get("peer", ""))
@@ -422,8 +594,12 @@ class ConnLimiter:
         self._sem.release()
 
 
-def connection_worker(conn, addr, store, limiter, admins=None):
+def connection_worker(conn, addr, api_or_store, limiter, admins=None,
+                      observer_token=None):
     """Run one bounded handler session.
+
+    `api_or_store` is the HA ApiFront (a raw store still works via
+    handle_client's back-compat wrap).
 
     NOTE: `limiter` here is the ConnLimiter concurrency semaphore; it is
     deliberately NOT passed to handle_client, whose `limiter` parameter is
@@ -431,12 +607,14 @@ def connection_worker(conn, addr, store, limiter, admins=None):
     make every semaphore release look like an auth-counter clear.
     """
     try:
-        handle_client(conn, addr, store, admins=admins)
+        handle_client(conn, addr, api_or_store, admins=admins,
+                      observer_token=observer_token)
     finally:
         limiter.release()
 
 
-def accept_loop(server, store, limiter, admins=None):
+def accept_loop(server, api_or_store, limiter, admins=None,
+                observer_token=None):
     """Accept connections and dispatch bounded handler threads.
 
     Returns when the listening socket is closed (OSError). KeyboardInterrupt
@@ -460,19 +638,49 @@ def accept_loop(server, store, limiter, admins=None):
             continue
         threading.Thread(
             target=connection_worker,
-            args=(conn, addr, store, limiter, admins),
+            args=(conn, addr, api_or_store, limiter, admins,
+                  observer_token),
             daemon=True,
         ).start()
 
 
 # ---------------------------------------------------------------------------
-# Timeout checker
+# Timeout checker + store reconnect probe
 # ---------------------------------------------------------------------------
 
-def run_timeout_checker(store):
+def run_timeout_checker(api):
     while True:
-        store.timeout_check()
+        store = api.get_store()
+        if store is not None:
+            try:
+                store.timeout_check()
+            except StoreUnavailable as e:
+                logger.warning("timeout_check: store unavailable: %s", e)
         time.sleep(shared.CHECK_INTERVAL)
+
+
+def run_store_reconnect(api, interval=5.0):
+    """Degraded replica: probe for the store; on success adopt ITS epoch.
+
+    Never resurrects a local epoch (§4.6.6): the swap-in store object
+    carries the authoritative epoch; this process has none of its own.
+    """
+    if api.probe is None:
+        return
+    while True:
+        store = api.probe()
+        if store is not None:
+            try:
+                epoch = store.current_epoch()
+                logger.error(
+                    "HA: store RECONNECTED; adopting store epoch %d "
+                    "(this replica serves no epoch of its own)", epoch)
+                api.store = store
+            except StoreUnavailable:
+                pass
+            else:
+                return
+        time.sleep(interval)
 
 
 # ---------------------------------------------------------------------------
@@ -538,10 +746,100 @@ def daemonize(log_file, pid_file):
 # Server commands
 # ---------------------------------------------------------------------------
 
+def run_stun_responder(port, host="0.0.0.0"):
+    """Tiny RFC 5389 binding responder (classification helper, S4).
+
+    NOT the beacon observer: this one answers, on its own port, so clients
+    can classify their NAT against >= 2 independent responders. Never runs
+    on the observer's 3478 by default.
+    """
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    sock.bind((host, port))
+    logger.info("STUN responder on %s:%d", host, port)
+    while True:
+        try:
+            data, addr = sock.recvfrom(2048)
+        except OSError:
+            break
+        resp = build_stun_response(data, addr)
+        if resp:
+            try:
+                sock.sendto(resp, addr)
+            except OSError:
+                pass
+
+
+def build_stun_response(request, addr):
+    """Binding Success carrying XOR-MAPPED-ADDRESS for ``addr``, or None."""
+    import struct
+    if len(request) < 20:
+        return None
+    msg_type, _length, cookie = struct.unpack("!HHI", request[:8])
+    if msg_type != 0x0001 or cookie != 0x2112A442:
+        return None
+    tid = request[8:20]
+    import ipaddress
+    ip = ipaddress.ip_address(addr[0])
+    xor_port = addr[1] ^ (0x2112A442 >> 16)
+    value = struct.pack("!BBHI", 0, 0x01, xor_port,
+                        int.from_bytes(ip.packed, "big") ^ 0x2112A442)
+    attr = struct.pack("!HH", 0x0020, len(value)) + value
+    return struct.pack("!HHI", 0x0101, len(attr), 0x2112A442) + tid + attr
+
+
+def start_observer(store, ledger_host, observe_port, observer_token,
+                   report_interval=10.0):
+    """Passive tuple recorder + periodic attribution into the store (S4).
+
+    Same-process observer: attribute directly to the store as observations
+    arrive; ``report_observed`` remains for out-of-process relays holding
+    the observer token.
+    """
+    from shomescale_nat_observer import ObservationLedger, PassiveObserver
+
+    ledger = ObservationLedger()
+
+    def on_obs(pubkey, observed):
+        store.record_observed(pubkey, observed)
+
+    obs = PassiveObserver(ledger, host=ledger_host, port=observe_port,
+                          on_observation=on_obs)
+    obs.start()
+    return obs, ledger
+
+
 def start_server(host, port, bg, log_file, pid_file, peers_file, web_port, dns_port, acls_file,
                  web_host=shared.DEFAULT_WEB_HOST,
-                 web_allow_public=False, web_token=None):
-    store = PeersStore(peers_file, acls_file)
+                 web_allow_public=False, web_token=None,
+                 observe_port=0, observer_token=None, stun_port=0,
+                 backend="json", dsn=None,
+                 read_only=False):
+    if backend == "pg":
+        if not dsn:
+            print("--pg requires --dsn")
+            sys.exit(2)
+
+        def make_store():
+            try:
+                return PgStore(dsn, acls_file=acls_file)
+            except StoreUnavailable as e:
+                logger.warning("HA store unavailable: %s", e)
+                return None
+
+        store = None if read_only else make_store()
+        if store is None:
+            logger.error(
+                "Starting DEGRADED: no store; every request is answered "
+                "with 503 store_unavailable until the store returns "
+                "(peers keep their cached, epoch-certified peer set). "
+                "Reconnect probe every 5 s; on success the STORE's epoch "
+                "is adopted — never a local one.")
+            api = ApiFront(store=None, reconnect_probe=make_store)
+        else:
+            api = ApiFront(store=store)
+    else:
+        api = ApiFront(store=PeersStore(peers_file, acls_file))
 
     if pid_file and check_stale_pid(pid_file):
         print(f"Server already running (check {pid_file})")
@@ -574,7 +872,12 @@ def start_server(host, port, bg, log_file, pid_file, peers_file, web_port, dns_p
     server.listen(5)
     logger.info("Coordination server listening on %s:%d", host, port)
 
-    admins = _default_admins(store)
+    # Admin credentials colocate with the peers/keystore directory.
+    # (peers_file works for BOTH backends: the pg keystore has no
+    # store_file path to colocate from.)
+    admins = auth.AdminEngine(
+        os.path.join(os.path.dirname(os.path.abspath(peers_file)),
+                     auth.ADMINS_FILE))
     logger.info("Admin credentials: %s (%d configured)", admins.path,
                 len(admins.list()))
     if auth.enroll_token_required() is None:
@@ -582,29 +885,42 @@ def start_server(host, port, bg, log_file, pid_file, peers_file, web_port, dns_p
                        "reach the port (bootstrap trust anchor).",
                        auth.ENROLL_TOKEN_ENV)
 
-    threading.Thread(target=run_timeout_checker, args=(store,), daemon=True).start()
+    threading.Thread(target=run_timeout_checker, args=(api,), daemon=True).start()
+    if api.probe is not None:
+        threading.Thread(target=run_store_reconnect, args=(api,),
+                         daemon=True).start()
 
     if dns_port > 0:
-        dns = DNSServer(store, port=dns_port)
+        dns = DNSServer(api.get_store(), port=dns_port)
         threading.Thread(target=dns.run, daemon=True).start()
 
     if web_port > 0:
         threading.Thread(
             target=run_web_server,
-            args=(store, web_port),
+            args=(api.get_store(), web_port),
             kwargs={"host": web_host, "allow_public": web_allow_public,
                     "token": web_token},
             daemon=True,
         ).start()
+
+    store = api.get_store()
+    if observe_port > 0 and store is not None:
+        # Passive tuple recorder (S4). Never replies; attributes directly.
+        # A degraded replica has no store to attribute into.
+        start_observer(store, host, observe_port, observer_token)
+
+    if stun_port > 0:
+        threading.Thread(target=run_stun_responder, args=(stun_port,),
+                         daemon=True).start()
 
     try:
         # P1-5 wiring: the ONLY accept path is the bounded loop — capped
         # concurrent handler threads (ConnLimiter) plus the per-connection
         # SOCKET_TIMEOUT applied inside handle_client. Inline
         # `accept(); Thread(...)` here would silently orphan the limiter.
-        accept_loop(server, store,
+        accept_loop(server, api,
                     ConnLimiter(shared.MAX_CONCURRENT_CLIENTS),
-                    admins=admins)
+                    admins=admins, observer_token=observer_token)
     except KeyboardInterrupt:
         logger.info("Shutting down")
     finally:
@@ -667,6 +983,19 @@ def main():
                          "mandatory for public binds)")
     sp.add_argument("--dns-port", type=int, default=0, help="DNS server port (0=disabled)")
     sp.add_argument("--acls", default=None, help="Path to acls.json")
+    sp.add_argument("--observe-port", type=int, default=0,
+                    help="Passive NAT tuple recorder (UDP, 0=disabled; use 3478)")
+    sp.add_argument("--observer-token", default=None,
+                    help="Shared token for out-of-process relays posting report_observed")
+    sp.add_argument("--stun-port", type=int, default=0,
+                    help="STUN binding responder for NAT classification (0=disabled)")
+    sp.add_argument("--pg", action="store_true",
+                    help="Use the Postgres HA store (requires --dsn)")
+    sp.add_argument("--dsn", default=None,
+                    help="Postgres DSN, e.g. host=10.0.0.2 dbname=shomescale")
+    sp.add_argument("--read-only", action="store_true",
+                    help="Start degraded: reads only, wait for the store "
+                         "(with --pg)")
 
     subparsers.add_parser("status", help="Check server status")
     subparsers.add_parser("stop", help="Stop the server")
@@ -727,6 +1056,12 @@ def main():
             getattr(args, "web_host", shared.DEFAULT_WEB_HOST),
             getattr(args, "web_allow_public", False),
             getattr(args, "web_token", None),
+            observe_port=getattr(args, "observe_port", 0),
+            observer_token=getattr(args, "observer_token", None),
+            stun_port=getattr(args, "stun_port", 0),
+            backend="pg" if getattr(args, "pg", False) else "json",
+            dsn=getattr(args, "dsn", None),
+            read_only=getattr(args, "read_only", False),
         )
     elif args.command == "status":
         show_status(pid_file, peers_file)

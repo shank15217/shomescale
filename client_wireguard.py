@@ -17,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 
+import client_nat
 import shared
 
 WG_INTERFACE = "wg0"
@@ -132,6 +133,39 @@ def same_subnet(ip_a, ip_b, subnet_cidr):
         return False
 
 
+def beacon_conf(beacon_endpoint):
+    """The observer-beacon [Peer] block (design §4.4.2, S4).
+
+    A deliberately unhandshakable peer: kernel WireGuard emits a handshake
+    initiation from *its own socket* every ``PersistentKeepalive`` seconds,
+    and the relay's passive listener on :3478 records the source tuple —
+    which, coming out of the tunnel socket, is the tunnel's real public
+    mapping. No reply is ever sent, so no handshake completes and no
+    tunnel state accumulates.
+
+    Fail-closed like every other emitted field: the endpoint goes through
+    client_nat.canonical_beacon_endpoint (canonical IPv4:port or strict
+    hostname:port); anything else is REFUSED with a warning — the block is
+    omitted rather than interpolating unsanitised text into wg0.conf.
+    Returns None when refused.
+    """
+    endpoint = client_nat.canonical_beacon_endpoint(beacon_endpoint)
+    if endpoint is None:
+        logger.warning("Refusing beacon block: non-canonical endpoint %r",
+                       beacon_endpoint)
+        return None
+    return "\n".join([
+        "[Peer]",
+        "# shomescale observer beacon — private half of this key is held by",
+        "# nobody; the listener never replies; no handshake can complete.",
+        "PublicKey = %s" % client_nat.BEACON_PUBKEY,
+        "AllowedIPs = %s" % client_nat.BEACON_ALLOWED_IPS,
+        "Endpoint = %s" % endpoint,
+        "PersistentKeepalive = %d" % client_nat.BEACON_KEEPALIVE,
+        "",
+    ])
+
+
 def _emit_safe(value):
     """True only if the value can never forge an extra wg-quick line.
 
@@ -143,12 +177,19 @@ def _emit_safe(value):
     return not any(ch in text for ch in ("\n", "\r", "\x00"))
 
 
-def generate_conf(config, peers, include_interface=True, subnet=None):
+def generate_conf(config, peers, include_interface=True, subnet=None, nat=None):
     """Generate WireGuard config text.
 
     When subnet is provided and config has a local_ip, peers on the
     same subnet will use their local_endpoint (LAN-direct) instead of
     the directory server's observed endpoint (NAT'd/public).
+
+    ``nat`` (S4, only ever passed when the nat_traversal feature is on):
+    ``{"beacon_endpoint": "host:port", "aims": {peer_name: endpoint}}``.
+    ``aims`` carries the path state machine's current per-peer endpoint
+    (observed tuple or relay fallback); LAN-direct still wins over an aim
+    (priority LAN_DIRECT > OBSERVED_DIRECT > RELAY). With ``nat=None`` the
+    output matches pre-S4 for well-formed peers.
 
     Hardening: Interface fields containing CR/LF/NUL abort generation;
     a [Peer] whose emitted fields are newline-bearing or whose Endpoint is
@@ -172,6 +213,7 @@ def generate_conf(config, peers, include_interface=True, subnet=None):
         lines.extend(iface)
 
     my_local_ip = config.get("local_ip")
+    aims = (nat or {}).get("aims") or {}
 
     for peer in peers:
         if peer["name"] == config["name"]:
@@ -180,12 +222,19 @@ def generate_conf(config, peers, include_interface=True, subnet=None):
 
         # Local mesh: pick best endpoint
         endpoint = peer["endpoint"]  # default: public/NAT'd
+        lan_used = False
         if subnet and my_local_ip and peer.get("local_endpoint"):
             peer_local_ip = peer["local_endpoint"].rsplit(":", 1)[0]
             if same_subnet(my_local_ip, peer_local_ip, subnet):
                 endpoint = peer["local_endpoint"]
+                lan_used = True
                 logger.debug("Local mesh: %s -> %s (same subnet %s)",
                              config["name"], peer["name"], subnet)
+
+        # Path state machine aim (S4): only for non-LAN peers — LAN_DIRECT
+        # outranks any aim by priority.
+        if not lan_used and peer["name"] in aims:
+            endpoint = aims[peer["name"]]
 
         # Endpoint is additionally re-canonicalised: anything but a strict
         # IPv4:port (hostname, embedded directive, IPv6) never gets emitted.
@@ -206,6 +255,12 @@ def generate_conf(config, peers, include_interface=True, subnet=None):
             lines.append(f"{name} = {value}")
         lines.append("PersistentKeepalive = 25")
         lines.append("")
+
+    if nat and nat.get("beacon_endpoint"):
+        block = beacon_conf(nat["beacon_endpoint"])
+        if block is not None:
+            lines.append(block.rstrip("\n"))
+            lines.append("")
 
     return "\n".join(lines)
 

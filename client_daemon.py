@@ -9,10 +9,18 @@ import sys
 import time
 
 import shared
+from shomescale_ha import (EpochGuard, FailoverManager, load_peer_cache,
+                           save_peer_cache, servers_from_config)
 from client_wireguard import (ensure as ensure_wg, generate_conf, get_local_ip, is_up,
                                verify_listening_port, restart as wg_restart,
                                update as wg_update, wg_down)
-from client_dns import setup_dns, clean_dns
+from client_dns import setup_dns, clean_dns, materialize_peer_dns
+from client_features import load_features, log_effective_features
+from client_routes import RouteManager
+from client_router import RouterApplier, enumerate_interfaces, \
+    candidate_routes, filter_local_overlaps
+from client_path import PathManager
+import client_nat
 
 logger = logging.getLogger("shomescale-daemon")
 
@@ -94,8 +102,24 @@ def handle_revocation(config_file, wg_conf_file=None):
     except Exception as e:
         logger.warning("Could not wipe private key from config: %s", e)
 
-def run(config, config_file, server_host, server_port):
-    """Main daemon: heartbeat + peer sync + DNS setup + key rotation.
+def _persist_config(config, config_file):
+    with open(config_file, "w") as f:
+        json.dump(config, f, indent=2)
+    os.chmod(config_file, 0o600)
+
+
+def run(config, config_file, server_host=None, server_port=None):
+    """Main daemon: heartbeat + peer sync + DNS + key rotation, with HA.
+
+    HA behaviour (design §4.6.3–4.6.5):
+      * ``servers[]`` failover with jittered backoff; a candidate is used
+        only if its epoch >= our last_good_epoch (pinned-identity auth
+        hook lands with S0's shomescale_auth merge);
+      * payloads with a lower epoch are REFUSED loudly; we keep running
+        on the cached last-good peer set;
+      * the last good peer set is cached on disk and re-materialised into
+        dnsmasq, so a control-plane outage costs neither the mesh nor
+        *.shomescale resolution.
     Identifies to server via UUID for collision-proof tracking.
     """
     ensure_wg()
@@ -132,12 +156,56 @@ def run(config, config_file, server_host, server_port):
         parts = local_ip.split(".")
         local_subnet = f"{parts[0]}.{parts[1]}.{parts[2]}.0/24"
 
-    # Set up DNS forwarding (dnsmasq + resolv.conf)
-    setup_dns(server_host, server_dns_port=53)
+    # --- HA state -------------------------------------------------------
+    state_dir = os.path.dirname(config_file) or "."
+    epoch_file = os.path.join(state_dir, "epoch.json")
+    peer_cache_file = os.path.join(state_dir, "peers_cache.json")
 
-    # Fetch current keypair from server (handles key rotation recovery)
-    keys = fetch_my_keys(server_host, server_port, node_id,
-                         peer_auth=peer_auth)
+    last_good_epoch = config.get("last_good_epoch")
+    if last_good_epoch is None and os.path.exists(epoch_file):
+        try:
+            with open(epoch_file) as f:
+                last_good_epoch = json.load(f).get("last_good_epoch")
+        except (OSError, ValueError):
+            last_good_epoch = None
+
+    guard = EpochGuard(last_good_epoch=last_good_epoch)
+    # S0 integration point: set authenticator=shomescale_auth verifier so
+    # candidates must verify their pinned identity before their epoch counts.
+    failover = FailoverManager(servers_from_config(config), guard=guard)
+
+    cached = load_peer_cache(peer_cache_file)
+    cached_peers = cached["peers"] if cached else []
+    if cached and cached.get("epoch") is not None:
+        if guard.last_good_epoch is None:
+            guard.last_good_epoch = cached["epoch"]
+        # Never regress below what our own cache certified.
+        elif cached["epoch"] > guard.last_good_epoch:
+            guard.last_good_epoch = cached["epoch"]
+    if cached_peers:
+        materialize_peer_dns(cached_peers)
+        logger.info("HA: restored %d cached peers (epoch %s) from disk",
+                    len(cached_peers), cached.get("epoch"))
+
+    def _server():
+        s = failover.active_server
+        return s["host"], int(s.get("port", shared.DEFAULT_PORT))
+
+    def _persist_epoch():
+        try:
+            with open(epoch_file, "w") as f:
+                json.dump({"last_good_epoch": guard.last_good_epoch}, f)
+        except OSError as e:
+            logger.warning("Could not persist epoch: %s", e)
+
+    # Set up DNS forwarding (dnsmasq + resolv.conf). Materialised records
+    # answer first; the directory server is the fallback only.
+    active_host, active_port = _server()
+    setup_dns(active_host, server_dns_port=53)
+
+    # Fetch current keypair from server (handles key rotation recovery).
+    # A PeerRevokedError here is fatal-by-design: it propagates.
+    keys = fetch_my_keys(*_server(), node_id, peer_auth=peer_auth)
     if keys:
         local_gen = config.get("key_generation", 0)
         server_gen = keys["key_generation"]
@@ -147,43 +215,136 @@ def run(config, config_file, server_host, server_port):
             config["pubkey"] = keys["pubkey"]
             config["key_generation"] = server_gen
             peer_auth["privkey"] = keys["privkey"]
-            with open(config_file, "w") as f:
-                json.dump(config, f, indent=2)
-                os.chmod(config_file, 0o600)
+            _persist_config(config, config_file)
 
     last_peers_hash = None
     last_key_gen = config.get("key_generation", 0)
     last_peer_check = 0
-    reconnect_delay = shared.RECONNECT_BASE_DELAY
     consecutive_failures = 0
     wg_conf_file = os.path.join(os.path.dirname(config_file), "wg0.conf")
 
+    def _apply_peers(peers, nat=None, apply_epoch=True):
+        """Push a peer set into WireGuard + dnsmasq + disk cache.
+
+        ``nat`` (S4 path-manager payload) participates in the hash: a path
+        transition re-aims a peer and must re-sync the WG config.
+        """
+        nonlocal last_peers_hash, last_peer_check
+        peers_json = json.dumps([peers, nat], sort_keys=True)
+        peers_hash = hashlib.sha256(peers_json.encode()).hexdigest()
+        materialize_peer_dns(peers)
+        if peers_hash != last_peers_hash:
+            logger.info("Peers changed, updating WireGuard config...")
+            # Revoked peers are absent from the list; wg syncconf
+            # removes them from the live interface automatically.
+            conf_full = generate_conf(config, peers, include_interface=True,
+                                      subnet=local_subnet, nat=nat)
+            conf_sync = generate_conf(config, peers, include_interface=False,
+                                      subnet=local_subnet, nat=nat)
+            wg_update(conf_full, conf_sync, wg_conf_file=wg_conf_file)
+            if not verify_listening_port(config):
+                wg_restart(wg_conf_file)
+                verify_listening_port(config)
+            # Order per tick (§4.1): wg syncconf -> reconcile -> verify.
+            # Runs immediately after any wg-quick up too.
+            if route_mgr:
+                try:
+                    route_mgr.tick(peers, features, me=config["name"])
+                except Exception as e:
+                    logger.error("Route reconcile failed: %s", e)
+            logger.info("WireGuard updated. DNS auto-resolves new peers.")
+            last_peers_hash = peers_hash
+        save_peer_cache(peer_cache_file, peers,
+                        epoch=guard.last_good_epoch)
+        if apply_epoch:
+            _persist_epoch()
+        last_peer_check = time.time()
+
     logger.info("Starting daemon loop for %s (%s) ID=%s",
                 config["name"], config["internal_ip"], node_id)
-    logger.info("DNS: %s resolves via %s (port %d). FQDN: %s.shomescale",
-                shared.DNS_DOMAIN, server_host, 53, config["name"])
+    logger.info("DNS: materialised records primary, %s fallback. "
+                "FQDN: %s.shomescale", shared.DNS_DOMAIN, config["name"])
+
+    # Feature flags (§7.1): everything off by default => dataplane identical
+    # to pre-S1. Effective set is logged on every start (support-bundle line).
+    safe_mode = bool(config.get("safe_mode", False))
+    features = load_features(os.path.join(os.path.dirname(config_file),
+                                          "features.json"))
+    log_effective_features(logger, features, safe_mode)
+    route_mgr = None
+    if features.get("route_manager"):
+        route_mgr = RouteManager(interface=shared.WG_INTERFACE,
+                                 safe_mode=safe_mode)
+    # S2: router role is inert unless subnet_routing is on (design §7.1).
+    router_applier = None
+    if features.get("subnet_routing"):
+        router_applier = RouterApplier(safe_mode=safe_mode)
+
+    # S4: NAT traversal. Off by default => no STUN, no beacon peer, no path
+    # manager; generated wg0.conf is byte-identical to pre-S4.
+    nat_mgr = None
+    nat_type = None
+    beacon_endpoint = None
+    if features.get("nat_traversal"):
+        responders = config.get("stun_responders") or []
+        if responders:
+            nat_type, evidence = client_nat.classify_nat(
+                responders, local_ip=local_ip)
+            logger.info("NAT classification: %s (%s)", nat_type,
+                        evidence.get("reason"))
+        else:
+            nat_type = client_nat.NAT_UNKNOWN
+            logger.info("nat_traversal on, no stun_responders configured: "
+                        "nat_type=unknown (observed-direct stays off)")
+        beacon_endpoint = (config.get("beacon_endpoint")
+                           or client_nat.beacon_endpoint_for(server_host))
+        # Config trust boundary: an operator typo (or worse) in
+        # beacon_endpoint must never reach wg0.conf raw. Refuse + log and
+        # fall back to the derived server endpoint.
+        canon_beacon = client_nat.canonical_beacon_endpoint(beacon_endpoint)
+        if canon_beacon is None:
+            logger.warning("Ignoring non-canonical beacon_endpoint %r in "
+                           "config; falling back to %s", beacon_endpoint,
+                           client_nat.beacon_endpoint_for(server_host))
+            canon_beacon = client_nat.canonical_beacon_endpoint(
+                client_nat.beacon_endpoint_for(server_host))
+        beacon_endpoint = canon_beacon
+        nat_mgr = PathManager(interface=shared.WG_INTERFACE)
 
     while not _stop_requested:
+        active_host, active_port = _server()
         try:
-            req = {"action": "hello", "uuid": node_id, "port": config["listen_port"]}
+            req = {"action": "hello", "uuid": node_id,
+                   "port": config["listen_port"]}
             # Include local endpoint for LAN-direct mesh
             if local_ip:
                 req["local_endpoint"] = f"{local_ip}:{config['listen_port']}"
-            response = send_request(server_host, server_port, req,
+            # S2: advertise LAN prefixes as REQUESTS (T3: approval gates them).
+            if router_applier is not None:
+                req["advertised_routes"] = [
+                    c["cidr"] for c in candidate_routes(enumerate_interfaces())]
+            if nat_mgr:
+                req["nat_type"] = nat_type
+            response = send_request(active_host, active_port, req,
                                     peer_auth=peer_auth)
             if response.get("revoked"):
                 raise PeerRevokedError("server rejected heartbeat: peer revoked")
+
             if response["status"] != "ok":
                 logger.warning("Heartbeat failed: %s", response.get("msg"))
                 consecutive_failures += 1
+                _idx, delay = failover.mark_failure()
+                logger.info("HA: backing off %.1fs before next server", delay)
+                time.sleep(delay)
+                continue
 
-            reconnect_delay = shared.RECONNECT_BASE_DELAY
+            failover.mark_success(response)  # keeps epoch bookkeeping warm
             consecutive_failures = 0
 
             now = time.time()
             if now - last_peer_check > shared.PEER_CHECK_INTERVAL:
                 # Fetch my latest keys from server
-                keys = fetch_my_keys(server_host, server_port, node_id,
+                keys = fetch_my_keys(active_host, active_port, node_id,
                                      peer_auth=peer_auth)
                 if keys:
                     server_gen = keys["key_generation"]
@@ -195,52 +356,117 @@ def run(config, config_file, server_host, server_port):
                         config["key_generation"] = server_gen
                         # Keep our auth identity in sync with the rotated key.
                         peer_auth["privkey"] = keys["privkey"]
-                        with open(config_file, "w") as f:
-                            json.dump(config, f, indent=2)
-                            os.chmod(config_file, 0o600)
+                        _persist_config(config, config_file)
                         last_key_gen = server_gen
                         # Force WG update regardless of peer hash
                         last_peers_hash = None
 
-                # Fetch peer list
-                peers_resp = send_request(server_host, server_port, {"action": "get_peers"},
+                # Fetch peer list. Identity rides the AUTH ENVELOPE
+                # (security-train wg-keyproof), so the server can compute
+                # per-viewer AllowedIPs (the prefix closure) and the
+                # router-role payload without any client-claimed name.
+                # S6 HA: only an epoch-certified payload may touch the
+                # dataplane; stale payloads are refused loudly and we keep
+                # running on the cached last-good peer set.
+                peers_resp = send_request(active_host, active_port,
+                                          {"action": "get_peers"},
                                           peer_auth=peer_auth)
                 if peers_resp.get("revoked"):
                     raise PeerRevokedError("server denied peer list: peer revoked")
-                if peers_resp["status"] == "ok":
-                    peers = peers_resp["peers"]
-                    peers_json = json.dumps(peers, sort_keys=True)
-                    peers_hash = hashlib.sha256(peers_json.encode()).hexdigest()
+                if peers_resp.get("code") == 503:
+                    logger.warning("Active server is store-unavailable; "
+                                   "keeping cached peer set")
+                elif peers_resp.get("status") == "ok":
+                    accept, reason = guard.consider(peers_resp)
+                    if not accept:
+                        # T10: stale payload. LOUD. Stay on cached peers;
+                        # we do NOT touch wg0/DNS from a rejected payload.
+                        logger.error(
+                            "REFUSING peer payload (reason=%s). Keeping %d "
+                            "cached peers at epoch %s.", reason,
+                            len(cached_peers), guard.last_good_epoch)
+                    else:
+                        peers = peers_resp["peers"]
+                        if features.get("subnet_routing"):
+                            # Prefix-collision guard at APPLY time (two homes
+                            # both on 192.168.1.0/24 must never install the
+                            # foreign route over the local subnet).
+                            peers, _skipped = filter_local_overlaps(
+                                peers, enumerate_interfaces())
 
-                    if peers_hash != last_peers_hash:
-                        logger.info("Peers changed, updating WireGuard config...")
-                        # Revoked peers are absent from the list; wg syncconf
-                        # removes them from the live interface automatically.
-                        conf_full = generate_conf(config, peers, include_interface=True, subnet=local_subnet)
-                        conf_sync = generate_conf(config, peers, include_interface=False, subnet=local_subnet)
-                        wg_update(conf_full, conf_sync, wg_conf_file=wg_conf_file)
+                        nat = None
+                        if nat_mgr:
+                            contexts = nat_mgr.peer_contexts(
+                                peers, local_subnet=local_subnet,
+                                my_nat=nat_type, local_ip=local_ip,
+                                exclude_name=config["name"])
+                            nat_mgr.sync(contexts)
+                            nat = {"beacon_endpoint": beacon_endpoint,
+                                   "aims": nat_mgr.aims()}
 
-                        if not verify_listening_port(config):
-                            wg_restart(wg_conf_file)
-                            verify_listening_port(config)
+                        _apply_peers(peers, nat=nat)
 
-                        logger.info("WireGuard updated. DNS auto-resolves new peers.")
-                        last_peers_hash = peers_hash
-
+                        # Router-role reconcile runs EVERY peer check: a
+                        # revocation changes routes_self without necessarily
+                        # changing the peer list hash, and the rollback matrix
+                        # (§7.4) promises "<= 1 peer-check interval" to remove
+                        # a prefix cluster-wide. It rides the SAME accepted
+                        # payload as the peers: a rejected epoch never moves
+                        # the routing plane either.
+                        if router_applier is not None:
+                            try:
+                                rpt = router_applier.apply(
+                                    peers_resp.get("routes_self"),
+                                    peers_resp.get("router_rules"))
+                                for ref in rpt.get("refused", []):
+                                    logger.warning("router refused %s: %s",
+                                                   ref["cidr"], ref["reason"])
+                            except Exception as e:
+                                logger.error("router apply failed: %s", e)
                     last_peer_check = now
                 else:
                     logger.error("Peer fetch rejected: %s", peers_resp.get("msg"))
+
+            # S4: per-peer path state machine. Health evidence is read-only
+            # wg-show output; 10 s probe spacing is enforced inside tick().
+            if nat_mgr:
+                try:
+                    transitions = nat_mgr.tick()
+                    if transitions:
+                        for t in transitions:
+                            logger.info("PATH %s: %s -> %s kind=%s evidence=%s",
+                                        t["peer"], t["from"], t["to"],
+                                        t["kind"], t["evidence"])
+                        try:
+                            send_request(active_host, active_port, {
+                                "action": "report_path",
+                                "uuid": node_id,
+                                "paths": nat_mgr.state_snapshot(),
+                                "changed": transitions,
+                            }, peer_auth=peer_auth)
+                        except (ConnectionRefusedError, ConnectionError,
+                                OSError, RuntimeError) as e:
+                            logger.warning("report_path failed: %s", e)
+                        # Re-aim takes effect on the next config sync: force it.
+                        last_peers_hash = None
+                        last_peer_check = 0
+                except Exception as e:
+                    logger.error("Path manager tick failed: %s", e)
 
         except PeerRevokedError as e:
             handle_revocation(config_file, wg_conf_file=wg_conf_file)
             logger.error("This node is revoked (%s). Daemon stopping.", e)
             break
+
         except (ConnectionRefusedError, ConnectionError, OSError, RuntimeError) as e:
             consecutive_failures += 1
-            logger.warning("Connection to server failed (%s). Retrying in %ds...",
-                           e, reconnect_delay)
-            time.sleep(reconnect_delay)
-            reconnect_delay = min(reconnect_delay * 2, shared.RECONNECT_MAX_DELAY)
+            idx, delay = failover.mark_failure()
+            logger.warning("Connection to server failed (%s). Trying server "
+                           "%d/%d in %.1fs...", e, idx + 1,
+                           len(failover.servers), delay)
+            # Control-plane outage: NO teardown. wg0 keeps AllowedIPs,
+            # routes and tunnels; dnsmasq keeps materialised records.
+            time.sleep(delay)
             continue
 
         except Exception as e:

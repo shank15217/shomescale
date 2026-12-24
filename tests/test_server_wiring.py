@@ -61,11 +61,13 @@ class TestStartServerWiring:
         monkeypatch.delenv("SHOMESCALE_ENROLL_TOKEN", raising=False)
         captured = {}
 
-        def fake_accept_loop(sock, store, limiter, admins=None):
+        def fake_accept_loop(sock, store, limiter, admins=None,
+                             observer_token=None):
             captured["sock"] = sock
             captured["store"] = store
             captured["limiter"] = limiter
             captured["admins"] = admins
+            captured["observer_token"] = observer_token
 
         monkeypatch.setattr(server_mod, "accept_loop", fake_accept_loop)
         port = _free_port()
