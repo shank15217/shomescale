@@ -31,6 +31,8 @@ pg = [
 # P9: real console scripts — `python3 server.py start` is not an install.
 shomescale = "client:main"
 shomescaled = "shomescaled:main"
+# R6.10b: control-plane maintenance CLI (backup/restore, gate G16).
+shomescale-admin = "shomescale_admin:main"
 
 [tool.setuptools]
 # Flat-layout single-app repo: list top-level modules explicitly so
@@ -58,6 +60,8 @@ py-modules = [
     "shomescale_store_acls",
     "shomescale_audit",
     "shomescale_web",
+    "shomescale_dr",
+    "shomescale_admin",
 ]
 
 [tool.pytest.ini_options]

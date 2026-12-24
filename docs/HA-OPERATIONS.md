@@ -1,5 +1,9 @@
 # shomescale S6b — HA operations (single writer per tailnet)
 
+> HA keeps a writer **up**; it does not restore lost state. For
+> backup/restore of the control plane (R6.10b, gate G16) see
+> **docs/operations/dr.md**.
+
 S6b corrects the S6 topology: the coordination server is a low-latency
 message bus, so **exactly one instance writes one tailnet's netmap at a
 time**. Standbys hold a warm cache and take over via a writer lease.

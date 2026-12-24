@@ -7,6 +7,15 @@ peers.json
 wg0.conf
 __pycache__/
 
+# R6.10b DR bundles contain CA/broker PRIVATE KEYS + the audit chain.
+# They are secrets: gitignored by pattern, belt-and-braces (the operator
+# rule in docs/operations/dr.md is they live on offline storage anyway).
+*.shomescale-backup.tar
+*.shomescale-backup.tar.tampered
+.pre-restore-*/
+*-state-backups/
+*-server-backups/
+
 # Test/deploy helpers
 test_vm.yaml
 deploy_to_vm.sh
