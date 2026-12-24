@@ -42,6 +42,17 @@ ALLOWLIST = {
         "exists ONLY to assert the CLI refuses wildcard backends; closed "
         "in the same test). All other binds here are 127.0.0.1/8 loopback "
         "aliases standing in for tailnet IPs.",
+    "client_settings_ui.py": "P4 device-local settings UI: binds ONLY "
+        "127.0.0.1 plus the reserved Quad100 stub address while client_stub "
+        "has it placed /32 on loopback (bind_addresses() hard-filters every "
+        "other host; 100.64.0.100 is CGNAT device-local, never a routable "
+        "listener); landed on feat/quad100-stub-t_d5c2e80d",
+    "test_dns_wire_conformance.py": "G4 client-source enforcement probes: "
+        "bind((probe_ip, 0)) tests whether a candidate SOURCE address "
+        "exists on this host (ephemeral port, outbound conformance probes), "
+        "and send_udp(bind=...) sends the out-of-allow-list source that the "
+        "DNSServer must DROP — no listener is created on a non-loopback "
+        "address; landed with the P1 merge onto the network train",
 }
 
 LOOPBACK_TOKENS = ("127.0.0.1", "localhost", "LOOPBACK", "::1")

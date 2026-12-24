@@ -525,6 +525,19 @@ def handle_client(conn, addr, api_or_store, admins=None, limiter=None,
             send_json(conn, response)
             return
 
+        if action == "watch_netmap":
+            # S6b D9: RESUMABLE NETMAP STREAM. Auth rides the normal peer
+            # envelope (pinned identity first, frames second — a candidate
+            # is trusted on epoch grounds only after it authenticates).
+            # The connection stays open and carries {seq, epoch,
+            # kind: full|delta} frames; seq advances on ANY netmap change
+            # (endpoint roam included), epoch certifies policy only.
+            # A standby raises StoreUnavailable before the first frame ->
+            # the standard 503 path below.
+            ident = _auth_peer(req, addr, store, limiter, conn)
+            _serve_netmap_stream(conn, store, req, ident, addr)
+            return
+
         if action in auth.PEER_ACTIONS:
             ident, eff_req = _auth_peer(req, addr, store, limiter, conn)
             response = _dispatch_peer(action, eff_req, ident, addr, store,
@@ -951,6 +964,57 @@ def _auth_admin(req, addr, store, limiter, conn, admins, scope):
     return {**rec, "id": admin_id}
 
 
+def _serve_netmap_stream(conn, store, req, uid, addr):
+    """Persistent watch_netmap delivery (S6b D9).
+
+    Frame contract (store.watch_netmap): {seq, epoch, kind, lease_confirmed}
+    plus peers (full) or added/updated/removed (delta). The delivered cursor
+    advances after every frame, so later frames on THIS connection are
+    deltas; a client that reconnects passes since_seq and resumes from the
+    retained window (or gets a full map when the cursor is older).
+
+    Bounds: poll_seconds controls wake latency, max_seconds caps one
+    connection so a silently-dead client cannot pin a handler thread.
+    Client disconnect is normal shutdown (debug-level, no exception spam).
+    """
+    since = req.get("since_seq")
+    try:
+        since = int(since) if since is not None else None
+    except (TypeError, ValueError):
+        since = None
+    try:
+        poll = min(max(float(req.get("poll_seconds", 2.0)), 0.1), 30.0)
+    except (TypeError, ValueError):
+        poll = 2.0
+    try:
+        max_seconds = min(max(float(req.get("max_seconds", 300.0)), 1.0),
+                          3600.0)
+    except (TypeError, ValueError):
+        max_seconds = 300.0
+    deadline = time.time() + max_seconds
+    delivered = None
+    logger.info("watch_netmap stream opened for %s (since_seq=%r)", uid, since)
+    try:
+        while True:
+            frame = store.watch_netmap(since_seq=since)
+            send_json(conn, frame)
+            delivered = frame["seq"]
+            since = delivered  # every later frame on this conn is a delta
+            remaining = deadline - time.time()
+            if remaining <= 0:
+                break
+            new_seq = store.wait_for_seq_change(
+                delivered, timeout=min(poll, remaining))
+            if new_seq <= delivered:
+                continue  # poll tick: nothing netmap-visible happened
+    except (OSError, ConnectionError, ValueError) as e:
+        # Broken pipe / reset / framing error = client left. Normal.
+        logger.debug("watch_netmap stream to %s closed: %s", uid, e)
+    finally:
+        logger.info("watch_netmap stream ended for %s (last seq=%r)",
+                    uid, delivered)
+
+
 def _dispatch_peer(action, req, ident, addr, store, audit=None):
     """Peer actions; identity `ident['uuid']` is AUTHENTICATED, never
     client-claimed. `grace=True` means the peer authenticated with its
@@ -981,6 +1045,11 @@ def _dispatch_peer(action, req, ident, addr, store, audit=None):
                                    observed_udp_endpoint=req.get(
                                        "observed_udp_endpoint"))
         response["epoch"] = store.epoch
+        # S6b: heartbeat answer certified only when THIS instance served
+        # it as lease holder; the standby refusal payload (ok=False) keeps
+        # its own lease-naming error body and must not gain a True flag.
+        if response.get("status") == "ok":
+            response["lease_confirmed"] = True
         # S2: heartbeat may carry/refresh route ADVERTISEMENTS (T3: the
         # admin approve gate makes them effective, never the client).
         adv = req.get("advertised_routes")
@@ -1050,11 +1119,22 @@ def _dispatch_peer(action, req, ident, addr, store, audit=None):
             # unified revoked signal (code + boolean) so the daemon's
             # teardown trigger fires on the boolean field.
             raise auth.AuthError("revoked", "peer key material revoked")
-        resp = {"status": "ok", "peers": peers, "epoch": epoch}
+        resp = {"status": "ok", "peers": peers, "epoch": epoch,
+                # S6b: this payload is served ONLY from the lease holder
+                # (a standby raised StoreUnavailable above). Clients gate
+                # acceptance on this flag (EpochGuard lease gate).
+                "lease_confirmed": True}
         # R2.5: lifecycle/config-change counter, distinct from the HA
         # wire epoch; only backends that track it advertise it.
         if hasattr(store, "config_epoch"):
             resp["config_epoch"] = store.config_epoch
+        # P2: the DNS policy document rides the netmap (design decision:
+        # DNS is state delivered in the peer payload; the client renders
+        # and materialises it locally, so a later directory outage cannot
+        # strand a connected device). JSON stores carry it; the Postgres
+        # backend does not yet (S2 precedent) and serves policy-less.
+        if hasattr(store, "get_dns_policy"):
+            resp["dns"] = store.get_dns_policy()
         # Router-role payload (S2 design §4.2.4, T4): own route state +
         # server-rendered per-prefix source sets so the router enforces the
         # SAME ACL the control plane advertises. S2 routes live in the
@@ -1161,6 +1241,16 @@ def _dispatch_peer(action, req, ident, addr, store, audit=None):
                        if store.keys.provenance(uid) != "escrow" else
                        "legacy key not held by server; "
                        "trigger key rotation to migrate"}
+    if action == "set_device_prefs":
+        # P2: per-device DNS opt-out. PARTIAL update semantics — only the
+        # fields present in req["prefs"] change. Identity is the
+        # AUTHENTICATED uuid; a peer can never edit another device's
+        # prefs, and the store allow-list bounds what this verb touches.
+        if not hasattr(store, "set_device_prefs"):
+            return {"status": "error",
+                    "msg": "device prefs not supported by this backend"}
+        ok, resp = store.set_device_prefs(uid, req.get("prefs") or {})
+        return resp
     if action == "ca_issue":
         # R2.8 Serve cert issuance/renewal. Identity is the AUTHENTICATED
         # uuid; the cert subject comes from the store's canonical name,
@@ -1267,6 +1357,34 @@ def _dispatch_admin(action, req, store, admin_rec=None, ctx=None):
         # (monotonic krl_version; ssh_krl_published audited by the admin
         # emitter with the version from ctx).
         return sshcert_mod.ssh_revoke_dispatch(store, req, ctx)
+    if action == "get_dns_policy":
+        if not hasattr(store, "get_dns_policy"):
+            return {"status": "error",
+                    "msg": "dns policy not supported by this backend"}
+        return {"status": "ok", "policy": store.get_dns_policy()}
+    if action == "set_dns_policy":
+        if not hasattr(store, "set_dns_policy"):
+            return {"status": "error",
+                    "msg": "dns policy not supported by this backend"}
+        ok, resp = store.set_dns_policy(
+            req.get("policy") or {},
+            actor=f"admin:{req.get('admin_id', 'unknown')}")
+        if ok and resp.get("changed"):
+            # The netmap changed (it carries the policy document): bump
+            # the config epoch so epoch-tracking surfaces notice. The DNS
+            # policy's OWN monotonic epoch is the authoritative ordering
+            # for resolver convergence; this bump is certification only.
+            resp["netmap_epoch"] = store.next_epoch()
+        return resp
+    if action == "get_dns_audit":
+        if not hasattr(store, "dns_audit"):
+            return {"status": "error",
+                    "msg": "dns policy not supported by this backend"}
+        limit = req.get("limit") or 50
+        if not isinstance(limit, int) or isinstance(limit, bool) \
+                or not (1 <= limit <= 200):
+            return {"status": "error", "msg": "limit must be int 1..200"}
+        return {"status": "ok", "audit": store.dns_audit(limit)}
     return {"status": "error", "msg": f"Unknown action: {action}"}
 
 
@@ -1538,6 +1656,22 @@ def daemonize(log_file, pid_file):
 # Server commands
 # ---------------------------------------------------------------------------
 
+class _LiveDnsStore:
+    """DNS-facing store view that follows HA reconnect/failover per query.
+
+    The DNS thread is started once; ``api.get_store()`` may be None while
+    degraded and may swap on reconnect, so the resolver must not pin the
+    construction-time store.
+    """
+
+    def __init__(self, api):
+        self._api = api
+
+    def get_dns_records(self):
+        store = self._api.get_store()
+        return store.get_dns_records() if store is not None else {}
+
+
 def run_stun_responder(port, host="0.0.0.0"):
     """Tiny RFC 5389 binding responder (classification helper, S4).
 
@@ -1624,7 +1758,8 @@ def start_server(host, port, bg, log_file, pid_file, peers_file, web_port, dns_p
                  backend="json", dsn=None,
                  read_only=False,
                  tls_cert=None, tls_key=None, allow_plaintext=False,
-                 server_name=None, audit_retention_days=None):
+                 server_name=None, audit_retention_days=None,
+                 dns_bind="127.0.0.1", dns_allow=""):
     if backend == "pg":
         if not dsn:
             print("--pg requires --dsn")
@@ -1763,7 +1898,8 @@ def start_server(host, port, bg, log_file, pid_file, peers_file, web_port, dns_p
                          daemon=True).start()
 
     if dns_port > 0:
-        dns = DNSServer(api.get_store(), port=dns_port)
+        dns = DNSServer(_LiveDnsStore(api), port=dns_port,
+                        bind=dns_bind, allow_clients=dns_allow)
         threading.Thread(target=dns.run, daemon=True).start()
 
     if web_port > 0:
@@ -1856,6 +1992,10 @@ def main():
                     help=f"Dashboard access token (or set ${shared.WEB_TOKEN_ENV_VAR}; "
                          "mandatory for public binds)")
     sp.add_argument("--dns-port", type=int, default=0, help="DNS server port (0=disabled)")
+    sp.add_argument("--dns-bind", default="127.0.0.1",
+                    help="DNS listen address (loopback default; wildcard refused)")
+    sp.add_argument("--dns-allow", default="",
+                    help="Comma-separated client sources allowed to query DNS (hosts/CIDRs)")
     sp.add_argument("--acls", default=None, help="Path to acls.json")
     sp.add_argument("--observe-port", type=int, default=0,
                     help="Passive NAT tuple recorder (UDP, 0=disabled; use 3478)")
@@ -2244,6 +2384,8 @@ def main():
             allow_plaintext=args.allow_plaintext,
             server_name=args.server_name,
             audit_retention_days=getattr(args, "audit_retention_days", 0),
+            dns_bind=getattr(args, "dns_bind", "127.0.0.1"),
+            dns_allow=getattr(args, "dns_allow", ""),
         )
     elif args.command == "cert":
         cert_path = args.cert or os.path.join(

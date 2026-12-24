@@ -18,11 +18,16 @@ echo "== G5: no process-name KILL INVOCATIONS in python sources =="
 # Known blind spot (grep-only): token and exec call split across >1 line
 # without a bare-element line. tests/acceptance/test_gates_g1_g5.py mirrors
 # these patterns — keep both in sync.
+# Scope is *repo sources*: vendored interpreter trees are excluded like
+# .git already is (a project-local uv/.venv shipped a mypyc module whose
+# process-kill local variable matched the literal on any `uv run` gate
+# box — t_478bb840).
 GREP_A='(subprocess\.(run|Popen|call|check_call|check_output)|os\.(system|execv[p]?|execl[p]?|spawn[lv][ep]?))[[:space:]]*\([^#]*["'"'"'](pkill|killall)'
 GREP_B='^[[:space:]]*["'"'"'](pkill|killall)["'"'"'],?[[:space:]]*$'
+GREP_EXCLUDES=(--exclude-dir=.git --exclude-dir=.venv --exclude-dir=node_modules)
 g5_hit=0
-grep -rnE "$GREP_A" --include='*.py' . && g5_hit=1
-grep -rnE "$GREP_B" --include='*.py' . && g5_hit=1
+grep -rnE "$GREP_A" --include='*.py' "${GREP_EXCLUDES[@]}" . && g5_hit=1
+grep -rnE "$GREP_B" --include='*.py' "${GREP_EXCLUDES[@]}" . && g5_hit=1
 if [ "$g5_hit" -eq 0 ]; then
   echo "G5 PASS (no kill invocations)"
 else

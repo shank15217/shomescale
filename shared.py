@@ -14,6 +14,27 @@ INTERNAL_NETWORK = "100.64.0.0"
 INTERNAL_NETMASK = 24
 
 # ---------------------------------------------------------------------------
+# Reserved mesh addresses (ADR-0014)
+# ---------------------------------------------------------------------------
+# Allocator-owned register: the IP allocator (JSON store + Postgres
+# ip_leases) must NEVER hand out an address listed here. The exclusion is
+# unconditional and the register is DATA — adding a reserved address means
+# appending an entry, never special-casing it inside the allocation code.
+#   100.64.0.100 — device-local stub resolver placed by P4 on every
+#                  node; handing it out would collide with the resolver
+#                  on every device that runs P4.
+RESERVED_MESH_IPS = (
+    "100.64.0.100",
+)
+
+# The device-local stub surface (P4): stub resolver + settings UI served
+# by EVERY node at the register's first address. The address is placed
+# /32 on loopback — it is deliberately NOT the node's mesh address and
+# is never programmed as a route off-host (docs/QUAD100-STUB.md).
+STUB_ADDRESS = RESERVED_MESH_IPS[0]
+STUB_UI_PORT = 41555         # per-device settings UI (device-local only)
+
+# ---------------------------------------------------------------------------
 # Server ports
 # ---------------------------------------------------------------------------
 DEFAULT_PORT = 10000       # TCP coordination
@@ -41,6 +62,10 @@ MAX_CONCURRENT_CLIENTS = 64     # server: hard cap on simultaneously handled con
 # DNS
 # ---------------------------------------------------------------------------
 DNS_DOMAIN = "shomescale"       # .shomescale TLD
+DNS_TTL = 300                   # TTL (s) for positive A/AAAA answers
+DNS_NEGATIVE_TTL = 30           # SOA minimum: how long resolvers may negative-cache
+DNS_RECORD_RETENTION = 86400    # keep records for known peers this long after last_seen
+DNS_MAX_UDP_SIZE = 1232         # EDNS0 UDP buffer advertised by the server
 
 # ---------------------------------------------------------------------------
 # WireGuard

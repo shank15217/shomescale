@@ -46,6 +46,11 @@ def _drive_one_loop(tmp_path, features=None, extra_config=None,
         client_daemon._stop_requested = False
         with unittest.mock.patch.object(client_daemon, "ensure_wg"), \
              unittest.mock.patch.object(client_daemon, "setup_dns"), \
+             unittest.mock.patch.object(client_daemon, "STUB_PLACER",
+                                        return_value={"ok": False,
+                                                      "reason": "test"}), \
+             unittest.mock.patch.object(client_daemon, "STUB_UI_START",
+                                        return_value=None), \
              unittest.mock.patch.object(client_daemon, "fetch_my_keys",
                                         return_value=None), \
              unittest.mock.patch.object(client_daemon, "get_local_ip",
@@ -134,6 +139,11 @@ def _drive_nat(tmp_path, features=None, extra_config=None, tick_result=None):
         client_daemon._stop_requested = False
         with unittest.mock.patch.object(client_daemon, "ensure_wg"), \
              unittest.mock.patch.object(client_daemon, "setup_dns"), \
+             unittest.mock.patch.object(client_daemon, "STUB_PLACER",
+                                        return_value={"ok": False,
+                                                      "reason": "test"}), \
+             unittest.mock.patch.object(client_daemon, "STUB_UI_START",
+                                        return_value=None), \
              unittest.mock.patch.object(client_daemon, "fetch_my_keys",
                                         return_value=None), \
              unittest.mock.patch.object(client_daemon, "get_local_ip",

@@ -14,7 +14,12 @@ from shomescale_ha import (EpochGuard, FailoverManager, load_peer_cache,
 from client_wireguard import (ensure as ensure_wg, generate_conf, get_local_ip, is_up,
                                verify_listening_port, restart as wg_restart,
                                update as wg_update, wg_down)
-from client_dns import setup_dns, clean_dns, materialize_peer_dns
+from client_dns import (setup_dns, clean_dns, resync_dns,
+                        materialize_peer_dns,
+                        apply_dns_policy, load_dns_policy, PEER_HOSTS)
+import client_dns
+import client_stub
+import client_settings_ui
 from client_features import load_features, log_effective_features
 from client_routes import RouteManager
 from client_router import RouterApplier, enumerate_interfaces, \
@@ -26,6 +31,17 @@ import shomescale_lock as lockmod
 logger = logging.getLogger("shomescale-daemon")
 
 _stop_requested = False
+
+# P4: device-local stub surface entry points as MODULE attributes (same
+# patchable convention as client_dns.STUB_PLACER): daemon-loop tests that
+# simulate a proven tunnel must never touch real host addressing.
+STUB_PLACER = client_stub.place
+STUB_UI_START = client_settings_ui.start
+STUB_UI_SHUTDOWN = client_settings_ui.shutdown
+
+# P3: how often the applied resolver state is re-asserted (DHCP-renew /
+# manager-restart drift recovery).
+DNS_RESYNC_INTERVAL = 60
 
 
 class PeerRevokedError(RuntimeError):
@@ -75,10 +91,30 @@ def send_request(server_host, server_port, req, timeout=10, peer_auth=None):
     WireGuard private key (shomescale-auth-v1 wg-keyproof). The key itself
     is never sent. Transport: TLS 1.3 with pinned server identity per
     _TLS_OPTS (R2.1).
+
+    S6b HA-03: failures are TYPED. A dead/unreachable control plane and a
+    503 store_unavailable response (standby without the write lease) both
+    raise StoreUnavailable instead of leaking a raw socket error — every
+    caller (add/remove/ACL-change/get_peers) rides this same clean-fail
+    contract, and the daemon loop treats it like a connection failure:
+    back off, fail over, stay on the cached peer set.
     """
     from shomescale_auth import authed_request
-    return authed_request(server_host, server_port, req,
-                          peer=peer_auth, timeout=timeout, **_TLS_OPTS)
+    from shomescale_ha import StoreUnavailable
+    try:
+        resp = authed_request(server_host, server_port, req,
+                              peer=peer_auth, timeout=timeout, **_TLS_OPTS)
+    except StoreUnavailable:
+        raise
+    except OSError as e:
+        raise StoreUnavailable(
+            "control plane unreachable (%s:%s): %s" % (server_host,
+                                                       server_port, e)) from e
+    if isinstance(resp, dict) and resp.get("code") == 503:
+        raise StoreUnavailable(
+            "store_unavailable from %s:%s: %s" % (server_host, server_port,
+                                                  resp.get("msg", "")))
+    return resp
 
 def fetch_my_keys(server_host, server_port, node_id, peer_auth=None):
     """Fetch current keypair from server. Updates config if server gen is newer.
@@ -192,7 +228,10 @@ def handle_revocation(config_file, wg_conf_file=None):
     """This node was revoked: remove local WireGuard state.
 
     Brings the interface down (which removes keys/routes from the kernel),
-    deletes the WG config file, and wipes the private key from config.json.
+    deletes the WG config file, wipes the private key from config.json AND
+    destroys the durable peer cache + epoch file (S6b KEY-05: a revoked
+    node's cached mesh must not survive to be advertised on a later boot —
+    the durable cache can never outlive the key that certified it).
     """
     logger.error("REVOKED by server: tearing down local WireGuard state.")
     if wg_conf_file is None:
@@ -206,19 +245,23 @@ def handle_revocation(config_file, wg_conf_file=None):
         clean_dns()
     except Exception as e:
         logger.warning("DNS cleanup failed: %s", e)
-    for path in (wg_conf_file,):
+    state_dir = os.path.dirname(config_file)
+    for path in (wg_conf_file,
+                 os.path.join(state_dir, "peers_cache.json"),
+                 os.path.join(state_dir, "epoch.json")):
         try:
             if os.path.exists(path):
                 os.remove(path)
         except OSError:
             pass
+    logger.error("Durable peer cache and epoch file destroyed with the "
+                 "revoked identity (they must never outlive the key).")
     # Key hierarchy v2: the node identity lives in state files — a
     # revoked node must lose them too, or revocation is decorative.
     # Re-enrollment mints fresh device/node keys (the server refuses the
     # revoked device record anyway).
     try:
         import shomescale_identity as ident
-        state_dir = os.path.dirname(config_file) or "."
         for name in (ident.NODE_KEY_FILE, ident.DEVICE_KEY_FILE):
             p = os.path.join(state_dir, name)
             if os.path.exists(p):
@@ -367,7 +410,11 @@ def _run_daemon(config, config_file, server_host=None, server_port=None):
     # candidates must verify their pinned identity before their epoch counts.
     failover = FailoverManager(servers_from_config(config), guard=guard)
 
-    cached = load_peer_cache(peer_cache_file)
+    # S6b: the cache is SEALED under our node key (HMAC integrity) — a
+    # local write-access attacker cannot edit the cached mesh and re-grant
+    # revoked peers without breaking the tag, and a cache can never be
+    # certified past our key's own expiry.
+    cached = load_peer_cache(peer_cache_file, node_key=config.get("privkey"))
     cached_peers = cached["peers"] if cached else []
     if cached and cached.get("epoch") is not None:
         if guard.last_good_epoch is None:
@@ -379,6 +426,17 @@ def _run_daemon(config, config_file, server_host=None, server_port=None):
         materialize_peer_dns(cached_peers)
         logger.info("HA: restored %d cached peers (epoch %s) from disk",
                     len(cached_peers), cached.get("epoch"))
+    # P2: re-apply the CACHED dns policy at boot. DNS state lives in the
+    # netmap, but the rendered config and the policy cache are local —
+    # so a directory-server outage costs neither resolution nor policy
+    # (client-side materialisation decision, design §4.6.5).
+    cached_dns_policy = load_dns_policy()
+    if cached_dns_policy is not None:
+        apply_dns_policy(cached_dns_policy,
+                         accept_dns=config.get("accept_dns", True),
+                         hosts_file=PEER_HOSTS,
+                         zone_server=(servers_from_config(config) or
+                                      [{"host": None}])[0]["host"])
 
     def _server():
         s = failover.active_server
@@ -391,10 +449,129 @@ def _run_daemon(config, config_file, server_host=None, server_port=None):
         except OSError as e:
             logger.warning("Could not persist epoch: %s", e)
 
-    # Set up DNS forwarding (dnsmasq + resolv.conf). Materialised records
-    # answer first; the directory server is the fallback only.
-    active_host, active_port = _server()
-    setup_dns(active_host, server_dns_port=53)
+    # P3 (t_58bbde0e): DNS is applied ONLY once the session is proven:
+    # tunnel up AND at least one guard-accepted server payload. A daemon
+    # start against an unreachable directory server therefore leaves the
+    # host resolver state byte-unchanged and never starts dnsmasq
+    # (QA-L DNS-14). resync re-asserts the resolver after network
+    # changes (DHCP renew) via the active adapter.
+    payload_proven = {"ok": False}
+    dns_gate = {"applied": None, "resync_at": 0.0}
+
+    def _dns_apply_once():
+        if dns_gate["applied"] is not None:
+            return
+        if not config.get("accept_dns", True):
+            dns_gate["applied"] = False
+            logger.info("accept_dns=false: device opted out of DNS "
+                        "management; nothing applied (rollback-only)")
+            try:
+                clean_dns()
+            except Exception as e:
+                logger.warning("declined-DNS cleanup pass failed: %s", e)
+            return
+        if not payload_proven["ok"]:
+            return
+        try:
+            up = is_up()
+        except Exception:
+            up = False
+        if not up:
+            logger.info("DNS apply deferred: tunnel not up yet")
+            return
+        try:
+            st = setup_dns(_server()[0], server_dns_port=53,
+                           accept_dns=True)
+        except Exception as e:
+            logger.error("DNS setup failed: %s", e)
+            return
+        dns_gate["applied"] = bool(st.get("applied"))
+        if st.get("applied"):
+            logger.info("DNS applied via %s adapter", st.get("adapter"))
+        else:
+            logger.warning("DNS not applied: %s", st.get("reason"))
+
+    def _dns_resync():
+        now = time.time()
+        if dns_gate["applied"] and now >= dns_gate["resync_at"]:
+            dns_gate["resync_at"] = now + DNS_RESYNC_INTERVAL
+            try:
+                resync_dns(_server()[0])
+            except Exception as e:
+                logger.warning("dns resync failed: %s", e)
+
+    # --- P4: device-local stub surface (reserved Quad100 address) --------
+    # The stub address + settings UI are the mesh-address/settings plane,
+    # NOT the DNS-management plane: they run even when the device
+    # declined accept_dns (the UI is where the flip happens). They still
+    # ride the P3 connectivity gate — a daemon against an unreachable
+    # control plane mutates NOTHING on the host.
+    stub_gate = {"placed": None, "ui": None, "ui_retry_at": 0.0}
+
+    def _stub_state():
+        """State document for the settings UI (never raises)."""
+        st = {"device": {"name": config.get("name"),
+                         "uuid": (config.get("uuid") or "")[:8],
+                         "internal_ip": config.get("internal_ip")},
+              "accept_dns": bool(config.get("accept_dns", True)),
+              "last_good_epoch": guard.last_good_epoch}
+        for key, fn in (
+            ("tunnel_up", lambda: is_up()),
+            ("dns_applied", lambda: dns_gate["applied"]),
+            ("dns_adapter", lambda: (client_dns._adapter_state_snapshot()
+                                     or {}).get("adapter")),
+            ("dns_policy", lambda: (lambda d: {
+                "epoch": d.get("epoch"), "zone": d.get("zone"),
+                "magicdns": d.get("magicdns")} if d else None)(
+                    load_dns_policy())),
+            ("stub", lambda: {"address": shared.STUB_ADDRESS,
+                              "interface": client_stub.STUB_INTERFACE,
+                              "placed": client_stub.is_placed(),
+                              "ui_port": shared.STUB_UI_PORT,
+                              "ui_bound": (stub_gate["ui"] or {}).get(
+                                  "bound", [])}),
+        ):
+            try:
+                st[key] = fn()
+            except Exception as e:
+                st[key] = {"error": str(e)}
+        try:
+            with open(PEER_HOSTS) as f:
+                st["peers_resolvable"] = sum(
+                    1 for line in f if line.strip()
+                    and not line.startswith("#"))
+        except OSError:
+            st["peers_resolvable"] = 0
+        return st
+
+    def _ensure_stub_surface():
+        if stub_gate["placed"] is None:
+            if not payload_proven["ok"]:
+                return
+            try:
+                up = is_up()
+            except Exception:
+                up = False
+            if not up:
+                return
+            stub_gate["placed"] = bool(
+                STUB_PLACER().get("ok"))
+        if stub_gate["placed"] and stub_gate["ui"] is None:
+            now = time.time()
+            if now >= stub_gate["ui_retry_at"]:
+                stub_gate["ui_retry_at"] = now + DNS_RESYNC_INTERVAL
+                handle = STUB_UI_START(_stub_state, config_file)
+                if handle:
+                    stub_gate["ui"] = handle
+                else:
+                    logger.warning("stub settings UI start refused; retrying "
+                                   "in %ds", DNS_RESYNC_INTERVAL)
+
+    # A device that DECLINED DNS management runs its rollback-only pass at
+    # boot even if the server is never reached (cleanup never needs the
+    # control plane; application does).
+    if not config.get("accept_dns", True):
+        _dns_apply_once()
 
     # Reconcile our key generation with the server (handles rotation
     # recovery). v2 peers drive their own client-side rotation; legacy
@@ -429,6 +606,10 @@ def _run_daemon(config, config_file, server_host=None, server_port=None):
     last_key_gen = config.get("key_generation", 0)
     last_peer_check = 0
     consecutive_failures = 0
+    # S6b: certification bound for the durable cache — the node key's own
+    # expiry, when the control plane reports one (get_keys.expires_at);
+    # None means "no server-side expiry known" (config TTL only).
+    my_key_expires = keys.get("expires_at") if keys else None
     wg_conf_file = os.path.join(os.path.dirname(config_file), "wg0.conf")
 
     def _apply_peers(peers, nat=None, apply_epoch=True):
@@ -463,7 +644,15 @@ def _run_daemon(config, config_file, server_host=None, server_port=None):
             logger.info("WireGuard updated. DNS auto-resolves new peers.")
             last_peers_hash = peers_hash
         save_peer_cache(peer_cache_file, peers,
-                        epoch=guard.last_good_epoch)
+                        epoch=guard.last_good_epoch,
+                        # S6b certification: seal under our node key and
+                        # bind the usable window to min(config TTL, our
+                        # key's expiry). Peers added after this write are
+                        # unreachable until a map refresh — that is the
+                        # documented control-plane-outage bound (HA-03).
+                        node_key=config.get("privkey"),
+                        key_expires_at=my_key_expires,
+                        config_ttl=config.get("peer_cache_ttl_seconds"))
         if apply_epoch:
             _persist_epoch()
         last_peer_check = time.time()
@@ -567,6 +756,18 @@ def _run_daemon(config, config_file, server_host=None, server_port=None):
 
     while not _stop_requested:
         active_host, active_port = _server()
+        # P4: the settings UI flips accept_dns by rewriting config.json;
+        # notice it here and re-run the standard apply/rollback pass
+        # (resetting the applied gate is the ONLY re-entry point — no
+        # second DNS code path exists).
+        disk = load_config(config_file) or {}
+        if "accept_dns" in disk and bool(disk["accept_dns"]) != \
+                bool(config.get("accept_dns", True)):
+            logger.info("accept_dns changed on disk (%s -> %s, settings UI); "
+                        "re-evaluating DNS state",
+                        config.get("accept_dns", True), disk["accept_dns"])
+            config["accept_dns"] = bool(disk["accept_dns"])
+            dns_gate["applied"] = None
         try:
             req = {"action": "hello", "uuid": node_id,
                    "port": config["listen_port"]}
@@ -675,6 +876,9 @@ def _run_daemon(config, config_file, server_host=None, server_port=None):
                         last_key_gen = server_gen
                         # Force WG update regardless of peer hash
                         last_peers_hash = None
+                        # Fresh key material may carry a fresh expiry —
+                        # re-bind the cache certification to it (S6b).
+                        my_key_expires = keys.get("expires_at")
 
                 # --- R2.6 lock: replicate chain + self-approval ----------
                 # Fetch (and TOFU-adopt) the AUM chain BEFORE enforcing,
@@ -772,10 +976,10 @@ def _run_daemon(config, config_file, server_host=None, server_port=None):
                                           peer_auth=peer_auth)
                 if peers_resp.get("revoked"):
                     raise PeerRevokedError("server denied peer list: peer revoked")
-                if peers_resp.get("code") == 503:
-                    logger.warning("Active server is store-unavailable; "
-                                   "keeping cached peer set")
-                elif peers_resp.get("status") == "pending_approval":
+                # (A 503 standby never reaches here: send_request raises
+                # StoreUnavailable — the loop's failover handler rotates
+                # to the next server and the cached peer set stands.)
+                if peers_resp.get("status") == "pending_approval":
                     # R2.4: enrolled but awaiting operator approval — the
                     # server refuses every netmap until `server approve`.
                     logger.warning(
@@ -830,6 +1034,31 @@ def _run_daemon(config, config_file, server_host=None, server_port=None):
 
                         _apply_peers(peers, nat=nat)
 
+                        # P2: the DNS policy document rides the SAME
+                        # accepted payload as the peers (DNS is state, not
+                        # config files). A rejected epoch never moves DNS
+                        # either — this sits inside the guard-approved
+                        # branch. apply_dns_policy materialises the doc to
+                        # the local cache itself, so everything after this
+                        # point (rendering, `dns status`, `dns query`)
+                        # reads local state; a directory-server outage
+                        # strands nothing. Idempotent: identical bytes are
+                        # not rewritten, so sequential updates never flap
+                        # the resolver and nothing is ever restarted.
+                        dns_doc = peers_resp.get("dns")
+                        if dns_doc is not None:
+                            try:
+                                st = apply_dns_policy(
+                                    dns_doc,
+                                    accept_dns=config.get("accept_dns", True),
+                                    hosts_file=PEER_HOSTS,
+                                    zone_server=active_host)
+                                if not st.get("applied"):
+                                    logger.warning("dns policy not applied: %s",
+                                                   st.get("reason"))
+                            except Exception as e:
+                                logger.error("dns policy apply failed: %s", e)
+
                         # Router-role reconcile runs EVERY peer check: a
                         # revocation changes routes_self without necessarily
                         # changing the peer list hash, and the rollback matrix
@@ -847,6 +1076,12 @@ def _run_daemon(config, config_file, server_host=None, server_port=None):
                                                    ref["cidr"], ref["reason"])
                             except Exception as e:
                                 logger.error("router apply failed: %s", e)
+
+                        # P3: a guard-ACCEPTED payload is the connectivity
+                        # proof. DNS may now be applied (if the tunnel is
+                        # up too). Rejected epochs never reach this line.
+                        payload_proven["ok"] = True
+                        _dns_apply_once()
                     last_peer_check = now
                 else:
                     logger.error("Peer fetch rejected: %s", peers_resp.get("msg"))
@@ -897,6 +1132,8 @@ def _run_daemon(config, config_file, server_host=None, server_port=None):
             logger.exception("Unexpected daemon error: %s", e)
             consecutive_failures += 1
 
+        _dns_resync()
+        _ensure_stub_surface()
         time.sleep(shared.HEARTBEAT_INTERVAL)
 
     if serve_mgr is not None:
@@ -905,6 +1142,7 @@ def _run_daemon(config, config_file, server_host=None, server_port=None):
             logger.info("Serve: listeners stopped.")
         except Exception as e:
             logger.error("Serve shutdown failed: %s", e)
+    STUB_UI_SHUTDOWN(stub_gate["ui"])
     logger.info("Daemon loop exited.")
 
 def stop(config_file):

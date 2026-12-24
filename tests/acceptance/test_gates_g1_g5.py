@@ -33,8 +33,14 @@ GREP_B = "^[[:space:]]*[\"'](" + _TOK + ")[\"'],?[[:space:]]*$"
 
 
 def test_g5_no_process_name_killing():
+    # Scope is *repo sources*: vendored interpreter trees are excluded like
+    # .git already is (a project-local uv/.venv shipped a mypyc module whose
+    # process-kill local variable matched the literal on any `uv run` gate
+    # box — t_478bb840).
     for pattern in (GREP_A, GREP_B):
-        r = subprocess.run(["grep", "-rnE", pattern, "--include=*.py", "."],
+        r = subprocess.run(["grep", "-rnE", pattern, "--include=*.py",
+                            "--exclude-dir=.git", "--exclude-dir=.venv",
+                            "--exclude-dir=node_modules", "."],
                            cwd=REPO_ROOT, capture_output=True, text=True)
         assert r.returncode == 1, (
             "G5 tripwire: process-name kill invocation found:\n" + r.stdout)
@@ -44,7 +50,10 @@ def test_g5_no_process_name_killing():
 # PID-tracked SIGTERM (tracked PID from its own spawn), never by process
 # name. The gate went red on main @de20b84 because client_dns killed by
 # name; the retuned invocation-form pattern (t_f7bba1a6) proves the defect
-# is gone. This row must stay a PASSING test, never vanish.
+# is gone. G5 LANDED in P3 (t_58bbde0e): the process-name sweep was
+# deleted; resolver lifecycle is adapter + pidfile scoped. This row flipped
+# from strict-xfail to a passing regression guard (the designed flip) and
+# must stay a PASSING test, never vanish.
 
 
 def _walk_keys(node, path="root"):

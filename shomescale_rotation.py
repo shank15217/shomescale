@@ -83,6 +83,14 @@ class KeyEngine:
         self.store_file = os.path.join(base_dir, PUBKEYS_FILE)
         self.escrow_file = os.path.join(base_dir, ESCROW_FILE)
         self.legacy_file = os.path.join(base_dir, KEYSTORE_FILE)
+        # The keystore directory may not exist yet (fresh state dir, or a
+        # per-test tmp subdir named before creation): create it eagerly so
+        # the first save cannot die on a missing parent (KEY-05 path).
+        try:
+            if base_dir and not os.path.isdir(base_dir):
+                os.makedirs(base_dir, exist_ok=True)
+        except OSError as e:
+            logger.error("could not create keystore dir %s: %s", base_dir, e)
         self._load()
 
     # -- persistence --

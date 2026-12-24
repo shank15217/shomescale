@@ -79,8 +79,11 @@ SCOPE_KEYS_REVOKE = "keys:revoke"
 SCOPE_ROUTES_ADMIN = "routes:admin"
 # R2.4 enrollment administration: auth keys, device approval, tag minting.
 SCOPE_ENROLL_MANAGE = "enroll:manage"
+# P2/P3 DNS policy plane: resolver policy, answers, query audit.
+SCOPE_DNS_ADMIN = "dns:admin"
 ALL_SCOPES = (SCOPE_STATUS_READ, SCOPE_KEYS_ROTATE, SCOPE_ACLS_RELOAD,
-              SCOPE_KEYS_REVOKE, SCOPE_ROUTES_ADMIN, SCOPE_ENROLL_MANAGE)
+              SCOPE_KEYS_REVOKE, SCOPE_ROUTES_ADMIN, SCOPE_ENROLL_MANAGE,
+              SCOPE_DNS_ADMIN)
 
 # Action -> required admin scope. Anything here REQUIRES an authenticated
 # scoped admin credential.
@@ -111,13 +114,17 @@ ADMIN_ACTIONS = {
     "set_expiry": SCOPE_KEYS_ROTATE,
     # R5.1: SSH cert revocation is a key-revocation-class config change.
     "ssh_revoke": SCOPE_KEYS_REVOKE,
+    # P2/P3 DNS policy plane (resolver policy, answers, query audit).
+    "get_dns_policy": SCOPE_DNS_ADMIN,
+    "set_dns_policy": SCOPE_DNS_ADMIN,
+    "get_dns_audit": SCOPE_DNS_ADMIN,
 }
 
 # Actions that REQUIRES an authenticated peer identity.
 # `logout` (R2.4): an ephemeral node removes itself immediately (S6);
 # a persistent node is merely marked offline.
 PEER_ACTIONS = frozenset({"hello", "get_peers", "get_keys", "rotate",
-                          "report_path", "logout",
+                          "report_path", "logout", "set_device_prefs",
                           # R2.6 tailnet lock (opaque relay carrier):
                           # any authenticated peer may publish/replicate
                           # AUMs and node-key signatures; validation is

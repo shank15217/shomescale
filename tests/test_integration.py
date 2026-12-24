@@ -81,6 +81,10 @@ class TestIntegrationRegistration:
     def teardown_method(self):
         self.srv.close()
         self.thread.join(timeout=2)
+        # S6b single-writer: hand the lease back so the next test's store
+        # on the same path can acquire it (same-pid holder never dies,
+        # so holder-death takeover would not fire within the session).
+        self.store.release_writer_lease()
         for f in [self.acls_file, self.peers_file]:
             try:
                 if f:
@@ -279,6 +283,8 @@ class TestIntegrationWithACLs:
     def teardown_method(self):
         self.srv.close()
         self.thread.join(timeout=2)
+        # S6b single-writer: release the lease (see note in the class above).
+        self.store.release_writer_lease()
         for f in [self.acls_file, self.peers_file]:
             try:
                 if f:

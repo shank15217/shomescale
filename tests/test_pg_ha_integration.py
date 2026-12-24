@@ -1,16 +1,15 @@
 """shomescale S6 — Postgres HA integration over real API fronts.
 
 Acceptance criteria exercised here (design §4.6):
-  * two stateless fronts + one shared store => concurrent registration
-    batches produce ZERO duplicate internal_ips;
+  * two fronts + one shared store => single writer per tailnet (S6b D8):
+    the standby refuses mutations (503) and client failover across fronts
+    lands registration batches with ZERO duplicate internal_ips;
   * leader killed mid-batch => no duplicates, unavailability < 30 s,
     clients resume with no manual intervention;
   * pool exhaustion surfaces as the explicit wire-level error;
   * degraded (store-less) replica serves reads only, refuses mutations,
     withholds the epoch so clients stay on their cached peer set.
 """
-
-import concurrent.futures
 
 import pytest
 
@@ -53,16 +52,30 @@ def as_peer(resp):
 # -- concurrent batches across two fronts ------------------------------------
 
 def test_two_fronts_no_duplicate_ips(clean_pg_dsn):
-    a = ApiServer(clean_pg_dsn)
-    b = ApiServer(clean_pg_dsn)
+    # S6b single writer per tailnet (D8): exactly one front holds the
+    # write lease; the standby refuses mutations with 503. The client
+    # failover model (retry across fronts) must still land every
+    # registration with ZERO duplicate internal_ips — the single-writer
+    # rule is what makes that structurally true.
+    a = ApiServer(clean_pg_dsn)   # first front up = lease holder
+    b = ApiServer(clean_pg_dsn)   # standby: refuses writes with 503
     try:
-        def batch(server, tag):
-            return register_n(server, [f"{tag}-{i:03d}" for i in range(25)])
+        ips_a = register_n(a, [f"aa-{i:03d}" for i in range(25)])
 
-        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
-            fa = ex.submit(batch, a, "aa")
-            fb = ex.submit(batch, b, "bb")
-            ips_a, ips_b = fa.result(), fb.result()
+        def failover_batch(names):
+            ips = []
+            for n in names:
+                resp, attempts, _el = wire_resilient(
+                    [(b.host, b.port), (a.host, a.port)],
+                    {"action": "register", "name": n, "pubkey": f"pub-{n}",
+                     "port": 51820})
+                assert resp["status"] == "ok", (n, resp)
+                assert attempts > 1, \
+                    f"standby served a write (split-brain): {n} {resp}"
+                ips.append(resp["internal_ip"])
+            return ips
+
+        ips_b = failover_batch([f"bb-{i:03d}" for i in range(25)])
         all_ips = ips_a + ips_b
         assert len(all_ips) == 50
         assert len(set(all_ips)) == 50, "duplicate internal_ip across fronts"
@@ -121,25 +134,46 @@ def test_leader_kill_mid_batch_no_duplicates_under_30s(clean_pg_dsn):
 # -- wire-level error contract -------------------------------------------------
 
 def test_pool_exhaustion_wire_error(clean_pg_dsn, tmp_path):
-    # Shrink the pool by pre-leasing .1..6 in a private /29-style check:
-    # easiest honest route — register the whole /24 is too slow; instead
-    # drive PgStore directly with a /29 and the wire path for the error
-    # mapping via a real front on the default pool would take 254 regs.
-    # The wire-level contract is verified by exhausting via SQL-free route:
-    # register 254 on the shared store, 255th gets the 409.
+    # The wire-level contract: fill the pool through a real front until
+    # the front itself refuses, then pin the typed 409.
+    # Capacity is NOT hardcoded: host span of the configured pool minus
+    # the S4 observer beacon minus every ADR-0014 reserved-register entry
+    # inside the pool (the register is DATA — the test must not bake its
+    # size in). Drain until the wire itself signals exhaustion, then pin
+    # the typed 409 and the exact capacity.
+    import ipaddress
+
+    import client_nat
+    import shared
+    hosts = list(ipaddress.ip_network(
+        f"{shared.INTERNAL_NETWORK}/{shared.INTERNAL_NETMASK}",
+        strict=False).hosts())
+    reserved_in_pool = sum(
+        1 for ip in shared.RESERVED_MESH_IPS
+        if str(ip) != client_nat.BEACON_MESH_IP
+        and ipaddress.ip_address(ip) in hosts)
+    capacity = len(hosts) - 1 - reserved_in_pool  # -1: S4 beacon
+
     front = ApiServer(clean_pg_dsn)
     try:
-        for i in range(1, 255):
+        allocated = 0
+        resp = None
+        while True:
             resp = wire(front.host, front.port,
-                        {"action": "register", "name": f"fill-{i}",
-                         "pubkey": f"p{i}", "port": 51820}, timeout=10)
-            assert resp["status"] == "ok", (i, resp)
-        resp = wire(front.host, front.port,
-                    {"action": "register", "name": "overflow",
-                     "pubkey": "px", "port": 51820}, timeout=10)
-        assert resp["status"] == "error"
+                        {"action": "register", "name": f"fill-{allocated + 1}",
+                         "pubkey": f"p{allocated + 1}", "port": 51820},
+                        timeout=10)
+            if resp.get("status") == "error":
+                break
+            assert resp["status"] == "ok", (allocated + 1, resp)
+            allocated += 1
+            assert allocated <= capacity + 1, "runaway fill loop"
         assert resp.get("code") == 409
         assert resp.get("reason") == "pool_exhausted"
+        assert allocated == capacity, (
+            "pool exhausted after %d registrations, expected capacity %d "
+            "(span %d - beacon 1 - reserved-in-pool %d)"
+            % (allocated, capacity, len(hosts), reserved_in_pool))
     finally:
         front.stop()
 

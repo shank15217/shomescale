@@ -48,23 +48,25 @@ class RoutesStoreMixin:
         return self.peers_file + ".epoch"
 
     def _load_epoch(self):
-        self.epoch = 0
+        # policy_epoch (S6b rename): certifies POLICY/config state; the
+        # separate netmap_seq in PeersStore covers netmap-only changes.
+        self.policy_epoch = 0
         try:
             with open(self._epoch_file()) as f:
-                self.epoch = int(f.read().strip() or 0)
+                self.policy_epoch = int(f.read().strip() or 0)
         except (OSError, ValueError):
             pass
 
-    def _bump_epoch_locked(self):
-        self.epoch += 1
+    def _bump_policy_epoch_locked(self):
+        self.policy_epoch += 1
         try:
             tmp = self._epoch_file() + ".tmp"
             with open(tmp, "w") as f:
-                f.write(str(self.epoch))
+                f.write(str(self.policy_epoch))
             os.replace(tmp, self._epoch_file())
         except OSError as e:  # epoch file is best-effort; loss is logged loudly
-            logger.error("could not persist config epoch: %s", e)
-        return self.epoch
+            logger.error("could not persist policy epoch: %s", e)
+        return self.policy_epoch
 
     # --------------------------------------------------------- advertisement
     def advertise(self, name_or_uuid, cidrs, now=None):
@@ -75,8 +77,15 @@ class RoutesStoreMixin:
         transient interface loss: the ``present`` flag tracks the current
         advertisement; serving requires approved AND present.
         Returns (ok, {"accepted": [...], "rejected": [{cidr, reason}]}).
+
+        S6b: an advertisement mutates the shared store -> writer gate.
         """
         now = now or time.time()
+        gate = getattr(self, "_require_writer", None)
+        if gate is not None:
+            ref = gate("advertise")
+            if ref:
+                return ref
         with self.lock:
             uid = self.peers.get(name_or_uuid, {}).get("uuid") \
                 or self.name_index.get(name_or_uuid)
@@ -124,6 +133,11 @@ class RoutesStoreMixin:
     def approve_route(self, target, cidr, mode="nat", now=None):
         """Admin action (§4.2.2 step 4). Validated, conflict-checked, epoch-stamped."""
         now = now or time.time()
+        gate = getattr(self, "_require_writer", None)
+        if gate is not None:
+            ref = gate("approve_route")
+            if ref:
+                return ref
         with self.lock:
             uid, name, info = self._lookup_locked(target)
             if uid is None:
@@ -180,24 +194,29 @@ class RoutesStoreMixin:
             record["approved"] = True
             record["mode"] = mode
             record["approved_by"] = "admin"
-            record["approval_epoch"] = self._bump_epoch_locked()
+            record["approval_epoch"] = self._bump_unlocked()
             self._save_unlocked()
         logger.info("route %s approved for %s mode=%s (epoch %d)",
-                    normalized, name, mode, self.epoch)
+                    normalized, name, mode, self.policy_epoch)
         return True, {"status": "ok", "cidr": normalized, "uuid": uid,
                       "mode": mode, "changed": not was_approved,
-                      "epoch": self.epoch}
+                      "epoch": self.policy_epoch}
 
     def revoke_route(self, target, cidr):
         """Admin action: remove the APPROVAL (the request record stays, as an
-        unapproved request).
+        unapproved request). S6b: writer-gated like every mutation.
 
         Clearing the flags means a re-appearing prefix is again a fresh
-        unapproved request — approval never survives across revocation —
+        unapproved request - approval never survives across revocation -
         while keeping the record lets a router that was offline during the
-        revocation still learn "you have route state that must be torn
-        down" on its next get_peers (rollback matrix §7.4).
+        revocation still learn it has route state that must be torn down
+        on its next get_peers (rollback matrix SS7.4).
         """
+        gate = getattr(self, "_require_writer", None)
+        if gate is not None:
+            ref = gate("revoke_route")
+            if ref:
+                return ref
         with self.lock:
             uid, name, info = self._lookup_locked(target)
             if uid is None:
@@ -214,7 +233,7 @@ class RoutesStoreMixin:
             record["approved_by"] = None
             record["approval_epoch"] = None
             record["revoked_at"] = time.time()
-            epoch = self._bump_epoch_locked()
+            epoch = self._bump_unlocked()
             self._save_unlocked()
         logger.info("route %s revoked for %s (epoch %d)", normalized, name,
                     epoch)

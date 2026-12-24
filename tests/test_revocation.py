@@ -88,6 +88,9 @@ class TestRevocationPersistence:
         register(store, "mallory")
         store.revoke_peer("mallory")
 
+        # Reload models a process restart: the old writer releases its
+        # S6b lease before the fresh store instance takes over.
+        store.release_writer_lease()
         store2 = PeersStore(str(tmp_path / "peers.json"))
         assert store2.is_revoked("mallory") is True
         status = store2.get_status()

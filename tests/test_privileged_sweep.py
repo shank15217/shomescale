@@ -27,7 +27,8 @@ import shomescale_auth as auth
 import server as server_mod
 from tests.test_auth import ServerHarness, fake_generate_keypair
 
-PEER_ONLY = ("hello", "get_peers", "get_keys", "report_path", "logout")
+PEER_ONLY = ("hello", "get_peers", "get_keys", "report_path", "logout",
+             "set_device_prefs")
 # R2.2: `rotate` is peer-gated but needs a signed payload beyond a bare
 # uuid, so it rides the DENIAL sweeps (all of them) and the gate
 # enumeration, while the bare-payload positive control keeps PEER_ONLY.
@@ -52,7 +53,9 @@ ADMIN_ONLY = ("rotate_keys", "reload_acls", "get_status", "revoke", "unrevoke",
               # R2.5 lifecycle admin actions (both gated keys:rotate)
               "extend_key", "set_expiry",
               # R5.1 SSH cert revocation (gated keys:revoke)
-              "ssh_revoke")
+              "ssh_revoke",
+              # P2/P3 DNS policy plane (admin-gated)
+              "get_dns_policy", "set_dns_policy", "get_dns_audit")
 ALL_PRIVILEGED = PEER_GATED + ADMIN_ONLY
 
 
@@ -64,6 +67,10 @@ def _extra(action, uuid):
         return {"uuid": uuid}
     if action in ("revoke", "unrevoke", "extend_key", "set_expiry"):
         return {"peer": "someone"}
+    if action == "set_device_prefs":
+        return {"prefs": {"accept_dns": True}}
+    if action == "get_dns_audit":
+        return {"limit": 5}
     return {}
 
 
@@ -179,7 +186,9 @@ class TestWrongScopeAdminSweep(SweepTestBase):
         for action, extra in (("get_status", {}), ("rotate_keys", {}),
                               ("reload_acls", {}),
                               ("revoke", {"peer": "ghost"}),
-                              ("unrevoke", {"peer": "ghost"})):
+                              ("unrevoke", {"peer": "ghost"}),
+                              ("get_dns_policy", {}),
+                              ("get_dns_audit", {"limit": 5})):
             resp = self.srv.admin({"action": action, **extra},
                                   self.ops_id, self.ops_secret)
             # revoke/unrevoke of an unknown peer legitimately error as
