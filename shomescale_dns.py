@@ -28,6 +28,9 @@ import shared
 
 logger = logging.getLogger("shomescale-dns")
 
+# UDP+TCP same-port bind retry budget (see DNSServer.run bind race note).
+_BIND_RETRIES = 5
+
 # DNS constants
 TYPE_A = 1
 TYPE_SOA = 6
@@ -402,17 +405,30 @@ class DNSServer:
                 pass
 
     def run(self):
-        udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        udp.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        udp.bind((self.bind, self.port))
-        udp.setblocking(False)
         # When port 0 was requested, TCP must reuse UDP's OS-assigned port so
-        # both listeners answer on the same port number.
-        bound_port = udp.getsockname()[1]
+        # both listeners answer on the same port number. That pairing is a
+        # TOCTOU race: the OS can hand UDP an ephemeral port that is already
+        # occupied on the TCP side (parallel test suites trip it, and a busy
+        # host can too). Retry the whole UDP+TCP bind pair; a fresh UDP bind
+        # gets a fresh port, so a retry almost always lands.
+        for attempt in range(_BIND_RETRIES):
+            udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            udp.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            udp.bind((self.bind, self.port))
+            udp.setblocking(False)
+            bound_port = udp.getsockname()[1]
 
-        tcp = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        tcp.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        tcp.bind((self.bind, bound_port))
+            tcp = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            tcp.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                tcp.bind((self.bind, bound_port))
+                break
+            except OSError:
+                udp.close()
+                tcp.close()
+                if attempt == _BIND_RETRIES - 1:
+                    raise
+
         tcp.listen(16)
         tcp.setblocking(False)
 

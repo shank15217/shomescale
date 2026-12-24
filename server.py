@@ -100,6 +100,16 @@ ROUTE_TABLE = {
     "revoke_route": {"class": CONFIG, "audit": "route_revoked",
                      "actor": "admin"},
     "list_routes": {"class": READ, "audit": None},
+    # S2b route-selection policy pair (R1 D10; same routes:admin gate as
+    # the other route-admin actions). set_route_policy mutates the
+    # tailnet-wide selection mode — a config change audited generically;
+    # the read is a plain settings read like list_routes.
+    "get_route_policy": {"class": READ, "audit": None,
+                         "reason": "route-selection mode read; no state "
+                                   "change (changes audited via "
+                                   "route_policy_updated)"},
+    "set_route_policy": {"class": CONFIG, "audit": "route_policy_updated",
+                         "actor": "admin"},
     # R2.2 key-hierarchy v2 rotation (peer-authenticated config change;
     # the emitting call site is _dispatch_peer, actor = verified uuid)
     "rotate": {"class": CONFIG, "audit": "node_key_rotated"},
