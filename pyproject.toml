@@ -40,11 +40,14 @@ py-modules = [
     "shomescale_dns",
     "shomescale_policy",
     "shomescale_policy_v3",
+    "shomescale_sshcert",
+    "shomescale_sshhost",
     "shomescale_protocol",
     "shomescale_transport",
     "shomescale_rotation",
     "shomescale_store",
     "shomescale_store_acls",
+    "shomescale_audit",
     "shomescale_web",
 ]
 

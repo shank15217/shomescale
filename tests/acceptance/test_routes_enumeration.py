@@ -33,13 +33,24 @@ ALLOWLIST = {
     "test_netns_s2.py": "bind() appears inside a quoted python -c script "
         "string executed INSIDE an isolated netns testbed (never a host "
         "listener); added on network-train stage D merge of S2",
+    "test_serve.py": "R2.8 Serve: ONE deliberate wildcard-address listen "
+        "in test_check_backend_refuses_wildcard_listener — it EXISTS to "
+        "assert check_backend REFUSES wildcard backends; the ephemeral "
+        "listener is closed in the same test (fixture-scoped, no daemon)",
+    "test_serve_integration.py": "R2.8 L2: ONE deliberate wildcard listen "
+        "in test_add_refuses_wildcard_backend (same pattern as test_serve: "
+        "exists ONLY to assert the CLI refuses wildcard backends; closed "
+        "in the same test). All other binds here are 127.0.0.1/8 loopback "
+        "aliases standing in for tailnet IPs.",
 }
 
 LOOPBACK_TOKENS = ("127.0.0.1", "localhost", "LOOPBACK", "::1")
-BIND_RE = re.compile(r"\.bind\(")
-# DeviceEngine bind records bind an IDENTITY RECORD (R2.2 device key ->
-# key), never a socket. Without this exclusion the G4 scan flags the
-# devices.bind() calls in shomescale_store.py as phantom listeners.
+# Socket binds take an address TUPLE (or string): ".bind((". Method calls
+# named bind() that are not sockets (e.g. R2.2 DeviceEngine.bind) must not
+# false-positive on this gate; the gate's subject is host listeners.
+BIND_RE = re.compile(r"\.bind\(\s*[\(\"']")
+# Belt-and-braces: DeviceEngine bind records bind an IDENTITY RECORD
+# (R2.2 device key -> key), never a socket.
 SOCKET_EXCLUDE_RE = re.compile(r"devices\.bind\(|\.bind\(device_id")
 
 
@@ -67,6 +78,8 @@ def _violations():
                     continue
                 if SOCKET_EXCLUDE_RE.search(line):
                     continue
+                if line.lstrip().startswith("#"):
+                    continue  # comment-only line: no live bind can hide here
                 if any(tok in line for tok in LOOPBACK_TOKENS):
                     continue
                 if "connect_ex" in line or "connect(" in line:

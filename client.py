@@ -165,14 +165,19 @@ def cmd_register(server_host, server_port, name, listen_port, paths,
     # key (X25519 = WireGuard key) never leaves this host — only its
     # public half is transmitted, signed by the device key.
     import shomescale_identity as ident
+    import shomescale_serve as serve
     device_pub, device_seed = ident.load_or_create_device_key(state_dir)
     node_priv, node_pub = ident.load_or_create_node_key(state_dir)
     enroll_msg, device_sig = ident.sign_enroll(device_seed, device_pub,
                                                node_pub, name)
+    # R2.8 Serve: the node TLS keypair is generated HERE; only the public
+    # half goes on the wire (the CA never sees a TLS private key).
+    _, tls_pub = serve.load_or_create_node_tls_key(state_dir)
     req = {
         "action": "register", "name": name, "port": listen_port,
         "device_pub": device_pub, "node_pub": node_pub,
         "enroll": enroll_msg, "device_sig": device_sig,
+        "tls_pub": tls_pub,
     }
     if key_expiry_days is not None:
         req["key_expiry_days"] = key_expiry_days
@@ -211,9 +216,30 @@ def cmd_register(server_host, server_port, name, listen_port, paths,
         }
         if insecure_plaintext:
             config["server_plaintext"] = True
+        # Identity-proof anchor for the Serve edge: pinned server signing
+        # public key (verifies signed device records in peer entries).
+        if resp.get("server_pub"):
+            config["server_pub"] = resp["server_pub"]
         if local_ip:
             config["local_ip"] = local_ip
         _save_config(paths["config"], config)
+        # R2.8 auto-issue at enrollment: install the signed node cert and
+        # TOFU-pin the CA. Serve material failing must NEVER fail the mesh
+        # enrollment — the daemon retries via ca_issue/get_ca.
+        try:
+            if resp.get("cert_pem"):
+                serve.install_node_cert(state_dir, resp["cert_pem"],
+                                        float(resp["not_before"]),
+                                        float(resp["not_after"]))
+            ca_pem = resp.get("ca_cert")
+            if ca_pem:
+                serve.install_ca_cert(state_dir, ca_pem)
+        except serve.ServeError as e:
+            logger.error("Serve TLS material not installed: %s "
+                         "(mesh enrollment itself succeeded)", e)
+        if resp.get("tls_issue_error"):
+            logger.warning("Coordinator did not issue a Serve cert: %s",
+                           resp["tls_issue_error"])
         logger.info("Registered as %s (device %s) with IP %s — node key is "
                      "local-only (state/node.key)", name,
                      config["device_id"] or config["uuid"],
@@ -465,6 +491,326 @@ def cmd_diag(paths):
         print("wg show wg0:\n%s" % (dump.stdout.strip() or dump.stderr.strip()))
     except OSError as e:
         print("wg show wg0: unavailable (%s)" % e)
+
+
+# ---------------------------------------------------------------------------
+# R2.8 Serve: publish a local service to the tailnet (client side)
+# ---------------------------------------------------------------------------
+
+def cmd_serve(args, paths):
+    """`serve <port> [--https-port N]` / `serve status` / `serve --remove`.
+
+    The CLI only WRITES config (serve.json) and reports; the DAEMON's
+    ServeManager reconciles live listeners against it. That split keeps a
+    crashed CLI from orphaning a TLS listener and keeps one owner for the
+    tailnet-IP-only bind policy.
+    """
+    import shomescale_serve as serve
+    from client_daemon import daemonize_check_stale
+
+    state_dir = os.path.dirname(paths["config"]) or "."
+    daemon_running = daemonize_check_stale(paths["pid"])
+
+    if args.target == "status":
+        return _serve_status(state_dir, daemon_running)
+
+    config = _load_config(paths["config"])
+    if not config:
+        logger.error("Not registered. Run 'register' first.")
+        return
+
+    if args.remove:
+        cfg = serve.load_serve_config(state_dir)
+        before = len(cfg["services"])
+        cfg["services"] = [s for s in cfg["services"]
+                           if s["name"] != args.remove]
+        if len(cfg["services"]) == before:
+            logger.error("No published service named %r.", args.remove)
+            return
+        serve.save_serve_config(state_dir, cfg)
+        print("Removed %r; the daemon drops the listener on its next tick."
+              % args.remove)
+        return
+
+    try:
+        local_port = int(args.target)
+    except ValueError:
+        logger.error("serve takes a LOCAL PORT, 'status', or --remove NAME")
+        return
+    tailnet_port = args.https_port or local_port
+    name = args.name or "svc-%d" % local_port
+
+    # Fail fast on the two classic footguns BEFORE the daemon has to say
+    # it (S13 trap): backend not running, and backend on a wildcard bind
+    # (directly reachable = identity headers forgeable).
+    try:
+        serve.check_backend(local_port, args.allow_public_backend)
+    except serve.ServeError as e:
+        logger.error("%s", e)
+        return
+
+    svc = serve.upsert_service(state_dir, {
+        "name": name, "local_port": local_port,
+        "tailnet_port": tailnet_port})
+    print("Published %s: tailnet %s:%d -> 127.0.0.1:%d"
+          % (svc["name"], config["internal_ip"], svc["tailnet_port"],
+             svc["local_port"]))
+    if not daemon_running:
+        logger.warning("Daemon is NOT running — no listener yet. Start it "
+                       "('client.py start --bg'); Serve picks the service "
+                       "up when the daemon next ticks.")
+    else:
+        print("Daemon will bring the listener up on its next tick "
+              "('serve status' to confirm).")
+
+
+def _serve_status(state_dir, daemon_running):
+    import shomescale_serve as serve
+    cfg = serve.load_serve_config(state_dir)
+    status_path = os.path.join(state_dir, serve.SERVE_STATUS_FILE)
+    live = {}
+    if os.path.exists(status_path):
+        with open(status_path) as f:
+            data = json.load(f)
+        for row in data.get("services", []):
+            live[row["name"]] = row
+    cert = serve.node_cert_status(state_dir)
+    print("Daemon running: %s" % daemon_running)
+    if cert.get("installed"):
+        print("Node TLS cert: expires in %s days%s"
+              % (cert["expires_in_days"],
+                 "  (RENEWAL DUE — daemon renews automatically)"
+                 if cert["renew_due"] else ""))
+    else:
+        print("Node TLS cert: none (enroll with a Serve-aware client; "
+              "the CA issues at enrollment)")
+    if not cfg["services"]:
+        print("Published services: none")
+        return
+    print("Published services:")
+    for s in cfg["services"]:
+        row = live.get(s["name"], {})
+        state = "UP   %s" % row.get("bound") if row.get("running") \
+            else "DOWN %s" % (("— " + str(row.get("error")))
+                              if row.get("error") else "")
+        print("  %-16s tailnet :%-5d -> local :%-5d  %s"
+              % (s["name"], s["tailnet_port"], s["local_port"], state))
+
+
+# ---------------------------------------------------------------------------
+# R5.1: SSH via short-lived certificates (client side)
+# ---------------------------------------------------------------------------
+
+def _ssh_dir():
+    """Dedicated key/cert dir — deliberately NOT ~/.ssh/id_ed25519*.
+    A cert next to the DEFAULT identity key is auto-picked-up and offered
+    to every host (R5 card: do not). In a separate dir ssh only ever sees
+    it via the explicit -o CertificateFile/IdentityFile we pass."""
+    return os.environ.get("SHOMESCALE_SSH_DIR") \
+        or os.path.join(os.path.expanduser("~"), ".ssh", "shomescale")
+
+
+def _peer_auth(config, state_dir):
+    """The v2 peer identity for the wg-keyproof envelope: uuid + node key
+    (same resolution as 'status')."""
+    if not config or not config.get("uuid"):
+        return None
+    import shomescale_identity as ident
+    if config.get("privkey"):
+        return {"uuid": config["uuid"], "privkey": config["privkey"]}
+    if os.path.exists(os.path.join(state_dir, ident.NODE_KEY_FILE)):
+        node_priv, _ = ident.load_or_create_node_key(state_dir)
+        return {"uuid": config["uuid"], "privkey": node_priv}
+    return None
+
+
+def _ensure_ssh_identity(ssh_dir, name):
+    """The user key the cert gets bound to. Generated once, private half
+    never leaves this directory. Returns (identity_path, pub_key_line)."""
+    import subprocess
+    os.makedirs(ssh_dir, mode=0o700, exist_ok=True)
+    key = os.path.join(ssh_dir, "id_ed25519")
+    if not os.path.exists(key):
+        proc = subprocess.run(
+            ["ssh-keygen", "-q", "-t", "ed25519", "-N", "",
+             "-C", "shomescale@%s" % name, "-f", key],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True)
+        if proc.returncode != 0:
+            raise RuntimeError("ssh-keygen failed: %s" % proc.stderr.strip())
+        os.chmod(key, 0o600)
+        os.chmod(key + ".pub", 0o644)
+    with open(key + ".pub") as f:
+        return key, f.read().strip()
+
+
+def _parse_ttl(text):
+    """--ttl accepts plain seconds or an s/m/h suffix ('300', '5m', '1h').
+    The SERVER refuses over-cap values; the client never clamps silently."""
+    import re
+    if text is None:
+        return None
+    m = re.fullmatch(r"(\d+)([smh]?)", text.strip().lower())
+    if not m:
+        raise ValueError("bad --ttl %r (use seconds, or 5m / 1h)" % text)
+    mult = {"": 1, "s": 1, "m": 60, "h": 3600}[m.group(2)]
+    return int(m.group(1)) * mult
+
+
+def _ssh_target(host, config, peer_auth, server, port):
+    """Mesh NAME -> tailnet IP if the coordinator knows it; anything that
+    already looks like an address/DNS name (or an unknown name that mesh
+    DNS may resolve) passes through. The POLICY dst stays the ORIGINAL
+    host argument — that is the name the ssh rule and the signed payload
+    carry, never the resolved IP."""
+    import re
+    if re.fullmatch(r"(\d{1,3}\.){3}\d{1,3}", host) or ":" in host \
+            or "." in host:
+        return host, None
+    try:
+        from shomescale_auth import authed_request
+        resp = authed_request(server, port, {"action": "get_peers"},
+                              peer=peer_auth)
+        for p in (resp.get("peers") or []):
+            if p.get("name") == host or str(p.get("uuid", "")).startswith(host):
+                return p["internal_ip"], "%s -> %s" % (host, p["internal_ip"])
+    except OSError:
+        pass
+    return host, ("coordinator has no peer named %r; connecting as-is "
+                  "(mesh DNS may still resolve it)" % host)
+
+
+def cmd_ssh(args, paths):
+    """`ssh <host> [--user U] [--ttl T] [--print-cert] [--request-only]`
+
+    Request a short-lived cert from the coordinator (device-signed, dst
+    INSIDE the signed payload), store it as
+    ~/.ssh/shomescale/<host>-cert.pub, then exec the REAL ssh binary with
+    CertificateFile/IdentityFile/IdentitiesOnly pinned to the shomescale
+    key — so the cert can never be offered to another host by agent or
+    auto-pickup. Any args after `--` are passed through to ssh."""
+    import getpass
+    import subprocess
+    import time
+    from shomescale_auth import authed_request
+    import shomescale_identity as ident
+
+    config = _load_config(paths["config"])
+    if not config or not config.get("uuid"):
+        logger.error("Not registered. Run 'register' first.")
+        return 1
+    state_dir = os.path.dirname(paths["config"]) or "."
+    peer_auth = _peer_auth(config, state_dir)
+    if peer_auth is None:
+        logger.error("No node key found (state/node.key). Re-register or "
+                     "restore client state.")
+        return 1
+    server = args.server or config.get("server_host")
+    port = args.server_port or config.get("server_port") \
+        or shared.DEFAULT_PORT
+    if not server:
+        logger.error("No coordinator: pass --server or re-register.")
+        return 1
+
+    try:
+        want_ttl = _parse_ttl(args.ttl)
+        ssh_dir = _ssh_dir()
+        identity, user_pub = _ensure_ssh_identity(ssh_dir, config["name"])
+    except (ValueError, RuntimeError) as e:
+        logger.error("%s", e)
+        return 1
+
+    principal = args.user or getpass.getuser()
+    device_pub, device_seed = ident.load_or_create_device_key(state_dir)
+    msg = {"device_id": config.get("device_id") or config["uuid"],
+           "dst": args.host, "user_pub": user_pub, "principal": principal,
+           "nonce": os.urandom(16).hex(), "ts": int(time.time())}
+    if want_ttl is not None:
+        msg["want_ttl_s"] = want_ttl
+    req = {"action": "sshcert", "sshcert": msg,
+           "device_sig": ident.ed25519_sign(device_seed,
+                                            ident.canonical_bytes(
+                                                "sshcert", msg))}
+    resp = authed_request(server, port, req, peer=peer_auth)
+    if resp.get("status") != "ok":
+        logger.error("Coordinator refused to mint a cert (%s): %s",
+                     resp.get("code", "?"), resp.get("msg", ""))
+        return 2
+
+    safe = "".join(c if (c.isalnum() or c in "._-") else "_"
+                   for c in args.host) or "host"
+    cert_path = os.path.join(ssh_dir, "%s-cert.pub" % safe)
+    tmp = cert_path + ".tmp"
+    with open(tmp, "w") as f:
+        f.write(resp["cert"].rstrip() + "\n")
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, cert_path)
+    logger.info("Cert %s serial %s valid %s -> %s (audit id %s)",
+                resp.get("key_id"), resp.get("serial"),
+                time.strftime("%H:%M:%S", time.gmtime(resp.get("not_before", 0))),
+                time.strftime("%H:%M:%S", time.gmtime(resp.get("not_after", 0))),
+                resp.get("audit_id"))
+
+    if args.print_cert:
+        proc = subprocess.run(["ssh-keygen", "-Lf", cert_path],
+                              capture_output=True, text=True)
+        print(proc.stdout.strip() or proc.stderr.strip())
+        return proc.returncode
+    if args.request_only:
+        print("Cert written to %s (not connecting; --request-only)"
+              % cert_path)
+        return 0
+
+    target, note = _ssh_target(args.host, config, peer_auth, server, port)
+    if note:
+        logger.info("%s", note)
+    argv = ["ssh",
+            "-o", "CertificateFile=%s" % cert_path,
+            "-o", "IdentityFile=%s" % identity,
+            "-o", "IdentitiesOnly=yes",
+            "%s@%s" % (principal, target)] + list(args.extra)
+    os.execvp("ssh", argv)  # replaces this process; nothing runs after
+
+
+def cmd_install_host(args, paths):
+    """Fetch CA + KRL from the coordinator and enrol THIS host (R5.1)."""
+    import shomescale_sshhost as sshhost
+    config = _load_config(paths["config"])
+    state_dir = os.path.dirname(paths["config"]) or "."
+    peer_auth = _peer_auth(config, state_dir)
+    if peer_auth is None:
+        logger.error("Not registered (no node key): install-host must run "
+                     "on a mesh node so get_krl can authenticate.")
+        return 1
+    server = args.server or (config or {}).get("server_host")
+    port = args.server_port or (config or {}).get("server_port") \
+        or shared.DEFAULT_PORT
+    try:
+        res = sshhost.install_host_cli(server, port, peer_auth,
+                                       root=args.root,
+                                       no_reload=args.no_reload)
+    except sshhost.SshHostError as e:
+        logger.error("install-host failed: %s", e)
+        return 1
+    print("Enrolled host (root=%s):" % res.get("principals_dir", args.root))
+    sshhost.print_result(res)
+    print("  principals dir: %s  (EMPTY by design — add the Unix names "
+          "that may log in via certificate, one per line)"
+          % res["principals_dir"])
+    return 0
+
+
+def cmd_uninstall_host(args, paths):
+    import shomescale_sshhost as sshhost
+    try:
+        res = sshhost.uninstall_host_cli(root=args.root,
+                                         no_reload=args.no_reload,
+                                         purge_principals=args.purge_principals)
+    except sshhost.SshHostError as e:
+        logger.error("uninstall-host failed: %s", e)
+        return 1
+    print("Removed shomescale SSH host artefacts (root=%s):" % args.root)
+    sshhost.print_result(res)
+    return 0
 
 
 # ---------------------------------------------------------------------------
@@ -868,6 +1214,78 @@ def main():
         sp = lsub.choices[name]
         sp.add_argument("--server", default=None)
         sp.add_argument("--server-port", type=int, default=None)
+    p_serve = subparsers.add_parser(
+        "serve", help="publish a LOCAL service to the tailnet over HTTPS "
+                      "(R2.8; tailnet-IP-only listener, identity headers, "
+                      "edge ACL)")
+    p_serve.add_argument("target",
+                         help="local port to publish (e.g. 8080), or "
+                              "'status'")
+    p_serve.add_argument("--https-port", type=int, default=None,
+                         help="tailnet listener port (default: same as the "
+                              "local port)")
+    p_serve.add_argument("--name", default=None,
+                         help="service name (default: svc-<port>)")
+    p_serve.add_argument("--remove", metavar="NAME", default=None,
+                         help="remove a published service by name")
+    p_serve.add_argument("--allow-public-backend", action="store_true",
+                         help="accept a WILDCARD-bound backend: anyone who "
+                              "can reach it bypasses TLS and forges "
+                              "identity headers (S13). Bind the backend to "
+                              "127.0.0.1 instead.")
+
+    p_ssh = subparsers.add_parser(
+        "ssh", help="SSH to a mesh host with a short-lived certificate "
+                    "minted by the coordinator (R5.1). Extra ssh args go "
+                    "after `--`")
+    p_ssh.add_argument("host", help="mesh peer NAME (preferred: policy and "
+                                    "the signed request key on it), a "
+                                    "tailnet IP, or a DNS name")
+    p_ssh.add_argument("--user", default=None,
+                       help="Unix principal to request (default: current "
+                            "user). The host's AuthorizedPrincipalsFile is "
+                            "the second gate.")
+    p_ssh.add_argument("--ttl", default=None,
+                       help="wanted cert lifetime: seconds or 5m/1h "
+                            "(default 5m; the ssh rule's maxTTL refuses "
+                            "anything over its cap)")
+    p_ssh.add_argument("--print-cert", action="store_true",
+                       help="mint/store the cert and print it "
+                            "(ssh-keygen -Lf) instead of connecting")
+    p_ssh.add_argument("--request-only", action="store_true",
+                       help="mint/store the cert, do NOT connect")
+    p_ssh.add_argument("--server", default=None,
+                       help="coordinator host (default: registered one)")
+    p_ssh.add_argument("--server-port", type=int, default=None)
+    p_ssh.add_argument("extra", nargs="*", metavar="SSH_ARG",
+                       help="passed through to ssh (put them after --)")
+
+    p_ih = subparsers.add_parser(
+        "install-host", help="enrol THIS host for certificate SSH: fetch "
+                             "the two SSH CA keys + KRL from the "
+                             "coordinator, write /etc/shomescale/ssh-ca/* "
+                             "and /etc/ssh/sshd_config.d/"
+                             "60-shomescale-ssh.conf, sshd -t then RELOAD "
+                             "(never restart). Must run as root on a "
+                             "registered mesh node.")
+    p_ih.add_argument("--server", default=None)
+    p_ih.add_argument("--server-port", type=int, default=None)
+    p_ih.add_argument("--root", default="/",
+                      help="install under this prefix (staging/image "
+                           "builds/tests); paths inside the drop-in "
+                           "resolve under it too")
+    p_ih.add_argument("--no-reload", action="store_true",
+                      help="stage files + validate only; reload manually")
+
+    p_uh = subparsers.add_parser(
+        "uninstall-host", help="remove EXACTLY the artefacts install-host "
+                               "wrote, sshd -t, reload. The principals dir "
+                               "is kept unless empty.")
+    p_uh.add_argument("--root", default="/")
+    p_uh.add_argument("--no-reload", action="store_true")
+    p_uh.add_argument("--purge-principals", action="store_true",
+                      help="also delete the principals dir even when it "
+                           "holds operator files (default: keep + warn)")
 
     args = parser.parse_args()
     paths = _resolve_paths()
@@ -907,6 +1325,14 @@ def main():
         cmd_diag(paths)
     elif args.command == "lock":
         cmd_lock(args, paths)
+    elif args.command == "serve":
+        cmd_serve(args, paths)
+    elif args.command == "ssh":
+        sys.exit(cmd_ssh(args, paths) or 0)
+    elif args.command == "install-host":
+        sys.exit(cmd_install_host(args, paths) or 0)
+    elif args.command == "uninstall-host":
+        sys.exit(cmd_uninstall_host(args, paths) or 0)
 
 
 if __name__ == "__main__":

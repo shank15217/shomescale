@@ -19,8 +19,10 @@ import socket
 import sys
 import threading
 import time
+from typing import Tuple
 
 import shared
+import shomescale_audit as audit_mod
 from shomescale_protocol import send_json, recv_json
 from shomescale_store import PeersStore
 from shomescale_ha import StoreUnavailable
@@ -29,11 +31,260 @@ from shomescale_dns import DNSServer
 from shomescale_web import run_web_server
 import shomescale_auth as auth
 import shomescale_transport as transport
+import shomescale_ca
+import shomescale_identity as ident
+import shomescale_sshcert as sshcert_mod
 
 logger = logging.getLogger("shomescale-server")
 
 # Shared rate limiter for failed authentications (per source address).
 _AUTH_LIMITER = auth.AuthRateLimiter()
+
+# ---------------------------------------------------------------------------
+# Route table (R2.7 / gate G8)
+# ---------------------------------------------------------------------------
+# THE single enumeration of the protocol surface. Every action the wire
+# dispatcher can route MUST appear here with a classification:
+#
+#   class "config"    — mutates security-relevant configuration (who is in
+#                       the mesh, what the policy is, key lifecycle, route
+#                       approvals, admin credentials). Emits EXACTLY ONE
+#                       audit event per call, on success AND on failure
+#                       (a refused revoke is still evidence of intent).
+#   class "read"      — no state change, no event.
+#   class "telemetry" — mutates only ephemeral liveness fields reported by
+#                       the authenticated peer itself (endpoint/online/
+#                       paths/observations) at heartbeat cadence. NOT
+#                       audited: an always-on config log that floods every
+#                       30 s heartbeat is evidence death (Tailscale's
+#                       config audit log likewise records configuration,
+#                       not netmap churn). Route ADVERTISEMENTS are
+#                       telemetry too — the configuration change is the
+#                       admin APPROVAL, which is audited.
+#
+# An action missing from this table is a bug: tests/test_audit.py asserts
+# this table's key set equals the dispatchable action set, so a new
+# endpoint cannot silently dodge classification.
+
+CONFIG = "config"
+READ = "read"
+TELEMETRY = "telemetry"
+
+ROUTE_TABLE = {
+    # bootstrap (enrollment token gate; the new device has no identity yet)
+    "register": {"class": CONFIG, "audit": "device_enrolled",
+                 "actor": "bootstrap"},
+    # peer actions (wg-keyproof authenticated)
+    "hello": {"class": TELEMETRY, "audit": None,
+              "reason": "liveness/endpoint heartbeat; route approvals "
+                        "are the audited config change"},
+    "get_peers": {"class": READ, "audit": None},
+    "get_keys": {"class": READ, "audit": None,
+                 "reason": "least-privilege self-read; no state change"},
+    "report_path": {"class": TELEMETRY, "audit": None,
+                    "reason": "per-peer path telemetry for the dashboard"},
+    "report_observed": {"class": TELEMETRY, "audit": None,
+                        "reason": "observer-internal NAT tuple attribution"},
+    # admin actions (admin-HMAC + scope authenticated)
+    "rotate_keys": {"class": CONFIG, "audit": "node_key_rotated",
+                    "actor": "admin"},
+    "reload_acls": {"class": CONFIG,
+                    "audit": ("policy_applied", "policy_rejected"),
+                    "actor": "admin"},
+    "get_status": {"class": READ, "audit": None},
+    "revoke": {"class": CONFIG, "audit": "revoked", "actor": "admin"},
+    "unrevoke": {"class": CONFIG, "audit": "unrevoked", "actor": "admin"},
+    "approve_route": {"class": CONFIG, "audit": "route_approved",
+                      "actor": "admin"},
+    "revoke_route": {"class": CONFIG, "audit": "route_revoked",
+                     "actor": "admin"},
+    "list_routes": {"class": READ, "audit": None},
+    # R2.2 key-hierarchy v2 rotation (peer-authenticated config change;
+    # the emitting call site is _dispatch_peer, actor = verified uuid)
+    "rotate": {"class": CONFIG, "audit": "node_key_rotated"},
+    # R2.8 Serve: CA material reads are least-privilege self-reads like
+    # get_keys; `ca_issue` mints/renews a node TLS leaf and IS a config
+    # event (peer action; actor = the authenticated uuid). Enrollment-time
+    # auto-issue is NOT double-emitted — device_enrolled already covers it.
+    "get_ca": {"class": READ, "audit": None,
+               "reason": "CA certificate public material; no state change"},
+    "get_policy": {"class": READ, "audit": None,
+                   "reason": "policy text read for edge proxies; no state "
+                             "change (changes are audited via reload_acls)"},
+    "ca_issue": {"class": CONFIG, "audit": "ca_cert_issued"},
+    # R5.1 SSH: sshcert is a CONFIG event pair (ssh_cert_issued /
+    # ssh_cert_denied) emitted INLINE by the issuance path — exactly one
+    # per request, issued BEFORE signing (card §3.4) — actor = verified
+    # uuid (call site: shomescale_sshcert). get_krl ships public
+    # revocation material (host pull side of the atomic KRL replace).
+    "sshcert": {"class": CONFIG,
+                "audit": ("ssh_cert_issued", "ssh_cert_denied")},
+    "get_krl": {"class": READ, "audit": None,
+                "reason": "public KRL material; no state change"},
+    # R5.1 admin revocation -> unsigned monotonic KRL republish
+    "ssh_revoke": {"class": CONFIG, "audit": "ssh_krl_published",
+                   "actor": "admin"},
+}
+
+
+def _epoch_of(store):
+    """config_epoch for audit context, tolerant of both store backends."""
+    epoch = getattr(store, "epoch", None)
+    if isinstance(epoch, int):
+        return epoch
+    fn = getattr(store, "current_epoch", None)
+    if callable(fn):
+        try:
+            return int(fn())
+        except Exception:
+            return None
+    return None
+
+
+def _policy_context(store):
+    """(policy_version, policy_hash) from the live ACL engine, if any."""
+    acls = getattr(store, "acls", None)
+    if acls is None:
+        return None, None
+    return (getattr(acls, "version", None), getattr(acls, "policy_hash", None))
+
+
+def _emit_audit(audit, action, actor, target=None, diff=None, details=None,
+                store=None):
+    """Single guarded append site. An audit failure is CRITICAL: the
+    operation already happened (or was refused) and the evidence is
+    missing — surface it loudly, never swallow silently, and never let
+    the audit path corrupt the protocol response."""
+    if audit is None:
+        return
+    policy_version, policy_hash = (None, None)
+    config_epoch = None
+    if store is not None:
+        policy_version, policy_hash = _policy_context(store)
+        config_epoch = _epoch_of(store)
+    try:
+        audit.append(action, actor, target=target, diff=diff,
+                     details=details, policy_version=policy_version,
+                     policy_hash=policy_hash, config_epoch=config_epoch)
+    except Exception:
+        logger.critical(
+            "AUDIT APPEND FAILED for action=%s actor=%s/%s — the audit "
+            "chain may be missing this configuration change. Investigate "
+            "the audit log before trusting it.",
+            action, getattr(actor, "type", "?"), getattr(actor, "id", "?"),
+            exc_info=True)
+
+
+def _audit_admin_action(audit, action, req, store, admin_rec, response,
+                        ctx):
+    """One event per authenticated admin config call (success or failure).
+
+    ``admin_rec`` is the record verified by the admin-HMAC handshake —
+    the actor is the VERIFIED credential, never the request's claimed
+    admin_id string. ``ctx`` carries dispatch-side facts the wire
+    response does not (diffs, resolved uuids, exact rejection reasons).
+    """
+    if audit is None:
+        return
+    spec = ROUTE_TABLE.get(action)
+    if not spec or spec["class"] != CONFIG:
+        return
+    actor = audit_mod.Actor.admin(admin_rec)
+    ok = response.get("status") == "ok"
+    if action == "reload_acls":
+        if ok:
+            _emit_audit(audit, "policy_applied", actor,
+                        target={"type": "tailnet", "id": "default"},
+                        diff=ctx.get("diff"),
+                        details={"ok": True}, store=store)
+        else:
+            # policy_version/policy_hash below come from the UNCHANGED
+            # live engine: a rejected apply records the exact reason and
+            # proves the running policy did not move.
+            _emit_audit(audit, "policy_rejected", actor,
+                        target={"type": "tailnet", "id": "default"},
+                        details={"ok": False,
+                                 "reason": ctx.get("reason")
+                                 or response.get("msg", "rejected")},
+                        store=store)
+        return
+    if action in ("revoke", "unrevoke"):
+        uid = ctx.get("uuid") or response.get("uuid")
+        target = {"type": "device", "id": str(uid or req.get("peer", "?"))}
+        details = {"ok": ok}
+        if not ok:
+            details["error"] = response.get("msg", "failed")
+        else:
+            if response.get("name"):
+                details["name"] = response["name"]
+            if response.get("recovery"):
+                details["recovery"] = response["recovery"]
+        _emit_audit(audit, spec["audit"], actor, target=target,
+                    details=details, store=store)
+        return
+    if action in ("approve_route", "revoke_route"):
+        target = {"type": "route", "id": str(req.get("cidr", "?"))}
+        details = {"ok": ok, "target_peer": str(
+            ctx.get("uuid") or req.get("uuid") or req.get("name") or "?")}
+        if ok and req.get("mode"):
+            details["mode"] = req["mode"]
+        if not ok:
+            details["error"] = response.get("msg", response.get("code",
+                                                                "failed"))
+        _emit_audit(audit, spec["audit"], actor, target=target,
+                    details=details, store=store)
+        return
+    if action == "ssh_revoke":
+        # R5.1: one ssh_krl_published per revocation call, carrying the
+        # monotonic KRL version so the log proves WHICH republish happened.
+        details = {"ok": ok, "device": str(req.get("device") or ""),
+                   "serial": req.get("serial")}
+        if ok:
+            details["krl_version"] = ctx.get("krl_version")
+            details["changed"] = ctx.get("changed")
+        else:
+            details["error"] = response.get("code",
+                                            response.get("msg", "failed"))
+        _emit_audit(audit, spec["audit"], actor,
+                    target={"type": "krl", "id": "default"},
+                    details=details, store=store)
+        return
+    # generic config action (rotate_keys and any future CONFIG entry):
+    # exactly one event carrying the wire response outcome.
+    details = {"ok": ok}
+    if ok:
+        for k in ("rotated_count",):
+            if k in response:
+                details[k] = response[k]
+    else:
+        details["error"] = response.get("msg", "failed")
+    _emit_audit(audit, spec["audit"], actor,
+                target={"type": "peer_set", "id": "all"},
+                details=details, store=store)
+
+
+def _audit_register(audit, req, response, store):
+    """One device_enrolled event per bootstrap register (incl. refusals).
+
+    The registering device has no authenticated identity yet — the
+    actor is the ENROLLMENT KEY that authorized it (hashed handle,
+    never the token), or the server's open-bootstrap mode when no
+    enrollment token is configured (explicitly named, so the log shows
+    exactly how exposed enrollment was).
+    """
+    if audit is None:
+        return
+    actor = audit_mod.enroll_key_actor(auth.enroll_token_required())
+    ok = response.get("status") == "ok"
+    uid = response.get("uuid")
+    details = {"ok": ok, "name": str(req.get("name", "?"))[:64]}
+    if ok:
+        details["pubkey"] = str(req.get("pubkey", ""))[:16]
+    else:
+        details["error"] = response.get("msg", "rejected")
+    _emit_audit(audit, "device_enrolled", actor,
+                target={"type": "device", "id": str(uid or req.get("name", "?"))},
+                details=details, store=store)
 
 
 def _default_admins(store):
@@ -43,13 +294,101 @@ def _default_admins(store):
 
 
 # ---------------------------------------------------------------------------
+# R2.8 Serve: internal CA + per-node TLS issuance (card t_b654dff2 L2)
+# ---------------------------------------------------------------------------
+
+_CA_LOCK = threading.Lock()
+_CA_CACHE: "dict[Tuple[str, str], shomescale_ca.CertAuthority]" = {}
+
+
+def _ca_base_dir(store):
+    """Directory holding authoritative state (peers/keystore colocated).
+
+    The CA private key lives ONLY here, on the coordinator (design §11.2).
+    A store with no local state path (a store-less replica) gets None and
+    every CA route answers `ca_unavailable` — never a guess.
+    """
+    path = getattr(store, "peers_file", None) \
+        or getattr(getattr(store, "keys", None), "store_file", None)
+    return os.path.dirname(os.path.abspath(path)) if path else None
+
+
+def _ca_for(store, kind=None):
+    base = _ca_base_dir(store)
+    if base is None:
+        return None
+    key = (base, kind or shomescale_ca.CA_KIND_TLS)
+    with _CA_LOCK:
+        ca = _CA_CACHE.get(key)
+        if ca is None:
+            ca = shomescale_ca.CertAuthority(base, kind=key[1])
+            _CA_CACHE[key] = ca
+        return ca
+
+
+def _issue_node_cert(store, uid, tls_pub):
+    """Issue/renew the node cert for AUTHENTICATED peer `uid`.
+
+    Returns (ok, response). The certificate subject is derived from the
+    store's CANONICAL name for the authenticated uuid — a client-claimed
+    name is never an input (same identity discipline as get_peers).
+    """
+    ca = _ca_for(store)
+    if ca is None:
+        return False, {"status": "error", "code": "ca_unavailable",
+                       "msg": "no local state directory for the CA on this "
+                              "coordinator"}
+    try:
+        ident.require_pub_b64(tls_pub, "tls_pub")
+    except Exception:
+        return False, {"status": "error", "code": "bad_key",
+                       "msg": "tls_pub must be a 32-byte ed25519 public key"}
+    with store.lock:
+        info = store.peers.get(uid)
+        name = info.get("name") if info else None
+    if name is None:
+        return False, {"status": "error", "msg": "Unknown peer"}
+    ca.ensure_init()  # lazy root: `ca init` pre-creates it, but first
+    # issuance works too (TOFU: clients pin the CA cert they first receive)
+    out = ca.issue(name, tls_pub)
+    out["status"] = "ok"
+    out["ca_cert"] = ca.ca_cert_pem()
+    if not store.set_tls_pub(uid, tls_pub):
+        return False, {"status": "error", "msg": "Unknown peer"}
+    logger.info("Serve: issued node cert for %s (SAN %s, not_after %s)",
+                uid[:8], out["subject"],
+                time.strftime("%Y-%m-%d", time.gmtime(out["not_after"])))
+    return True, out
+
+
+def _get_policy_response(store):
+    """Raw policy text + hash + device records for the edge re-check.
+
+    The edge compiles THIS text (shomescale_serve.PolicyGate), so the two
+    enforcement layers provably share one policy file (design §11.4). No
+    configured file -> empty text: the edge fails closed on compile, which
+    is the same deny-by-default posture the coordinator takes.
+    """
+    text = ""
+    path = getattr(store, "acls_file", None)
+    if path and os.path.exists(path):
+        with open(path) as f:
+            text = f.read()
+    devices = store.devices.all_records() if hasattr(store, "devices") else []
+    return {"status": "ok", "policy_text": text,
+            "policy_hash": hashlib.sha256(text.encode()).hexdigest(),
+            "devices": devices}
+
+
+# ---------------------------------------------------------------------------
 # Route admin (design §4.2.2 step 4 — authenticated admin action, S2 gate)
 # ---------------------------------------------------------------------------
 
-def _handle_route_admin(store, action, req):
+def _handle_route_admin(store, action, req, ctx=None):
     # NOTE (network train): the legacy `store.check_admin_token` gate was
     # removed here — approve/revoke/list route now ride the unified
     # admin-hmac ADMIN_ACTIONS gate in handle_client (one admin authority).
+    ctx = {} if ctx is None else ctx
     if not hasattr(store, "list_routes"):
         # HA/Postgres backend does not carry S2 routes (JSON sidecar only).
         return {"status": "error", "msg": "routes require the JSON store backend"}
@@ -62,10 +401,12 @@ def _handle_route_admin(store, action, req):
             req.get("cidr", ""),
             mode=req.get("mode", "nat"),
         )
+        ctx["uuid"] = resp.get("uuid")
         return resp
     if action == "revoke_route":
         _, resp = store.revoke_route(
             req.get("uuid") or req.get("name", ""), req.get("cidr", ""))
+        ctx["uuid"] = resp.get("uuid")
         return resp
     return {"status": "error", "msg": "unreachable"}
 
@@ -111,7 +452,7 @@ class ApiFront:
 # ---------------------------------------------------------------------------
 
 def handle_client(conn, addr, api_or_store, admins=None, limiter=None,
-                  observer_token=None, plaintext=False):
+                  observer_token=None, plaintext=False, audit=None):
     # Back-compat: callers (and older tests) may pass a raw store object.
     api = (api_or_store if isinstance(api_or_store, ApiFront)
            else ApiFront(store=api_or_store))
@@ -153,11 +494,18 @@ def handle_client(conn, addr, api_or_store, admins=None, limiter=None,
 
         if action in auth.PEER_ACTIONS:
             ident, eff_req = _auth_peer(req, addr, store, limiter, conn)
-            response = _dispatch_peer(action, eff_req, ident, addr, store)
+            response = _dispatch_peer(action, eff_req, ident, addr, store,
+                                      audit=audit)
         elif action in auth.ADMIN_ACTIONS:
-            admin_rec = _auth_admin(req, addr, store, limiter, conn,
-                                    admins, auth.ADMIN_ACTIONS[action])
-            response = _dispatch_admin(action, req, store, admin_rec)
+            # The return value is the VERIFIED credential record; the
+            # audit actor comes from here, never from req["auth"].
+            admin_rec = _auth_admin(req, addr, store, limiter, conn, admins,
+                                    auth.ADMIN_ACTIONS[action])
+            audit_ctx = {}
+            response = _dispatch_admin(action, req, store, admin_rec,
+                                       audit_ctx)
+            _audit_admin_action(audit, action, req, store, admin_rec,
+                                response, audit_ctx)
         elif action == "register":
             # Bootstrap trust anchor. Enrollment gate (R2.4): a per-purpose
             # auth key REPLACES the shared enrollment token; a request
@@ -252,12 +600,36 @@ def handle_client(conn, addr, api_or_store, admins=None, limiter=None,
                 if response.get("status") == "pending_approval":
                     logger.info("device %s (%s) awaiting approval",
                                 response.get("device_id"), name)
-                # S2: registration may carry first route advertisement.
-                adv = req.get("advertised_routes")
+                # S2: registration may carry first route advertisement
+                # (v2 and legacy paths alike).
                 uid = response.get("uuid")
+                adv = req.get("advertised_routes")
                 if uid and adv is not None and hasattr(store, "advertise"):
                     _, adv_resp = store.advertise(uid, adv)
                     response["routes"] = adv_resp
+                # R2.8 auto-issue at enrollment: the node generated its own
+                # TLS keypair and sends only the public half; the CA signs
+                # the CANONICAL name of the just-registered identity.
+                if uid and req.get("tls_pub"):
+                    cert_ok, cert_resp = _issue_node_cert(
+                        store, uid, req["tls_pub"])
+                    if cert_ok:
+                        for k in ("cert_pem", "subject", "not_before",
+                                  "not_after", "ca_fingerprint", "ca_cert"):
+                            response[k] = cert_resp[k]
+                    else:
+                        # Enrollment must not fail because Serve material
+                        # could not be issued; the daemon retries via
+                        # ca_issue on its next peer check.
+                        response["tls_issue_error"] = cert_resp.get("msg",
+                                                                    "unknown")
+                else:
+                    ca = _ca_for(store)
+                    if uid and ca is not None and ca.initialized:
+                        # No TLS key offered (pre-Serve client): hand out
+                        # the CA anyway so the node can pin it early.
+                        response["ca_cert"] = ca.ca_cert_pem()
+            _audit_register(audit, req, response, store)
         elif action == "report_observed":
             # S4: relay observer -> control plane. Internal action with
             # its OWN token gate (deny when the server has none
@@ -539,10 +911,14 @@ def _auth_admin(req, addr, store, limiter, conn, admins, scope):
         raise auth.AuthError("forbidden_scope",
                              f"admin credential lacks scope '{scope}'")
     limiter.decay(addr[0])
-    return rec
+    # The HMAC verified the secret OF THIS admin_id specifically, so the
+    # id is now a server-verified identity: attach it for the audit actor
+    # (Actor.admin reads record["id"]; the request's claimed strings never
+    # reach this point for a different id).
+    return {**rec, "id": admin_id}
 
 
-def _dispatch_peer(action, req, ident, addr, store):
+def _dispatch_peer(action, req, ident, addr, store, audit=None):
     """Peer actions; identity `ident['uuid']` is AUTHENTICATED, never
     client-claimed. `grace=True` means the peer authenticated with its
     PREVIOUS key inside the rotation grace window: only get_keys is allowed,
@@ -613,6 +989,16 @@ def _dispatch_peer(action, req, ident, addr, store):
         if ok:
             logger.info("Node key rotated for %s (gen %s)", uid,
                         response.get("key_generation"))
+        # G8: rotate is a config change made by the peer itself; the
+        # actor is the AUTHENTICATED uuid (ident), never a claimed id.
+        rot_details = ({"ok": True,
+                        "key_generation": response.get("key_generation")}
+                       if ok else
+                       {"ok": False, "error": response.get("msg", "failed")})
+        _emit_audit(audit, "node_key_rotated",
+                    audit_mod.Actor("device", str(uid)),
+                    target={"type": "device", "id": str(uid)},
+                    details=rot_details, store=store)
         return response
     if action == "get_peers":
         if getattr(store, "is_pending", None) and store.is_pending(uid):
@@ -742,31 +1128,84 @@ def _dispatch_peer(action, req, ident, addr, store):
                        if store.keys.provenance(uid) != "escrow" else
                        "legacy key not held by server; "
                        "trigger key rotation to migrate"}
+    if action == "ca_issue":
+        # R2.8 Serve cert issuance/renewal. Identity is the AUTHENTICATED
+        # uuid; the cert subject comes from the store's canonical name,
+        # never from anything the client claims here.
+        ok, resp = _issue_node_cert(store, uid, req.get("tls_pub", ""))
+        # G8: one ca_cert_issued per issuance attempt (actor = verified
+        # device). The enrollment auto-issue path does NOT emit: that
+        # issuance is evidenced by the device_enrolled event.
+        _emit_audit(audit, "ca_cert_issued",
+                    audit_mod.Actor("device", str(uid)),
+                    target={"type": "device", "id": str(uid)},
+                    details=({"ok": True,
+                              "subject": str(resp.get("subject", ""))[:128]}
+                             if ok else
+                             {"ok": False,
+                              "error": resp.get("msg", "failed")}),
+                    store=store)
+        return resp
+    if action == "get_ca":
+        ca = _ca_for(store)
+        if ca is None:
+            return {"status": "error", "code": "ca_unavailable",
+                    "msg": "no local state directory for the CA"}
+        if not ca.initialized:
+            return {"status": "error", "code": "ca_uninitialized",
+                    "msg": "run `server ca init` on the coordinator"}
+        import hashlib as _hl
+        der = shomescale_ca.pem_decode(ca.ca_cert_pem(), "CERTIFICATE")
+        return {"status": "ok", "ca_cert": ca.ca_cert_pem(),
+                "ca_fingerprint": _hl.sha256(der).hexdigest()}
+    if action == "get_policy":
+        return _get_policy_response(store)
+    if action == "sshcert":
+        # R5.1 issuance. Identity is the AUTHENTICATED uuid (the device
+        # record's device_id/device_pub bind the inner signature); the
+        # path emits its own exactly-one audit event pair and never trusts
+        # client-claimed names (see shomescale_sshcert.handle).
+        return sshcert_mod.sshcert_dispatch(store, ident, req, audit=audit)
+    if action == "get_krl":
+        return sshcert_mod.get_krl_dispatch(store)
     return {"status": "error", "msg": f"Unknown action: {action}"}
 
 
-def _dispatch_admin(action, req, store, admin_rec=None):
+def _dispatch_admin(action, req, store, admin_rec=None, ctx=None):
+    """Admin action execution. ``ctx`` collects dispatch-side facts the
+    wire response does not carry (policy diff, exact rejection reason,
+    resolved uuid) for the audit event. The live policy is never mutated
+    on a rejected reload (R2.7). ``admin_rec`` is the verified admin
+    credential record (R2.4) consumed by the enrollment handlers."""
+    ctx = {} if ctx is None else ctx
     if action == "rotate_keys":
         rotated = store.rotate_keys()
         logger.info("Key rotation triggered: %d peers rotated", len(rotated))
         return {"status": "ok", "rotated_count": len(rotated)}
     if action == "reload_acls":
-        applied = store.reload_acls()
-        if applied is False:
-            mgr = getattr(store, "policy_manager", None)
-            detail = getattr(mgr, "last_error", None) or "policy rejected"
-            return {"status": "error",
-                    "msg": "policy rejected; previous policy keeps serving",
-                    "detail": detail}
+        if hasattr(store, "try_reload_acls"):
+            ok, res = store.try_reload_acls()
+            if ok:
+                ctx["diff"] = res["diff"]
+                ctx["policy_version"] = res["policy_version"]
+                return {"status": "ok", "msg": "ACLs reloaded",
+                        "policy_version": res["policy_version"]}
+            ctx["reason"] = res["reason"]
+            # "detail" kept for the R2.3 wire contract (precise rejection
+            # path); "code" is the R2.7 machine-readable name.
+            return {"status": "error", "code": "policy_rejected",
+                    "msg": res["reason"], "detail": res["reason"]}
+        store.reload_acls()  # backend without diff/reject flow (legacy)
         return {"status": "ok", "msg": "ACLs reloaded"}
     if action == "get_status":
         return {"status": "ok", "data": store.get_status()}
     if action in ("approve_route", "revoke_route", "list_routes"):
-        return _handle_route_admin(store, action, req)
+        return _handle_route_admin(store, action, req, ctx)
     if action in ("revoke", "unrevoke"):
         engine = store.revoke_peer if action == "revoke" else store.unrevoke_peer
         ok, resp = engine(req.get("peer", ""))
         if ok:
+            ctx["uuid"] = resp.get("uuid")
             logger.info("%s by admin: %s", action, resp.get("name"))
         return resp
     if action in ("keys_create", "keys_list", "keys_revoke", "approve",
@@ -790,6 +1229,11 @@ def _dispatch_admin(action, req, store, admin_rec=None):
                         "(days=%s disable=%s)", resp.get("name"),
                         req.get("days"), req.get("disable"))
         return resp
+    if action == "ssh_revoke":
+        # R5.1: add id:/serial: directive + republish the unsigned KRL
+        # (monotonic krl_version; ssh_krl_published audited by the admin
+        # emitter with the version from ctx).
+        return sshcert_mod.ssh_revoke_dispatch(store, req, ctx)
     return {"status": "error", "msg": f"Unknown action: {action}"}
 
 
@@ -889,7 +1333,7 @@ class ConnLimiter:
 
 def connection_worker(conn, addr, api_or_store, limiter, admins=None,
                       observer_token=None, server_ctx=None,
-                      allow_plaintext=False):
+                      allow_plaintext=False, audit=None):
     """Run one bounded handler session.
 
     `api_or_store` is the HA ApiFront (a raw store still works via
@@ -915,13 +1359,15 @@ def connection_worker(conn, addr, api_or_store, limiter, admins=None,
                             addr[0], addr[1], e.code, e)
                 return
         handle_client(conn, addr, api_or_store, admins=admins,
-                      observer_token=observer_token, plaintext=plaintext)
+                      observer_token=observer_token, plaintext=plaintext,
+                      audit=audit)
     finally:
         limiter.release()
 
 
 def accept_loop(server, api_or_store, limiter, admins=None,
-                observer_token=None, server_ctx=None, allow_plaintext=False):
+                observer_token=None, server_ctx=None,
+                allow_plaintext=False, audit=None):
     """Accept connections and dispatch bounded handler threads.
 
     `server_ctx` (an ssl.SSLContext) turns the port into the R2.1 TLS
@@ -952,7 +1398,7 @@ def accept_loop(server, api_or_store, limiter, admins=None,
         threading.Thread(
             target=connection_worker,
             args=(conn, addr, api_or_store, limiter, admins,
-                  observer_token, server_ctx, allow_plaintext),
+                  observer_token, server_ctx, allow_plaintext, audit),
             daemon=True,
         ).start()
 
@@ -1122,6 +1568,22 @@ def start_observer(store, ledger_host, observe_port, observer_token,
     return obs, ledger
 
 
+def run_audit_retention(audit, interval=86400.0):
+    """Daily retention pass: events past the window are ARCHIVED (moved
+    into audit-archive.jsonl with an anchor), never silently dropped,
+    and the head is re-checkpointed so truncation stays detectable."""
+    while True:
+        time.sleep(interval)
+        try:
+            n = audit.apply_retention()
+            if n:
+                logger.warning("audit retention: archived %d expired events",
+                               n)
+            audit.checkpoint()
+        except Exception:
+            logger.exception("audit retention pass failed")
+
+
 def start_server(host, port, bg, log_file, pid_file, peers_file, web_port, dns_port, acls_file,
                  web_host=shared.DEFAULT_WEB_HOST,
                  web_allow_public=False, web_token=None,
@@ -1129,7 +1591,7 @@ def start_server(host, port, bg, log_file, pid_file, peers_file, web_port, dns_p
                  backend="json", dsn=None,
                  read_only=False,
                  tls_cert=None, tls_key=None, allow_plaintext=False,
-                 server_name=None):
+                 server_name=None, audit_retention_days=None):
     if backend == "pg":
         if not dsn:
             print("--pg requires --dsn")
@@ -1205,6 +1667,39 @@ def start_server(host, port, bg, log_file, pid_file, peers_file, web_port, dns_p
             "are accepted for ONE RELEASE and every such connection is "
             "logged as DEPRECATED. Turn this flag off once all nodes are "
             "on the TLS transport.", port)
+    # ------------------------------------------------------------------
+    # R2.7: configuration audit chain. ALWAYS ON — there is no flag to
+    # disable it. A broken chain refuses startup: appending to evidence
+    # that cannot vouch for its own past is worse than not starting.
+    # ------------------------------------------------------------------
+    audit_path = audit_mod.audit_path_for(peers_file)
+    try:
+        audit = audit_mod.AuditLog(
+            audit_path,
+            retention_days=(audit_retention_days
+                            if audit_retention_days else
+                            audit_mod.RETENTION_DAYS))
+    except audit_mod.ChainBroken as e:
+        for line in e.problems:
+            logger.error("AUDIT CHAIN BROKEN: %s", line)
+        print(f"Refusing to start: audit chain at {audit_path} does not "
+              f"verify ({len(e.problems)} problem(s)). Run "
+              f"'server.py audit verify' for details; restore from "
+              f"backup or archive — do NOT edit the log.")
+        sys.exit(1)
+    except OSError as e:
+        print(f"Refusing to start: cannot open audit log {audit_path}: {e}")
+        sys.exit(1)
+    try:
+        ckpt = audit.checkpoint()
+        logger.info("Audit chain OK (%d events, checkpoint at seq %d); "
+                    "retention %d days",
+                    ckpt["seq"], ckpt["seq"], audit.retention_days)
+    except audit_mod.AuditError:
+        logger.info("Audit chain OK (empty log); retention %d days",
+                    audit.retention_days)
+    threading.Thread(target=run_audit_retention, args=(audit,),
+                     daemon=True).start()
 
     # DNS on port 53 requires setcap or root
     if dns_port > 0 and dns_port < 1024 and os.geteuid() != 0:
@@ -1243,7 +1738,7 @@ def start_server(host, port, bg, log_file, pid_file, peers_file, web_port, dns_p
             target=run_web_server,
             args=(api.get_store(), web_port),
             kwargs={"host": web_host, "allow_public": web_allow_public,
-                    "token": web_token},
+                    "token": web_token, "audit": audit},
             daemon=True,
         ).start()
 
@@ -1265,7 +1760,8 @@ def start_server(host, port, bg, log_file, pid_file, peers_file, web_port, dns_p
         accept_loop(server, api,
                     ConnLimiter(shared.MAX_CONCURRENT_CLIENTS),
                     admins=admins, observer_token=observer_token,
-                    server_ctx=server_ctx, allow_plaintext=allow_plaintext)
+                    server_ctx=server_ctx, allow_plaintext=allow_plaintext,
+                    audit=audit)
     except KeyboardInterrupt:
         logger.info("Shutting down")
     finally:
@@ -1368,6 +1864,11 @@ def main():
     c_show.add_argument("--key", default=None,
                         help="Key path for existence reporting (default: "
                              "server.key next to the certificate)")
+    sp.add_argument("--audit-retention-days", type=int, default=0,
+                    help=f"Audit window in days before events are "
+                         f"ARCHIVED (default "
+                         f"{audit_mod.RETENTION_DAYS}; archival is "
+                         f"explicit, never a silent drop)")
 
     subparsers.add_parser("status", help="Check server status")
     subparsers.add_parser("stop", help="Stop the server")
@@ -1493,6 +1994,87 @@ def main():
     a_revoke = admin_sub.add_parser("revoke", help="Revoke an admin credential")
     a_revoke.add_argument("--id", required=True)
 
+    # R5.1: SSH cert revocation client (drives the admin action against a
+    # running coordinator, like revoke/unrevoke do for device keys).
+    srp = subparsers.add_parser(
+        "ssh_revoke",
+        help="Revoke SSH certs by device (whole cert history via key-id) or "
+             "by serial; republishes the unsigned monotonic KRL")
+    grp = srp.add_mutually_exclusive_group(required=True)
+    grp.add_argument("--device", default=None,
+                     help="device_id: revokes EVERY cert ever minted for "
+                          "the device (key_id is per-device)")
+    grp.add_argument("--serial", type=int, default=None,
+                     help="certificate serial number: revokes ONE cert")
+    srp.add_argument("--host", default="127.0.0.1")
+    srp.add_argument("--port", type=int, default=shared.DEFAULT_PORT)
+    srp.add_argument("--admin-id", default=os.environ.get(shared.ADMIN_ID_ENV),
+                     help=f"Admin credential id (or ${shared.ADMIN_ID_ENV})")
+    srp.add_argument("--admin-secret",
+                     default=os.environ.get(shared.ADMIN_SECRET_ENV),
+                     help=f"Admin secret (or ${shared.ADMIN_SECRET_ENV}); "
+                          "needs the keys:revoke scope")
+
+    cp = subparsers.add_parser(
+        "ca", help="Internal certificate authority (R2.8 Serve)")
+    ca_sub = cp.add_subparsers(dest="ca_command", required=True)
+    c_init = ca_sub.add_parser("init", help="Create the CA (idempotent)")
+    c_init.add_argument(
+        "--kind", choices=sorted(shomescale_ca.CA_KINDS),
+        default=shomescale_ca.CA_KIND_TLS,
+        help="tls = mesh node certs (R2.8); ssh = OpenSSH user-cert CA "
+             "(R5.1). SEPARATE key pairs by design (drift D3): different "
+             "lifetimes/principals/revocation (a KRL is not a CRL).")
+    ca_sub.add_parser(
+        "ssh-init",
+        help="Create the R5.1 OpenSSH user-cert CA: TWO ed25519 keys "
+             "(active + standby, rotation-overlap by design); idempotent")
+    c_status = ca_sub.add_parser("status", help="CA status + fingerprint")
+    c_status.add_argument("--kind", choices=sorted(shomescale_ca.CA_KINDS),
+                          default=shomescale_ca.CA_KIND_TLS)
+    c_issue = ca_sub.add_parser("issue",
+                                help="Sign a node TLS cert for --name")
+    c_issue.add_argument("--name", required=True,
+                         help="Registered peer name (canonical, on the CA host)")
+    c_issue.add_argument("--tls-pub", default=None,
+                         help="base64 ed25519 TLS public key; defaults to "
+                              "the tls_pub the node sent at enrollment")
+    c_issue.add_argument("--out", default=None,
+                         help="Write the cert PEM to this file (default: "
+                              "stdout)")
+
+    # R2.7: audit chain inspection.
+    ap = subparsers.add_parser(
+        "audit", help="Inspect the configuration audit chain "
+                      "(hash-verified, append-only)")
+    audit_sub = ap.add_subparsers(dest="audit_command", required=True)
+
+    def _audit_common(sp):
+        sp.add_argument("--audit-log", default=None,
+                        help=f"Audit log path (default: <peers dir>/"
+                             f"{audit_mod.AUDIT_FILE})")
+
+    _audit_common(audit_sub.add_parser(
+        "verify", help="Verify the hash chain + checkpoints "
+                       "(exit 0 clean, 1 broken)"))
+    ax = audit_sub.add_parser("export",
+                              help="Export events (verbatim JSONL)")
+    ax.add_argument("--since", default=None,
+                    help="Lower bound: ISO date/datetime or epoch seconds")
+    ax.add_argument("--until", default=None, help="Upper bound (same forms)")
+    ax.add_argument("--format", default="jsonl", choices=("jsonl",),
+                    help="Export format (only jsonl is, and always has "
+                         "been, supported — records are canonical JSONL)")
+    ax.add_argument("--out", default=None,
+                    help="Write to this file instead of stdout")
+    _audit_common(ax)
+    _audit_common(audit_sub.add_parser(
+        "archive", help="Run the retention pass now: move expired events "
+                        "to the archive (explicit; never a silent drop)"))
+    _audit_common(audit_sub.add_parser(
+        "checkpoint", help="Sign the chain head so tail truncation is "
+                           "detectable"))
+
     args = parser.parse_args()
 
     pid_file = os.path.abspath("server.pid")
@@ -1502,9 +2084,16 @@ def main():
     if args.command == "admin":
         admins = auth.AdminEngine(
             os.path.join(os.path.dirname(peers_file), auth.ADMINS_FILE))
+        cli_actor = audit_mod.Actor.server(
+            f"cli@{os.uname().nodename}")
+        audit = audit_mod.AuditLog(
+            audit_mod.audit_path_for(peers_file), require_valid=False)
         if args.admin_command == "create":
             scopes = [s.strip() for s in args.scopes.split(",") if s.strip()]
             admin_id, secret = admins.create(args.name, scopes)
+            _emit_audit(audit, "admin_created", cli_actor,
+                        target={"type": "admin", "id": admin_id},
+                        details={"ok": True, "scopes": scopes})
             print(f"admin_id: {admin_id}")
             print(f"secret:   {secret}")
             print("NOTE: the secret is shown ONCE and is not recoverable. "
@@ -1516,7 +2105,94 @@ def main():
                       f"{','.join(r['scopes'])}")
         elif args.admin_command == "revoke":
             ok = admins.revoke(args.id)
+            _emit_audit(audit, "admin_revoked", cli_actor,
+                        target={"type": "admin", "id": args.id},
+                        details={"ok": ok,
+                                 "error": None if ok else "unknown_admin"})
             print("Revoked." if ok else "Unknown admin id.")
+    elif args.command == "ca":
+        state_dir = os.path.dirname(peers_file)
+        # `ca issue` has no --kind flag (it always signs TLS leaves); default
+        # it there instead of crashing on the missing attribute.
+        kind = getattr(args, "kind", shomescale_ca.CA_KIND_TLS)
+        ca = shomescale_ca.CertAuthority(state_dir, kind=kind)
+
+        def _fp():
+            der = shomescale_ca.pem_decode(ca.ca_cert_pem(), "CERTIFICATE")
+            return hashlib.sha256(der).hexdigest()
+
+        if args.ca_command == "init":
+            ca.init()
+            print("CA kind:      %s" % args.kind)
+            print("cert file:    %s" % ca.cert_file)
+            print("key file:     %s (0600, coordinator-only)" % ca.key_file)
+            print("fingerprint:  sha256:%s" % _fp())
+            print("Nodes pin THIS cert, never individual node leaves.")
+        elif args.ca_command == "ssh-init":
+            ssh_ca = shomescale_ca.SshCaAuthority(state_dir)
+            out = ssh_ca.init()
+            print("SSH CA keys:  %s / %s (both 0600, coordinator-only)"
+                  % (ssh_ca.active_key, ssh_ca.standby_key))
+            print("Hosts trust BOTH .pub lines (TrustedUserCAKeys glob); "
+                  "the standby key signs nothing until rotated in (D1 "
+                  "overlap).")
+            print("active:  %s" % out["active_pub"])
+            print("standby: %s" % out["standby_pub"])
+        elif args.ca_command == "status":
+            if not ca.initialized:
+                print("CA (%s) not initialized — run: server ca init"
+                      % args.kind)
+                sys.exit(1)
+            nb, na = shomescale_ca.parse_validity(
+                shomescale_ca.pem_decode(ca.ca_cert_pem(), "CERTIFICATE"))
+            print("CA kind:      %s" % args.kind)
+            print("initialized:  yes")
+            print("fingerprint:  sha256:%s" % _fp())
+            print("valid until:  %s"
+                  % time.strftime("%Y-%m-%d", time.gmtime(na)))
+            _ = nb
+        elif args.ca_command == "issue":
+            tls_pub = args.tls_pub
+            store = PeersStore(peers_file)  # read-only: name/tls_pub lookup
+            with store.lock:
+                uid = store.name_index.get(args.name)
+                stored = store.peers.get(uid or "", {}).get("tls_pub")
+            if uid is None:
+                print("Unknown peer name %r on this coordinator."
+                      % args.name)
+                sys.exit(2)
+            tls_pub = tls_pub or stored
+            if not tls_pub:
+                print("No tls_pub stored for %r and none passed via "
+                      "--tls-pub. The node's TLS private key never leaves "
+                      "the node; give its public half to the CA host "
+                      "(state/node_tls key), or re-run enrollment so "
+                      "register can carry it." % args.name)
+                sys.exit(2)
+            ok, resp = _issue_node_cert(store, uid, tls_pub)
+            if not ok:
+                print("Issue failed: %s" % resp.get("msg"))
+                sys.exit(1)
+            if args.out:
+                with open(args.out, "w") as f:
+                    f.write(resp["cert_pem"])
+                print("wrote %s" % args.out)
+            else:
+                print(resp["cert_pem"], end="")
+            print("subject:     %s" % resp["subject"], file=sys.stderr)
+            print("valid until: %s" % time.strftime(
+                "%Y-%m-%d", time.gmtime(resp["not_after"])), file=sys.stderr)
+    elif args.command == "audit":
+        path = args.audit_log or audit_mod.audit_path_for(peers_file)
+        if args.audit_command == "verify":
+            sys.exit(audit_mod.cli_verify(path))
+        elif args.audit_command == "export":
+            sys.exit(audit_mod.cli_export(path, args.since, args.until,
+                                          args.out))
+        elif args.audit_command == "archive":
+            sys.exit(audit_mod.cli_archive(path))
+        elif args.audit_command == "checkpoint":
+            sys.exit(audit_mod.cli_checkpoint(path))
     elif args.command == "start":
         start_server(
             args.host, args.port, args.bg,
@@ -1534,6 +2210,7 @@ def main():
             tls_cert=args.tls_cert, tls_key=args.tls_key,
             allow_plaintext=args.allow_plaintext,
             server_name=args.server_name,
+            audit_retention_days=getattr(args, "audit_retention_days", 0),
         )
     elif args.command == "cert":
         cert_path = args.cert or os.path.join(
@@ -1554,17 +2231,21 @@ def main():
         show_status(pid_file, peers_file)
     elif args.command == "stop":
         stop_server(pid_file)
-    elif args.command in ("revoke", "unrevoke"):
+    elif args.command in ("revoke", "unrevoke", "ssh_revoke"):
         if not args.admin_id or not args.admin_secret:
             print(f"Admin credentials required: pass --admin-id/--admin-secret "
                   f"or set ${shared.ADMIN_ID_ENV}/${shared.ADMIN_SECRET_ENV} "
                   f"(create one with: server admin create --name ops "
                   f"--scopes {auth.SCOPE_KEYS_REVOKE})")
             sys.exit(2)
+        if args.command == "ssh_revoke":
+            rev_req = {"action": "ssh_revoke",
+                       "device": args.device, "serial": args.serial}
+        else:
+            rev_req = {"action": args.command, "peer": args.peer}
         try:
             resp = auth.authed_request(
-                args.host, args.port,
-                {"action": args.command, "peer": args.peer},
+                args.host, args.port, rev_req,
                 admin={"admin_id": args.admin_id, "secret": args.admin_secret},
                 server_fingerprint=args.server_fingerprint,
                 insecure_plaintext=args.insecure_plaintext,

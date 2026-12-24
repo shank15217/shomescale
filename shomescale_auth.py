@@ -109,6 +109,8 @@ ADMIN_ACTIONS = {
     # rotate keys wholesale can certainly nudge one device's expiry).
     "extend_key": SCOPE_KEYS_ROTATE,
     "set_expiry": SCOPE_KEYS_ROTATE,
+    # R5.1: SSH cert revocation is a key-revocation-class config change.
+    "ssh_revoke": SCOPE_KEYS_REVOKE,
 }
 
 # Actions that REQUIRES an authenticated peer identity.
@@ -121,7 +123,15 @@ PEER_ACTIONS = frozenset({"hello", "get_peers", "get_keys", "rotate",
                           # AUMs and node-key signatures; validation is
                           # done exclusively by NODES, never here.
                           "lock_aum_publish", "lock_aum_since",
-                          "nodekey_sig_publish"})
+                          "nodekey_sig_publish",
+                          # R2.8 Serve: ca_issue/get_ca drive per-node TLS
+                          # material, get_policy feeds the edge ACL
+                          # re-check. R5.1 SSH: sshcert mints a short-lived
+                          # user cert (device-key signature inside the peer
+                          # envelope); get_krl is a least-privilege
+                          # public-material read like get_ca.
+                          "ca_issue", "get_ca", "get_policy",
+                          "sshcert", "get_krl"})
 
 
 # Window during which a peer's PREVIOUS key may still authenticate, solely

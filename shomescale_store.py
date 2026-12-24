@@ -77,8 +77,20 @@ class PeersStore(RoutesStoreMixin):
         self.epoch = 0
         self.start_time = time.time()
         self.clock = time.time          # injectable via set_clock (F6)
-        self.audit_file = os.path.join(base_dir, "audit.jsonl")
+        # MERGE-GAP (R2.3 PolicyManager x R2.7 chain, t_33bdc3c7): the
+        # PolicyManager's policy_applied/policy_rejected sink must NOT
+        # share a file with the R2.7 hash chain (two writers corrupt it —
+        # AuditLog.head() would read non-chain lines). Raw legacy events
+        # live in a sidecar; routing them INTO the chain is the R2.7
+        # integrator follow-up already flagged as a residual risk.
+        self.audit_file = os.path.join(base_dir, "policy-events.jsonl")
         self.policy_manager = None
+        # Monotonic applied-policy counter (v3 has no engine-side counter;
+        # AclEngine keeps its own .version). Used for audit policy_version.
+        self._policy_version = 0
+        # R2.8: raw policy text + path must be servable to edge proxies
+        # (get_policy peer action); remember the configured path.
+        self.acls_file = acls_file
         self.acls = self._build_policy_engine(acls_file)
         self.keys = KeyEngine(base_dir)
         self.signer = ident.ServerSigningKey(
@@ -1269,7 +1281,33 @@ class PeersStore(RoutesStoreMixin):
         if device_id:
             # v2 provenance: the durable subject behind this pubkey.
             entry["device_id"] = device_id
+            # R2.8 identity binding (card item 2): the SIGNED device record
+            # rides the peer entry so every node can verify pubkey/tailnet-IP
+            # -> device_id/tags/owner itself. Public material + server sig
+            # only; the edge refuses unverified records (fail-closed).
+            rec = self.devices.get(device_id)
+            if rec:
+                entry["device_record"] = rec
+        # R2.8 Serve: the node's self-generated TLS public key, so `ca
+        # issue` can re-sign after expiry without the node being online.
+        if info.get("tls_pub"):
+            entry["tls_pub"] = info["tls_pub"]
         return entry
+
+    def set_tls_pub(self, uid, tls_pub):
+        """Record the node's self-generated TLS public key (R2.8 Serve).
+
+        Validation lives at the trust boundary (server dispatch); this is
+        the authoritative store-side write of the value the CA signs for.
+        """
+        with self.lock:
+            info = self.peers.get(uid)
+            if info is None:
+                return False
+            if info.get("tls_pub") != tls_pub:
+                info["tls_pub"] = tls_pub
+                self._save_unlocked()
+            return True
 
     def get_peer_keys(self, peer_uuid):
         """Get the current keypair for a peer (privkey + pubkey + generation).
@@ -1618,6 +1656,7 @@ class PeersStore(RoutesStoreMixin):
                 logger.error("policy reload rejected; previous policy keeps serving")
                 return False
             self.acls = engine
+            self._policy_version += 1
             self.next_epoch()
             return True
         self.acls.reload()
@@ -1688,6 +1727,28 @@ class PeersStore(RoutesStoreMixin):
             except ValueError:
                 continue
         return out
+
+    def try_reload_acls(self):
+        """Audit-friendly reload: (ok, result) with verbatim diff or the
+        exact rejection reason; never mutates on rejection. Handles BOTH
+        policy-v3 (PolicyManager, R2.3) and the legacy AclEngine
+        (AclEngine.reload_and_diff, R2.7)."""
+        mgr = self.policy_manager
+        if mgr is not None:
+            before = mgr.engine.raw_text if mgr.engine is not None else ""
+            try:
+                engine = mgr.apply()
+            except PolicyRejected:
+                return False, {"reason": mgr.last_error or "policy rejected"}
+            self.acls = engine
+            self._policy_version += 1
+            self.next_epoch()
+            return True, {
+                "diff": {"before": before or "", "after": engine.raw_text or ""},
+                "policy_version": self._policy_version,
+                "policy_hash": engine.policy_hash,
+            }
+        return self.acls.reload_and_diff()
 
     def get_topology(self):
         """Return nodes + edges for the ACL topology graph.

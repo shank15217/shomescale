@@ -139,6 +139,188 @@ REFUSAL_ANONYMOUS = "anonymous_source"
 REFUSAL_NO_GRANT = "no_matching_grant"
 REFUSAL_PORT_PROTO = "port_or_protocol_not_granted"
 REFUSAL_DROPPED = "dropped_by_rule"
+REFUSAL_SSH_NO_RULE = "ssh_no_rule"
+REFUSAL_SSH_PRINCIPAL = "ssh_principal_not_permitted"
+REFUSAL_SSH_TTL = "ssh_ttl_exceeds_max"
+
+# ---------------------------------------------------------------------------
+# R5.1 ssh section: rules are compiled at load time and enforced by
+# PolicyEngine.evaluate_ssh, consumed by the shomescale_sshcert issuance
+# path (which ALSO requires the tcp:22 network grant — belt AND braces).
+# ---------------------------------------------------------------------------
+
+SSH_DEFAULT_MAX_TTL = 15 * 60      # per-rule maxTTL default (R5 card D6)
+SSH_MAX_TTL_CEILING = 60 * 60      # hard ceiling: over it the file REJECTS
+SSH_NONROOT = "autogroup:nonroot"
+# nonroot = any principal except root and these stock system accounts.
+# The host AuthorizedPrincipalsFile is the real bound (R5 D4); this is the
+# issuer-side denylist the autogroup can never widen past.
+SSH_PRINCIPAL_DENYLIST = frozenset({
+    "root", "daemon", "bin", "sys", "sync", "shutdown", "halt",
+    "operator", "man", "messagehub", "syslog", "guest", "nobody",
+})
+_SSH_PRINCIPAL_RE = re.compile(r"^[a-z_][a-z0-9._-]{0,31}$")
+
+
+def is_valid_ssh_principal(name: Any) -> bool:
+    """Classic Unix account shape: lowercase, 1-32 chars, safe charset."""
+    return (isinstance(name, str)
+            and bool(_SSH_PRINCIPAL_RE.match(name)))
+
+
+def principal_in_users(users: Sequence[str], principal: str) -> bool:
+    """users = Unix names | root | autogroup:nonroot (R5 §3 users spec)."""
+    for u in users:
+        if u == SSH_NONROOT:
+            if (is_valid_ssh_principal(principal)
+                    and principal not in SSH_PRINCIPAL_DENYLIST):
+                return True
+        elif u == principal:
+            return True
+    return False
+
+
+@dataclass
+class SshRule:
+    """Compiled ssh rule: selector algebra on src/dst, principals, TTL cap."""
+
+    src: List[Selector]
+    dst: List[Selector]
+    users: List[str]
+    max_ttl: int
+    src_path: str
+
+
+_SSH_RULE_KEYS = {"action", "src", "dst", "users", "maxTTL"}
+_SSH_DURATION_RE = re.compile(r"^(\d+)([smh]?)$")
+
+
+def parse_ssh_max_ttl(raw: Any, path: str) -> int:
+    """maxTTL duration: bare seconds or Ns/Nm/Nh; default 15m, ceiling 60m.
+
+    An over-ceiling maxTTL REJECTS the whole file (fail-closed): silently
+    capping an operator's stated 4h to 1h would hide a policy the issuer
+    cannot honour (R5 D6).
+    """
+    if isinstance(raw, bool):
+        raise PolicyRejected(path, "maxTTL must be a duration string or "
+                                   "a whole number of seconds")
+    if isinstance(raw, int):
+        secs = raw
+    elif isinstance(raw, str):
+        m = _SSH_DURATION_RE.match(raw.strip())
+        if not m:
+            raise PolicyRejected(path,
+                                 "maxTTL %r must look like 900, 45s, 15m "
+                                 "or 1h" % raw)
+        secs = int(m.group(1)) * {"": 1, "s": 1, "m": 60, "h": 3600}[m.group(2)]
+    else:
+        raise PolicyRejected(path, "maxTTL must be a duration string or "
+                                   "a whole number of seconds")
+    if not 0 < secs <= SSH_MAX_TTL_CEILING:
+        raise PolicyRejected(path,
+                             "maxTTL %ds out of range: must be > 0 and <= "
+                             "the %d-minute hard ceiling (R5 D6)"
+                             % (secs, SSH_MAX_TTL_CEILING // 60))
+    return secs
+
+
+def compile_ssh_rules(ssh: Sequence[Any], ctx: Dict[str, Any],
+                      defined_tags: Set[str]) -> List[SshRule]:
+    """Validate + compile the ssh block. Raises PolicyRejected on anything
+    it cannot enforce — no parse-but-ignore (that was the pre-R5 bug)."""
+    out: List[SshRule] = []
+    for i, rule in enumerate(ssh):
+        path = "ssh[%d]" % i
+        for key in rule:
+            if key not in _SSH_RULE_KEYS:
+                raise PolicyRejected(path, "unknown ssh rule field %r "
+                                     "(valid: action, src, dst, users, "
+                                     "maxTTL)" % key)
+        action = rule.get("action")
+        if action == "check":
+            # R5 D5: there is no IdP to verify an external identity
+            # assertion against, and silently downgrading check->accept is
+            # a security regression. REFUSE with the typed name.
+            raise PolicyRejected(
+                path + ".action",
+                "check_unavailable: ssh action 'check' needs an external "
+                "identity provider shomescale does not have; use "
+                "action 'accept'")
+        if action != "accept":
+            raise PolicyRejected(path + ".action",
+                                 "unknown action %r (valid: accept; 'check' "
+                                 "is refused: check_unavailable)" % action)
+        src = _validate_selector_lists(rule.get("src"), path + ".src", ctx,
+                                       True, defined_tags)
+        dst = _validate_selector_lists(rule.get("dst"), path + ".dst", ctx,
+                                       True, defined_tags)
+        users = rule.get("users")
+        if not isinstance(users, list) or not users:
+            raise PolicyRejected(path + ".users",
+                                 "must be a non-empty list of Unix "
+                                 "principals")
+        for j, u in enumerate(users):
+            up = "%s.users[%d]" % (path, j)
+            if not isinstance(u, str) or not u:
+                raise PolicyRejected(up, "principal must be a non-empty "
+                                         "string")
+            if u == SSH_NONROOT:
+                continue
+            if ":" in u:
+                raise PolicyRejected(
+                    up, "unsupported ssh principal %r (valid: Unix user "
+                        "names, 'root', '%s')" % (u, SSH_NONROOT))
+            if not is_valid_ssh_principal(u):
+                raise PolicyRejected(up, "%r is not a valid Unix user name"
+                                     % u)
+        max_ttl = parse_ssh_max_ttl(rule.get("maxTTL", SSH_DEFAULT_MAX_TTL),
+                                    path + ".maxTTL")
+        out.append(SshRule(src, dst, list(users), max_ttl, path))
+    return out
+
+
+_SSH_TEST_KEYS = {"src", "dst", "users", "deny"}
+
+
+def run_ssh_tests(engine: "PolicyEngine", tests: List[Any],
+                  dl: Optional[_Deadline] = None) -> None:
+    """sshTests: same fail-closed compile-time contract as tests, run
+    against evaluate_ssh. Any failing assertion rejects the file (S9)."""
+    for i, t in enumerate(tests):
+        if dl:
+            dl.check("sshTests")
+        path = "sshTests[%d]" % i
+        if not isinstance(t, dict):
+            raise PolicyRejected(path, "test must be an object")
+        for key in t:
+            if key not in _SSH_TEST_KEYS:
+                raise PolicyRejected(path, "unknown sshTests field %r "
+                                     "(valid: src, dst, users, deny)" % key)
+        src, dst = t.get("src"), t.get("dst")
+        if not isinstance(src, str) or not src:
+            raise PolicyRejected(path + ".src", "must be a non-empty string")
+        if not isinstance(dst, str) or not dst:
+            raise PolicyRejected(path + ".dst", "must be a non-empty string")
+        users = t.get("users")
+        if (not isinstance(users, list) or not users
+                or not all(isinstance(u, str) and u for u in users)):
+            raise PolicyRejected(path + ".users",
+                                 "must be a non-empty list of principals")
+        deny = t.get("deny", False)
+        if not isinstance(deny, bool):
+            raise PolicyRejected(path + ".deny", "must be a boolean")
+        for u in users:
+            dec = engine.evaluate_ssh(src, dst, u)
+            want = not deny
+            if dec.allowed != want:
+                raise PolicyRejected(
+                    path,
+                    "sshTests: %s -> %s as %r expected %s but policy says "
+                    "%s (%s)" % (src, dst, u,
+                                 "allow" if want else "deny",
+                                 "allow" if dec.allowed else "deny",
+                                 dec.reason))
 
 
 class _Deadline:
@@ -515,6 +697,9 @@ class PolicyEngine:
         self.auto_approvers = copy.deepcopy(doc.get("autoApprovers") or {})
         self.node_attrs = copy.deepcopy(doc.get("nodeAttrs") or [])
         self.ssh = copy.deepcopy(doc.get("ssh") or [])
+        # Compiled SshRule list, set by _validate_and_compile (empty until
+        # the file compiles: no ssh section = no ssh access, deny-by-default).
+        self.ssh_rules: List[SshRule] = []
         self.rules: List[CompiledRule] = []
         for r in doc.get("_compiled_rules") or []:
             self.rules.append(r)
@@ -782,6 +967,58 @@ class PolicyEngine:
         :meth:`filter_peers` visibility.
         """
         return bool(self.check(source_name, dest_name, port, proto))
+
+    # -- R5.1 ssh evaluation -------------------------------------------------
+
+    def evaluate_ssh(self, src_name: Optional[str], dst_name: Optional[str],
+                     principal: str,
+                     want_ttl_s: Optional[int] = None) -> CheckDecision:
+        """ssh-rule gate for certificate issuance (R5.1).
+
+        Additive like grants: ANY accept rule whose src/dst selectors match
+        AND whose users list admits the principal can mint the cert. The
+        effective TTL cap is the largest maxTTL over rules that admit the
+        principal; an EXPLICIT want_ttl_s over the cap is REFUSED, never
+        silently clamped (R5 D6; a defaulted TTL is clamped down instead).
+        Network reachability (the tcp:22 grant) is the second AND-check the
+        caller performs via check() — passing here alone must not mint.
+
+        On allow, ``detail`` carries ``max_ttl=<secs>`` for the caller.
+        """
+        if not src_name or not dst_name:
+            return CheckDecision(False, REFUSAL_ANONYMOUS,
+                                 "anonymous or destination-less ssh request",
+                                 self.policy_hash)
+        src_dev = self._device(str(src_name))
+        dst_dev = self._device(str(dst_name))
+        matched = False
+        cap = 0
+        for rule in self.ssh_rules:
+            if not any(self._selector_matches(s, src_dev, None)
+                       for s in rule.src):
+                continue
+            if not any(self._selector_matches(d, dst_dev, src_dev)
+                       for d in rule.dst):
+                continue
+            matched = True
+            if principal_in_users(rule.users, principal):
+                cap = max(cap, rule.max_ttl)
+        if not matched:
+            return CheckDecision(False, REFUSAL_SSH_NO_RULE,
+                                 "no ssh rule covers %s -> %s"
+                                 % (src_name, dst_name), self.policy_hash)
+        if cap <= 0:
+            return CheckDecision(False, REFUSAL_SSH_PRINCIPAL,
+                                 "a matching ssh rule exists but none of "
+                                 "its users lists admits principal %r"
+                                 % principal, self.policy_hash)
+        if want_ttl_s is not None and int(want_ttl_s) > cap:
+            return CheckDecision(False, REFUSAL_SSH_TTL,
+                                 "requested ttl %ds exceeds the %ds maxTTL "
+                                 "cap of the matching ssh rule(s)"
+                                 % (int(want_ttl_s), cap), self.policy_hash)
+        return CheckDecision(True, REFUSAL_OK, "max_ttl=%d" % cap,
+                             self.policy_hash)
 
     def _pair_visible(self, src_name: str, candidate: Dict[str, Any]) -> bool:
         dst_name = candidate.get("name", "") if isinstance(candidate, dict) else str(candidate)
@@ -1258,6 +1495,9 @@ def _validate_and_compile(dl: _Deadline, doc: Dict[str, Any], raw_text: str,
     engine = PolicyEngine(doc, mode, policy_hash_of(doc), raw_text, comments,
                           devices, source_path)
     engine.rules = rules
+    # R5.1: ssh rules compile (and REFUSE check-mode / over-ceiling maxTTL)
+    # at load time — a file that compiles is a file the issuer can honour.
+    engine.ssh_rules = compile_ssh_rules(ssh, ctx, defined_tags)
 
     # -- tests block -----------------------------------------------------------
     tests = doc.get("tests") or []
@@ -1267,8 +1507,9 @@ def _validate_and_compile(dl: _Deadline, doc: Dict[str, Any], raw_text: str,
         raise PolicyRejected("tests", "too many assertions (> %d)" % MAX_TESTS)
     run_policy_tests(engine, tests, dl)
     if ssh_tests:
-        logger.info("sshTests parsed but not enforced until R5 SSH check-mode "
-                    "lands (%d entries, source=%s)", len(ssh_tests), source_path or "<inline>")
+        # R5.1: sshTests are enforced at compile time, same fail-closed
+        # contract as tests (a failing assertion rejects the whole file).
+        run_ssh_tests(engine, ssh_tests, dl)
     return engine
 
 

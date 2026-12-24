@@ -27,6 +27,7 @@ from urllib.parse import parse_qs, urlparse
 
 import shared
 import shomescale_auth as auth
+import shomescale_audit as audit_mod
 
 logger = logging.getLogger("shomescale-web")
 
@@ -79,6 +80,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 <button class="tab-btn active" data-tab="peers" type="button">Peer List</button>
 <button class="tab-btn" data-tab="graph" type="button">ACL Topology</button>
 <button class="tab-btn" data-tab="acls" type="button">ACL Groups</button>
+<button class="tab-btn" data-tab="audit" type="button">Audit</button>
 </div>
 <div id="tab-peers" class="tab-panel active">
 <table><thead><tr><th>Status</th><th>Name</th><th>UUID</th><th>IP</th><th>Endpoint</th><th>Last Hello</th></tr></thead><tbody id="peerTable"></tbody></table>
@@ -92,6 +94,11 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 </div>
 <div id="tab-acls" class="tab-panel">
 <div id="aclContent"></div>
+</div>
+<div id="tab-audit" class="tab-panel">
+<div id="auditChain" class="chain-note"></div>
+<table><thead><tr><th>Time</th><th>Actor</th><th>Action</th><th>Target</th><th>Details</th></tr></thead><tbody id="auditTable"></tbody></table>
+<div id="auditDiffs"></div>
 </div>
 </div>
 <div class="footer">shomescale &middot; WireGuard Mesh VPN</div>
@@ -150,6 +157,15 @@ tr:hover{background:#1c2128}
 .iso-card{border:1px solid var(--border);border-radius:8px;padding:12px;margin:8px 0;background:var(--card)}
 .iso-row{display:flex;flex-wrap:wrap;align-items:center;gap:12px}
 .iso-side-label{font-size:12px;color:var(--muted);margin-bottom:4px}
+.chain-note{margin:8px 0;padding:10px 14px;border-radius:8px;border:1px solid var(--border);background:var(--card)}
+.chain-ok{color:var(--green)}
+.chain-bad{color:var(--red);font-weight:bold}
+.diff-card{border:1px solid var(--border);border-radius:8px;padding:12px;margin:8px 0;background:var(--card)}
+.diff-pre{font-family:'SF Mono',Consolas,monospace;font-size:.8em;white-space:pre-wrap;word-break:break-all;background:#0d1117;border-radius:6px;padding:10px;margin:6px 0;overflow:auto;max-height:320px}
+.dline-add{color:var(--green)}
+.dline-del{color:var(--red)}
+.dline-hunk{color:var(--gold)}
+.audit-seq{color:var(--muted);font-size:.8em}
 """
 
 # NOTE: this file is served with CSP `script-src 'self'` and must never use
@@ -191,10 +207,50 @@ if(e.allowed){var angle=Math.atan2(y2-f[1],x2-f[0]);var ax1=x2-8*Math.cos(angle-
 for(var i2=0;i2<n;i2++){var p=nodes[i2];var k=p._k;var x=pos[k][0],y=pos[k][1];var col=p.online?'#58a6ff':'#484f58';var circ=document.createElementNS(ns,'circle');circ.setAttribute('cx',x);circ.setAttribute('cy',y);circ.setAttribute('r',24);circ.setAttribute('fill',col);circ.setAttribute('stroke',p.online?'#1f6feb':'#30363d');circ.setAttribute('stroke-width','2');svg.appendChild(circ);
 var txt=document.createElementNS(ns,'text');txt.setAttribute('x',x);txt.setAttribute('y',y+4);txt.setAttribute('text-anchor','middle');txt.setAttribute('fill','#e6edf3');txt.setAttribute('font-size','9');txt.setAttribute('font-family','SF Mono,Consolas,monospace');txt.textContent=String(p.name||'').replace(/-wg$/,'').replace('pi-cluster','pi-');svg.appendChild(txt)}
 var info=document.createElementNS(ns,'text');info.setAttribute('x',cx);info.setAttribute('y',H-10);info.setAttribute('text-anchor','middle');info.setAttribute('fill','#8b949e');info.setAttribute('font-size','11');var al=edges.filter(function(ed){return ed.allowed}).length;var bl=edges.filter(function(ed){return !ed.allowed}).length;info.textContent='Edges: '+al+' allowed, '+bl+' blocked (symmetric)';svg.appendChild(info)}
+function auditLineCls(t){if(t.charAt(0)==='+')return'dline-add';if(t.charAt(0)==='-')return'dline-del';if(t.charAt(0)==='@')return'dline-hunk';return''}
+function addAuditRow(tb,ev){var tr=document.createElement('tr');
+tr.appendChild(el('td','mono-xs',String(ev.ts||'').replace('T',' ').substring(0,19)));
+var actor=ev.actor||{};tr.appendChild(el('td','mono-xs',(actor.type||'?')+' / '+String(actor.id||'').substring(0,12)));
+tr.appendChild(el('td',null,ev.action));
+var tgt=ev.target||{};tr.appendChild(el('td','mono-xs',(tgt.type||'?')+' / '+String(tgt.id||'').substring(0,12)));
+var det='';var d=ev.details;if(d&&typeof d==='object'){det=JSON.stringify(d)}else if(typeof d==='string'){det=d}
+if(ev.policy_version!==null&&ev.policy_version!==undefined)det=(det?det+' ':'')+'pv'+ev.policy_version;
+tr.appendChild(el('td','mono-xs',det));
+tb.appendChild(tr)}
+function renderDiffCard(ev,container){if(!ev||!ev.diff)return;
+var card=el('div','diff-card');
+card.appendChild(el('div','acl-rule-header','Policy diff — event '+(ev.seq||'')+' (verbatim before/after)'));
+var before=String(ev.diff.before||''),after=String(ev.diff.after||'');
+var bl=before.split('\n'),al=after.split('\n');
+card.appendChild(el('div','iso-side-label','BEFORE'));
+var preB=el('pre','diff-pre');container2=card;
+for(var i=0;i<bl.length;i++){var gone=i>=al.length||bl[i]!==al[i];var span=el('span',gone?'dline-del':'',bl[i]+'\n');preB.appendChild(span)}
+card.appendChild(preB);
+card.appendChild(el('div','iso-side-label','AFTER'));
+var preA=el('pre','diff-pre');
+for(var j=0;j<al.length;j++){var added=j>=bl.length||al[j]!==bl[j];var span2=el('span',added?'dline-add':'',al[j]+'\n');preA.appendChild(span2)}
+card.appendChild(preA);
+container.appendChild(card)}
+async function refreshAudit(){var chain=document.getElementById('auditChain');
+try{var vr=await fetch('/api/audit/verify',{credentials:'same-origin'});
+if(vr.status===404){chain.textContent='Audit log not available on this server';return}
+var vd=await vr.json();chain.textContent='';
+if(vd.ok){chain.appendChild(el('span','chain-ok','Audit chain VERIFIED — '+vd.head_seq+' events, head '+String(vd.head_hash||'').substring(0,12)+'\\u2026'))}
+else{chain.appendChild(el('span','chain-bad','AUDIT CHAIN BROKEN — '+(vd.problems||[]).join('; ')))}
+var ar=await fetch('/api/audit?limit=200',{credentials:'same-origin'});var ad=await ar.json();
+var tb=document.getElementById('auditTable');tb.textContent='';
+var evs=ad.events||[];
+for(var i=evs.length-1;i>=0;i--){addAuditRow(tb,evs[i])}
+if(!evs.length)tb.appendChild(el('tr')).appendChild(el('td','muted','No configuration changes recorded yet'));
+var diffs=document.getElementById('auditDiffs');diffs.textContent='';
+var shown=0;
+for(var k=evs.length-1;k>=0&&shown<10;k--){if(evs[k].diff){renderDiffCard(evs[k],diffs);shown++}}
+}catch(e){chain.textContent='Audit fetch failed'}}
 async function refresh(){try{var sr=await fetch('/api/status',{credentials:'same-origin'}),sd=await sr.json();var tr=await fetch('/api/topology',{credentials:'same-origin'}),td=await tr.json();document.getElementById('loading').classList.add('hidden');document.getElementById('content').classList.remove('hidden');document.getElementById('totalPeers').textContent=sd.total_peers;document.getElementById('onlinePeers').textContent=sd.online;document.getElementById('offlinePeers').textContent=sd.offline;document.getElementById('uptime').textContent=fmtU(sd.uptime);var rules=td.rules||{};document.getElementById('ruleCount').textContent=pluralN((rules.isolations||[]).length,'isolation');
 var tb=document.getElementById('peerTable');tb.textContent='';for(var p of sd.peers)addPeerRow(tb,p);
 drawGraph(td,document.getElementById('graphSvg'));
 renderAcls(td.rules,document.getElementById('aclContent'));
+refreshAudit();
 }catch(e){console.error('refresh failed',e);document.getElementById('loading').textContent='Connection lost. Retrying...'}}
 document.addEventListener('DOMContentLoaded',function(){document.querySelectorAll('.tab-btn').forEach(function(b){b.addEventListener('click',function(){showTab(b.getAttribute('data-tab'))})});refresh();setInterval(refresh,3000)});
 """
@@ -251,6 +307,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
     store = None
     token = None          # None => auth disabled (loopback-only deployments)
     login_limiter = None  # AuthRateLimiter for /login (set by make_server)
+    audit = None          # shomescale_audit.AuditLog or None (R2.7)
     server_version = "shomescale"
 
     # -- plumbing ----------------------------------------------------------
@@ -322,6 +379,10 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self._send_json(200, self.store.get_status())
         elif path == "/api/topology":
             self._send_json(200, self.store.get_topology())
+        elif path == "/api/audit":
+            self._handle_audit_events(parse_qs(parsed.query))
+        elif path == "/api/audit/verify":
+            self._handle_audit_verify()
         elif path == "/":
             self._send_html(200, DASHBOARD_HTML)
         elif path == "/app.js":
@@ -333,6 +394,44 @@ class DashboardHandler(BaseHTTPRequestHandler):
 
     def do_HEAD(self):
         self.do_GET()
+
+    # -- audit (R2.7, READ-ONLY) -------------------------------------------
+    # No mutation endpoints, ever: the audit surface is GET-only by
+    # construction (there is no do_POST on this handler), and the event
+    # bytes are served verbatim from the verified chain.
+
+    def _handle_audit_events(self, query):
+        if self.audit is None:
+            self._send_json(404, {"error": "audit log not available"})
+            return
+        try:
+            limit = int((query.get("limit") or ["200"])[0])
+        except ValueError:
+            limit = 200
+        limit = max(1, min(limit, 1000))
+        action = (query.get("action") or [None])[0]
+        since = audit_mod.resolve_time((query.get("since") or [None])[0])
+        until = audit_mod.resolve_time((query.get("until") or [None])[0])
+        events = []
+        for ev in self.audit.iter_events():
+            if action and ev.get("action") != action:
+                continue
+            try:
+                ts = audit_mod.iso_to_epoch(ev.get("ts", ""))
+            except audit_mod.AuditError:
+                ts = None
+            if ts is not None and ((since is not None and ts < since)
+                                   or (until is not None and ts > until)):
+                continue
+            events.append(ev)
+        self._send_json(200, {"events": events[-limit:], "total": len(events)})
+
+    def _handle_audit_verify(self):
+        if self.audit is None:
+            self._send_json(404, {"error": "audit log not available"})
+            return
+        res = self.audit.verify()
+        self._send_json(200, res.to_dict())
 
     def _handle_login(self, query):
         """Exchange the dashboard token for an HttpOnly session cookie.
@@ -387,7 +486,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
 # ---------------------------------------------------------------------------
 
 def make_server(store, port=shared.DEFAULT_WEB_PORT, host=DEFAULT_WEB_HOST,
-                allow_public=False, token=None):
+                allow_public=False, token=None, audit=None):
     """Build (but do not run) the dashboard HTTPServer.
 
     Raises ValueError for insecure configurations:
@@ -407,7 +506,7 @@ def make_server(store, port=shared.DEFAULT_WEB_PORT, host=DEFAULT_WEB_HOST,
             )
 
     handler = type("BoundDashboardHandler", (DashboardHandler,),
-                   {"store": store, "token": token,
+                   {"store": store, "token": token, "audit": audit,
                     "login_limiter": auth.AuthRateLimiter(
                         LOGIN_MAX_FAILS, LOGIN_WINDOW_SECONDS)})
     srv = ThreadingHTTPServer((host, port), handler)
@@ -425,11 +524,11 @@ def make_server(store, port=shared.DEFAULT_WEB_PORT, host=DEFAULT_WEB_HOST,
 
 
 def run_web_server(store, port=shared.DEFAULT_WEB_PORT, host=DEFAULT_WEB_HOST,
-                   allow_public=False, token=None):
+                   allow_public=False, token=None, audit=None):
     if token is None:
         token = os.environ.get(TOKEN_ENV_VAR) or None
     srv = make_server(store, port=port, host=host,
-                      allow_public=allow_public, token=token)
+                      allow_public=allow_public, token=token, audit=audit)
     try:
         srv.serve_forever()
     finally:

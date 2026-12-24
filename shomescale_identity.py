@@ -548,6 +548,15 @@ class DeviceEngine:
             rec = self.records.get(device_id)
             return dict(rec) if rec else None
 
+    def all_records(self):
+        """All signed device records (public material only).
+
+        R2.8 Serve: the coordinator serves these to edge proxies via
+        get_policy so the policy compiler can resolve tag/device subjects.
+        """
+        with self.lock:
+            return [dict(rec) for rec in self.records.values()]
+
     def get_by_uid(self, uid):
         with self.lock:
             did = self._by_uid.get(uid)

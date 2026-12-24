@@ -35,15 +35,24 @@ PEER_ONLY = ("hello", "get_peers", "get_keys", "report_path", "logout")
 # payload beyond a bare uuid, and the relayless harness store answers
 # not_supported), so they ride the denial sweeps + gate enumeration but
 # NOT the bare-payload positive control.
+# R2.8: get_ca/get_policy/ca_issue are likewise peer-gated with extra
+# payload needs (CA/auth context), so they join the denial sweeps +
+# enumeration only.
+# R5.1: sshcert/get_krl are likewise peer-gated with extra payload/context
+# needs (CA + policy + signed sshcert message), so they join the denial
+# sweeps + enumeration only.
 PEER_GATED = PEER_ONLY + ("rotate", "lock_aum_publish", "lock_aum_since",
-                          "nodekey_sig_publish")
+                          "nodekey_sig_publish", "get_ca", "get_policy",
+                          "ca_issue", "sshcert", "get_krl")
 ADMIN_ONLY = ("rotate_keys", "reload_acls", "get_status", "revoke", "unrevoke",
               "approve_route", "revoke_route", "list_routes",
               # R2.4 enrollment plane (all gated by enroll:manage)
               "keys_create", "keys_list", "keys_revoke",
               "approve", "unapprove", "pending_list", "set_approval",
               # R2.5 lifecycle admin actions (both gated keys:rotate)
-              "extend_key", "set_expiry")
+              "extend_key", "set_expiry",
+              # R5.1 SSH cert revocation (gated keys:revoke)
+              "ssh_revoke")
 ALL_PRIVILEGED = PEER_GATED + ADMIN_ONLY
 
 

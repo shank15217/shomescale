@@ -396,7 +396,7 @@ def _run_daemon(config, config_file, server_host=None, server_port=None):
     active_host, active_port = _server()
     setup_dns(active_host, server_dns_port=53)
 
-    # Fetch current keypair state from the server (handles rotation
+    # Reconcile our key generation with the server (handles rotation
     # recovery). v2 peers drive their own client-side rotation; legacy
     # escrowed peers fetch the server-minted keypair.
     # A PeerRevokedError here is fatal-by-design: it propagates.
@@ -538,6 +538,32 @@ def _run_daemon(config, config_file, server_host=None, server_port=None):
         if key not in lock_warned:
             lock_warned.add(key)
             logger.warning(msg, *args)
+    # --- R2.8 Serve: TLS material lifecycle + publisher -----------------
+    # CA pin (TOFU) at daemon start; node-cert renewal at 2/3 lifetime on
+    # the peer-check interval; live listeners reconciled against serve.json
+    # every loop tick. Bind address comes STRICTLY from the netmap-issued
+    # tailnet IP (config['internal_ip']) — never from an operator flag.
+    import shomescale_serve as serve
+    serve_mgr = None
+    try:
+        fp = serve.fetch_ca(state_dir, server_host, server_port, peer_auth)
+        if fp:
+            logger.info("Serve: CA pinned sha256:%s…", fp[:12])
+    except Exception as e:
+        logger.error("Serve: CA fetch failed: %s", e)
+    try:
+        def _gate_factory(spec, _auth=peer_auth, _host=server_host,
+                          _port=server_port, _name=config["name"]):
+            provider = serve.make_coordinator_policy_provider(
+                _host, _port, _auth)
+            return serve.PolicyGate(_name, provider)
+        serve_mgr = serve.ServeManager(
+            state_dir, lambda: config["internal_ip"], _gate_factory)
+        if serve.load_serve_config(state_dir)["services"]:
+            serve_mgr.tick()
+    except Exception as e:
+        logger.error("Serve manager init failed: %s", e)
+        serve_mgr = None
 
     while not _stop_requested:
         active_host, active_port = _server()
@@ -585,6 +611,25 @@ def _run_daemon(config, config_file, server_host=None, server_port=None):
 
             failover.mark_success(response)  # keeps epoch bookkeeping warm
             consecutive_failures = 0
+
+            # R2.8 Serve: listeners follow serve.json every tick (cheap
+            # content hash; per-service errors are retried here).
+            if serve_mgr is not None:
+                try:
+                    serve_mgr.tick()
+                except Exception as e:
+                    logger.error("Serve tick failed: %s", e)
+
+            # R2.8 Serve: renew the node cert at 2/3 lifetime. Independent
+            # of serve.json: renew whenever a cert exists, so a cert stays
+            # valid even if services come and go.
+            try:
+                if serve.renew_node_cert_if_needed(
+                        state_dir, active_host, active_port, peer_auth):
+                    logger.info("Serve: node TLS cert renewed (2/3 "
+                                "lifetime reached)")
+            except Exception as e:
+                logger.warning("Serve cert renewal failed: %s", e)
 
             now = time.time()
             if now - last_peer_check > shared.PEER_CHECK_INTERVAL:
@@ -854,6 +899,12 @@ def _run_daemon(config, config_file, server_host=None, server_port=None):
 
         time.sleep(shared.HEARTBEAT_INTERVAL)
 
+    if serve_mgr is not None:
+        try:
+            serve_mgr.stop_all()
+            logger.info("Serve: listeners stopped.")
+        except Exception as e:
+            logger.error("Serve shutdown failed: %s", e)
     logger.info("Daemon loop exited.")
 
 def stop(config_file):
