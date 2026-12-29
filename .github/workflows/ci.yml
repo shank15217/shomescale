@@ -28,7 +28,10 @@ jobs:
         run: sudo apt-get update -qq && sudo apt-get install -y -qq wireguard-tools
       - name: Run test suite
         # Tests bind ephemeral ports only (port=0); no wireguard kernel module
-        # or root required.
+        # or root required. NOTE: the L2 netns rows (tests/test_netns_*.py)
+        # require root + SHOMESCALE_NETNS_TESTS=1 on the lab host and
+        # silently SKIP here — see docs/R62-MERGE-RUNBOOK.md; they are a
+        # mandatory merge leg, CI green alone is not enough.
         run: uv run pytest tests/ -q
 
   lint:
