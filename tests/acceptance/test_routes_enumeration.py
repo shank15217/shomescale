@@ -57,6 +57,12 @@ ALLOWLIST = {
         "quoted python script executed by the QA-H lab harness via "
         "'ip netns exec qah-mid' (mid-router UDP splice, S4b ladder tests); "
         "never a host listener; added by S4b E2 (t_81f436ac)",
+    "client_punch.py": "D8 hole-punch sender: bind(('', 0)) is the spray's "
+        "ONE UDP socket on an EPHEMERAL port (port 0, OS-assigned) — every "
+        "probe must leave the same source tuple to open the NAT mapping and "
+        "inbound reflections land on it; it is an outbound-punching socket, "
+        "not a service listener, and accepts nothing unauthenticated "
+        "(D8a t_4a2f3c2a)",
     "test_netns_s4b_ladder.py": "bind() appears inside quoted python splice "
         "scripts executed INSIDE the qah-* netns testbed (never a host "
         "listener); added by S4b E2 (t_81f436ac), same pattern as "
