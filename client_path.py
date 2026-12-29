@@ -356,6 +356,8 @@ class _PeerTrack:
         self.cooldown = cooldown
         self.next_attempt = None    # when the rung above may next be tried
         self.was_upward = False     # current aim is an unconfirmed promotion
+        self.upward_since = None    # when the current aim first failed to
+                                    # earn evidence on ITS OWN endpoint
         self.established_since = None
         self.assumed = self.state != BLOCKED   # start rung believed, not seen
         self.last_evidence = {"tier": self.state, "assumed": self.assumed}
@@ -408,7 +410,8 @@ class PathManager:
                  wall=time.time, probe_interval=PROBE_INTERVAL,
                  demote_after=DEMOTE_AFTER, promote_hold=PROMOTE_HOLD,
                  handshake_max_age=HANDSHAKE_MAX_AGE, cooldown=COOLDOWN,
-                 cooldown_cap=COOLDOWN_CAP, spray=None):
+                 cooldown_cap=COOLDOWN_CAP, spray=None,
+                 upward_probe_hold=None):
         self.iface = interface
         self.runner = runner or default_runner
         self.clock = clock
@@ -419,6 +422,12 @@ class PathManager:
         self.handshake_max_age = handshake_max_age
         self.cooldown0 = cooldown
         self.cooldown_cap = cooldown_cap
+        # D8b1: how long an upward aim may look healthy ONLY over another
+        # endpoint before it collapses (see _probe's aim-evidence gate).
+        self.upward_probe_hold = (upward_probe_hold if upward_probe_hold
+                                  is not None else
+                                  max(3.0 * probe_interval,
+                                      2.0 * promote_hold))
         # D8b: bounded birthday-spray config (spray_config() output) or None.
         # None = feature off => the ladder behaves exactly as pre-D8b. An
         # already-clamped config (has "budget") is taken as-is; anything
@@ -671,6 +680,37 @@ class PathManager:
         # only with a confirmed handshake + PROMOTE_HOLD of increasing
         # transfer measured on the *aimed* endpoint
         if tr.aim != tr.state:
+            # D8b1: the evidence must belong to the AIMED endpoint. While a
+            # WAN aim is dead, the settled relay path can keep answering
+            # (the splice forwards to the stale tuple), so a globally fresh
+            # handshake + growing rx would promote a rung that carries
+            # nothing. Require the endpoint we actually hear the peer on to
+            # be on the aimed host; until then the hold never accumulates,
+            # and an aim that never earns its own evidence collapses like a
+            # dead probe so the next attempt can re-aim / re-spray.
+            aim_ep = tr.endpoint()
+            seen = endpoints.get(pk)
+            aim_host = aim_ep.rsplit(":", 1)[0] if aim_ep else None
+            seen_host = seen.rsplit(":", 1)[0] if seen else None
+            if aim_host is not None and seen_host is not None \
+                    and aim_host != seen_host:
+                tr.promote_clock = None
+                if tr.upward_since is None:
+                    tr.upward_since = now
+                if now - tr.upward_since >= self.upward_probe_hold:
+                    tr.was_upward = False
+                    tr.cooldown = min(tr.cooldown * 2, self.cooldown_cap)
+                    tr.aim = tr.state
+                    tr.next_attempt = now + tr.cooldown
+                    tr.punch_endpoint = None
+                    tr.spray_state = None
+                    tr.upward_since = None
+                    out.append(self._retry_failed(tr, evidence))
+                    logger.info("path %s: aim %s never earned endpoint "
+                                "evidence, collapsing to %s",
+                                tr.ctx.get("name"), aim_ep, tr.state)
+                return out
+            tr.upward_since = None
             if healthy and tr.promote_clock is not None and \
                     now - tr.promote_clock >= self.promote_hold:
                 frm = tr.state
