@@ -49,7 +49,7 @@ import pytest
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-from client_path import DERP_RELAY, PathManager  # noqa: E402
+from client_path import DERP_RELAY  # noqa: E402
 import client_path  # noqa: E402
 from test_nat_path import (PUB, REL_EP, WAN_EP, Clock, FakeWG,  # noqa: E402
                            ctx, drive, mgr)
