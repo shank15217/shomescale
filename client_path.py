@@ -76,7 +76,9 @@ conservative by design.
 """
 
 import logging
+import math
 import os
+import random
 import signal
 import subprocess
 import sys
@@ -85,6 +87,138 @@ import time
 import weakref
 
 logger = logging.getLogger("shomescale-path")
+
+# ---------------------------------------------------------------------------
+# D8 — birthday-attack port spraying: candidate-port seam (pure, seedable)
+# ---------------------------------------------------------------------------
+#
+# When both peers sit behind EIM NATs whose mapped port *varies* (an
+# EIM-with-variance allocator), aiming a hole-punch at exactly ONE observed
+# endpoint succeeds only if the mapping has not moved. Tailscale's answer is
+# the birthday spray: each side probes a bounded candidate set of ports and
+# the collision probability of two independent k-subsamples of an n-port
+# space is 1 - prod(1 - k/(n - i)) ~= 1 - exp(-k^2/n) — the sqrt-law that
+# makes a few hundred probes enough to cover a 16384-port space.
+#
+# ``candidate_ports`` is the pure decision half of that seam: given the one
+# endpoint the control plane observed, it returns a deterministic, seeded,
+# capped candidate PORT set. The sender half is ``client_punch.Puncher``;
+# ladder wiring (when to spray) is D8b.
+
+#: Ephemeral/allocated range the spray samples: 49152..65535 inclusive.
+SPRAY_PORT_BASE = 49152
+SPRAY_PORT_SPACE = 2 ** 16 - SPRAY_PORT_BASE      # 16384
+
+#: Hard per-attempt packet cap (AC2: spray budget is BOUNDED).
+SPRAY_PACKET_CAP = 512
+
+#: Default birthday target hit probability for the per-side budget.
+SPRAY_TARGET = 0.9
+
+
+def birthday_budget(space, target):
+    """Per-side probe count so two independent sprays collide w.p. >= target.
+
+    Birthday collision of two k-subsets of an n-space: P ~= 1 - exp(-k^2/n),
+    so k >= sqrt(n * -ln(1 - target)).  ``target`` is a probability in
+    [0, 1); 0 asks for zero probes. Monotone in both arguments; sqrt-law,
+    not linear — covering half the space costs ~sqrt(n/2), not n/2 probes.
+    """
+    space = int(space)
+    if space < 1:
+        raise ValueError("port space must be >= 1")
+    if not 0.0 <= float(target) < 1.0:
+        raise ValueError("target must be a probability in [0, 1)")
+    if target == 0.0:
+        return 0
+    return int(math.ceil(math.sqrt(space * -math.log1p(-float(target)))))
+
+
+def _observed_port(observed):
+    """Extract the port from an int, ``host:port`` or ``[v6]:port`` value."""
+    if isinstance(observed, bool):
+        raise ValueError("observed port must be an int or host:port string")
+    if isinstance(observed, int):
+        port = observed
+    elif isinstance(observed, str):
+        tail = observed.rsplit(":", 1)[-1]
+        try:
+            port = int(tail)
+        except ValueError:
+            raise ValueError("observed endpoint has no port: %r" % observed) from None
+    else:
+        raise ValueError("observed endpoint must be int or str, got %s"
+                         % type(observed).__name__)
+    if not 1 <= port <= 65535:
+        raise ValueError("observed port out of range: %r" % observed)
+    return port
+
+
+def candidate_ports(observed, *, space=SPRAY_PORT_SPACE, budget, rng_seed,
+                    cap=SPRAY_PACKET_CAP, base=SPRAY_PORT_BASE):
+    """Deterministic birthday-spray candidate PORTS for one observed port.
+
+    Returns a list of ports to probe: ``observed`` first (wire-compat — with
+    no variance the list degrades to exactly what hole-punch aims at today),
+    then a seeded uniform sample without replacement from the ``space``-port
+    allocation range ``[base, base + space - 1]``.
+
+    ``budget`` is either a float probability in (0, 1) — the birthday hit
+    target, converted via :func:`birthday_budget` — or an explicit probe
+    count >= 1. The resolved count is capped by ``cap`` (AC2) and by the
+    sampleable population, so the result is always bounded and distinct.
+
+    Same ``rng_seed`` (CPython's seeded MT19937) yields the same list on
+    every run and every platform: the spray is reproducible for tests and
+    diagnostics.
+    """
+    port = _observed_port(observed)
+    space = int(space)
+    if space < 1 or base < 1 or base + space - 1 > 65535:
+        raise ValueError("invalid spray space %d..%d" % (base, base + space - 1))
+    if isinstance(budget, float):
+        if budget < 0.0:
+            raise ValueError("budget probability must be > 0")
+        count = birthday_budget(space, budget) if budget < 1.0 else int(budget)
+    else:
+        count = int(budget)
+    if count < 1:
+        raise ValueError("spray budget must yield at least one probe")
+    population = [p for p in range(base, base + space) if p != port]
+    count = min(count, cap, len(population) + 1)     # observed pins one slot
+    rng = random.Random(rng_seed)
+    return [port] + rng.sample(population, count - 1)
+
+
+#: D8b defaults for the operator-facing ``port_spray`` feature block.
+SPRAY_DEFAULT_BUDGET = 128
+SPRAY_DEFAULT_RATE = 10.0
+#: Hard clamps: the ladder-owned spray config is BOUNDED no matter what the
+#: features.json says (AC2 — a typo cannot turn the node into a port scanner).
+SPRAY_RATE_MIN, SPRAY_RATE_MAX = 0.5, 20.0
+SPRAY_PEERS_MIN, SPRAY_PEERS_MAX = 1, 16
+
+
+def spray_config(raw):
+    """Clamp a ``port_spray`` feature block to bounded values, or None.
+
+    Accepts the raw features dict; returns None unless the block is present
+    AND ``enabled`` is true. Everything else is a bound, not a preference:
+    budget is hard-capped at :data:`SPRAY_PACKET_CAP`, pacing at
+    :data:`SPRAY_RATE_MAX` packets/s, and concurrency at
+    :data:`SPRAY_PEERS_MAX` peers.
+    """
+    if not isinstance(raw, dict) or not raw.get("enabled"):
+        return None
+    try:
+        budget = int(raw.get("budget", SPRAY_DEFAULT_BUDGET))
+        rate = float(raw.get("rate_pps", SPRAY_DEFAULT_RATE))
+        peers = int(raw.get("max_peers", 8))
+    except (TypeError, ValueError):
+        budget, rate, peers = SPRAY_DEFAULT_BUDGET, SPRAY_DEFAULT_RATE, 8
+    return {"budget": max(1, min(budget, SPRAY_PACKET_CAP)),
+            "rate": max(SPRAY_RATE_MIN, min(rate, SPRAY_RATE_MAX)),
+            "max_peers": max(SPRAY_PEERS_MIN, min(peers, SPRAY_PEERS_MAX))}
 
 # ---------------------------------------------------------------------------
 # Ladder states (R1 D1). Values are the state names themselves: they are
@@ -327,13 +461,25 @@ class _PeerTrack:
         self.cooldown = cooldown
         self.next_attempt = None    # when the rung above may next be tried
         self.was_upward = False     # current aim is an unconfirmed promotion
+        self.upward_since = None    # when the current aim first failed to
+                                    # earn evidence on ITS OWN endpoint
         self.established_since = None
         self.assumed = self.state != BLOCKED   # start rung believed, not seen
         self.last_evidence = {"tier": self.state, "assumed": self.assumed}
         self.last_transition = None
         self.transitions = []
+        # D8b spray state (pure bookkeeping; the sender lives in
+        # client_punch). None | "due" | "running" | "done"; punch_endpoint
+        # is the PONG-confirmed endpoint the DIRECT_WAN aim retargets to.
+        # It is ONLY an aim — a handshake on it is still the sole promotion
+        # evidence, so a spray can never fake a direct claim.
+        self.spray_state = None
+        self.punch_endpoint = None
+        self.spray_packets = None
 
     def endpoint(self):
+        if self.aim == DIRECT_WAN and self.punch_endpoint:
+            return self.punch_endpoint
         return self.ctx.get(self.aim) if self.aim in self.ladder else None
 
 
@@ -369,7 +515,8 @@ class PathManager:
                  wall=time.time, probe_interval=PROBE_INTERVAL,
                  demote_after=DEMOTE_AFTER, promote_hold=PROMOTE_HOLD,
                  handshake_max_age=HANDSHAKE_MAX_AGE, cooldown=COOLDOWN,
-                 cooldown_cap=COOLDOWN_CAP):
+                 cooldown_cap=COOLDOWN_CAP, spray=None,
+                 upward_probe_hold=None):
         self.iface = interface
         self.runner = runner or default_runner
         self.clock = clock
@@ -380,6 +527,24 @@ class PathManager:
         self.handshake_max_age = handshake_max_age
         self.cooldown0 = cooldown
         self.cooldown_cap = cooldown_cap
+        # D8b1: how long an upward aim may look healthy ONLY over another
+        # endpoint before it collapses (see _probe's aim-evidence gate).
+        self.upward_probe_hold = (upward_probe_hold if upward_probe_hold
+                                  is not None else
+                                  max(3.0 * probe_interval,
+                                      2.0 * promote_hold))
+        # D8b: bounded birthday-spray config (spray_config() output) or None.
+        # None = feature off => the ladder behaves exactly as pre-D8b. An
+        # already-clamped config (has "budget") is taken as-is; anything
+        # else goes through spray_config() so the bounds are enforced once,
+        # at the single point the ladder reads them.
+        if spray is None or spray is False:
+            self.spray = None
+        elif isinstance(spray, dict) and "enabled" not in spray \
+                and "budget" in spray:
+            self.spray = spray          # already clamped by spray_config()
+        else:
+            self.spray = spray_config(spray)
         self._tracks = {}
         self._last_tick = None
 
@@ -434,11 +599,20 @@ class PathManager:
             rel_b = None
             if relay_b:
                 rel_b = relay_b.get(p.get("pubkey"))
+            # D8a spray seam: the control plane MAY publish a candidate
+            # endpoint set (sized by the mapping-variance observation of
+            # the S4c diagnostics module). When the field is absent
+            # (older control plane, stable mapping) the set degrades to
+            # exactly [observed_endpoint] — wire-compat.
+            cands = p.get("observed_candidates") or None
+            if cands is None and p.get("observed_endpoint"):
+                cands = [p["observed_endpoint"]]
             ctx = {
                 "name": p.get("name"), "pubkey": p.get("pubkey"),
                 LAN_DIRECT: lan, OBSERVED_DIRECT: wan,
                 PEER_RELAY: relay, RELAY_UDP: rel_b,
                 RELAY_TLS: p.get("endpoint"),
+                "observed_candidates": cands,
             }
             ctxs.append(ctx)
         return ctxs
@@ -490,6 +664,12 @@ class PathManager:
             worse = _rung_below(ladder, tr.aim)
             tr.aim = worse if worse else ladder[-1]
             tr.was_upward = False
+        if tr.aim != DIRECT_WAN or DIRECT_WAN not in ladder:
+            # D8b: a punch override belongs to exactly one DIRECT_WAN
+            # attempt; a ladder-shape change invalidates it immediately.
+            tr.punch_endpoint = None
+            if tr.aim != DIRECT_WAN:
+                tr.spray_state = None
         if tr.state not in ladder:
             worse = _rung_below(ladder, tr.state)
             frm = tr.state
@@ -599,6 +779,10 @@ class PathManager:
                 tr.cooldown = min(tr.cooldown * 2, self.cooldown_cap)
                 tr.aim = tr.state
                 tr.next_attempt = now + tr.cooldown
+                # D8b: the punch attempt collapsed — drop its aim override
+                # and let the NEXT promotion attempt re-spray fresh.
+                tr.punch_endpoint = None
+                tr.spray_state = None
                 out.append(self._retry_failed(tr, evidence))
                 return out
             worse = _rung_below(tr.ladder, tr.state)
@@ -606,6 +790,8 @@ class PathManager:
                 frm = tr.state
                 tr.state = tr.aim = worse
                 tr.next_attempt = now + tr.cooldown
+                tr.punch_endpoint = None
+                tr.spray_state = None
                 out.append(self._emit(tr, frm, worse, "demote", evidence))
                 logger.info("path %s: %s -> %s (%s)",
                             tr.ctx.get("name"), frm, worse, evidence)
@@ -615,6 +801,8 @@ class PathManager:
                 frm = tr.state
                 tr.state = BLOCKED
                 tr.next_attempt = now + tr.cooldown
+                tr.punch_endpoint = None
+                tr.spray_state = None
                 out.append(self._emit(tr, frm, BLOCKED, "exhausted", evidence))
                 logger.info("path %s: %s -> BLOCKED (%s)",
                             tr.ctx.get("name"), frm, evidence)
@@ -624,6 +812,37 @@ class PathManager:
         # only with a confirmed handshake + PROMOTE_HOLD of increasing
         # transfer measured on the *aimed* endpoint
         if tr.aim != tr.state:
+            # D8b1: the evidence must belong to the AIMED endpoint. While a
+            # WAN aim is dead, the settled relay path can keep answering
+            # (the splice forwards to the stale tuple), so a globally fresh
+            # handshake + growing rx would promote a rung that carries
+            # nothing. Require the endpoint we actually hear the peer on to
+            # be on the aimed host; until then the hold never accumulates,
+            # and an aim that never earns its own evidence collapses like a
+            # dead probe so the next attempt can re-aim / re-spray.
+            aim_ep = tr.endpoint()
+            seen = endpoints.get(pk)
+            aim_host = aim_ep.rsplit(":", 1)[0] if aim_ep else None
+            seen_host = seen.rsplit(":", 1)[0] if seen else None
+            if aim_host is not None and seen_host is not None \
+                    and aim_host != seen_host:
+                tr.promote_clock = None
+                if tr.upward_since is None:
+                    tr.upward_since = now
+                if now - tr.upward_since >= self.upward_probe_hold:
+                    tr.was_upward = False
+                    tr.cooldown = min(tr.cooldown * 2, self.cooldown_cap)
+                    tr.aim = tr.state
+                    tr.next_attempt = now + tr.cooldown
+                    tr.punch_endpoint = None
+                    tr.spray_state = None
+                    tr.upward_since = None
+                    out.append(self._retry_failed(tr, evidence))
+                    logger.info("path %s: aim %s never earned endpoint "
+                                "evidence, collapsing to %s",
+                                tr.ctx.get("name"), aim_ep, tr.state)
+                return out
+            tr.upward_since = None
             if healthy and tr.promote_clock is not None and \
                     now - tr.promote_clock >= self.promote_hold:
                 frm = tr.state
@@ -646,6 +865,15 @@ class PathManager:
                 tr.was_upward = True
                 tr.promote_clock = None    # hold accumulates only on new aim
                 tr.next_attempt = now + 3 * self.probe_interval
+                # D8b: the DIRECT_WAN attempt is exactly where a single
+                # aimed hole-punch misses under a varying mapping — mark it
+                # spray-due. The sender (client_punch.SprayRunner) claims
+                # the request, bounds its own budget, and reports back
+                # through punch_hit()/spray_finished(); the ladder only ever
+                # promotes on WireGuard handshake evidence.
+                if above == DIRECT_WAN and self.spray and \
+                        tr.ctx.get("observed_candidates"):
+                    tr.spray_state = "due"
                 logger.info("path %s: promotion attempt %s -> %s "
                             "(cooldown %ds)", tr.ctx.get("name"), tr.state,
                             above, int(tr.cooldown))
@@ -675,6 +903,103 @@ class PathManager:
                 out[tr.ctx.get("name")] = ep
         return out
 
+    def observed_candidates(self):
+        """{peer_name: [endpoint, ...]} spray candidates per peer (D8a seam).
+
+        Reads the ``observed_candidates`` ctx key; falls back to
+        ``[observed_endpoint]`` when the control plane predates the field
+        (wire-compat: the candidate set of a stable mapping is exactly the
+        one endpoint hole-punch already aims at). Ladder wiring that DECIDES
+        when to spray is D8b; this accessor only exposes the seam.
+        """
+        out = {}
+        for tr in self._tracks.values():
+            cands = tr.ctx.get("observed_candidates")
+            if cands:
+                out[tr.ctx.get("name")] = list(cands)
+        return out
+
+    # ------------------------------------------------------------ D8b spray
+    def _spray_request(self, tr):
+        """Build the bounded spray request for one peer, or None."""
+        cands = tr.ctx.get("observed_candidates") or []
+        host = None
+        ports = []
+        for ep in cands:
+            try:
+                h, _, p = str(ep).rpartition(":")
+                port = int(p)
+            except ValueError:
+                continue
+            if not h:
+                continue
+            host = host or h
+            if h == host and port not in ports:
+                ports.append(port)
+        if host is None or not ports or not self.spray:
+            return None
+        return {"host": host, "ports": ports[:self.spray["budget"]],
+                "budget": min(len(ports), self.spray["budget"]),
+                "rate": self.spray["rate"]}
+
+    def _by_name(self, peer_name):
+        for tr in self._tracks.values():
+            if tr.ctx.get("name") == peer_name:
+                return tr
+        return None
+
+    def spray_requests(self):
+        """{peer_name: request} for peers whose DIRECT_WAN attempt wants a
+        spray. Pure read — nothing is consumed until :meth:`claim_spray`."""
+        out = {}
+        for tr in self._tracks.values():
+            if tr.spray_state != "due" or not self.spray:
+                continue
+            req = self._spray_request(tr)
+            if req is not None:
+                out[tr.ctx.get("name")] = req
+        return out
+
+    def claim_spray(self, peer_name):
+        """due -> running; returns the request or None (nothing claimable)."""
+        tr = self._by_name(peer_name)
+        if tr is None or tr.spray_state != "due" or not self.spray:
+            return None
+        req = self._spray_request(tr)
+        if req is None:
+            return None
+        tr.spray_state = "running"
+        return req
+
+    def punch_hit(self, peer_name, endpoint):
+        """Sender reports an authenticated PONG from ``endpoint``.
+
+        The only effect is an AIM override of the in-flight DIRECT_WAN
+        attempt (plus snapshot/diag visibility). Promotion still happens in
+        _probe() solely on WireGuard handshake + hold evidence, so a punch
+        hit against a peer that can never answer (e.g. a misclassified
+        symmetric NAT) leaves the pair on its relay rung — a spray can never
+        fake a direct claim.
+        """
+        tr = self._by_name(peer_name)
+        if (tr is None or tr.spray_state != "running"
+                or tr.aim != DIRECT_WAN or not endpoint
+                or ":" not in str(endpoint)):
+            return False
+        tr.punch_endpoint = str(endpoint)
+        tr.spray_state = "done"
+        return True
+
+    def spray_finished(self, peer_name, packets=None):
+        """Sender reports exhaustion without a hit: close the attempt so a
+        later promotion can spray again."""
+        tr = self._by_name(peer_name)
+        if tr is None or tr.spray_state != "running":
+            return False
+        tr.spray_state = "done"
+        tr.spray_packets = packets
+        return True
+
     def state_snapshot(self):
         """Per-peer tier + evidence for report_path / ``shomescale diag``.
 
@@ -698,6 +1023,10 @@ class PathManager:
                 "evidence": dict(tr.last_evidence),
                 "last_transition": tr.last_transition,
                 "netcheck": None,   # S4c fills (mapping_varies_by_dest, ...)
+                "spray": (None if self.spray is None else
+                          {"state": tr.spray_state,
+                           "punch_endpoint": tr.punch_endpoint,
+                           "packets": tr.spray_packets}),
             }
         return snap
 
@@ -1030,17 +1359,24 @@ class _LabTransport:
         raise RuntimeError("lab splice never bound :51821 in %s (%.0fs)"
                            % (_QAH[1], timeout))
 
-    def _prewarm_relay(self):
+    def _prewarm_relay(self, budget=30.0):
         """Handshake the WG session over the relay before any PathManager
         exists, so the first probe tick sees fresh evidence instead of a
         cold interface (see t_38500a03: cold-start backoff > bench demote
-        window false-exhausts the assumed bring-up rung on a busy host)."""
-        for _ in range(40):
+        window false-exhausts the assumed bring-up rung on a busy host).
+
+        MEASURED budget (t_8fc6c2f7 D-3): the old 40x0.2 s sleep-loop was
+        an ~8 s *sleep* budget, not 8 s of wall-clock tolerance — on a
+        loaded shared host a fresh WG handshake routinely needs longer
+        than that and the loop false-exhausted (NAT-03 failed suite-only,
+        passed standalone). Poll fast, give the handshake real time."""
+        deadline = time.monotonic() + budget
+        while time.monotonic() < deadline:
             if self.ping():
                 return
-            time.sleep(0.2)
+            time.sleep(0.1)
         raise RuntimeError("lab relay pre-warm failed: mesh ping never "
-                           "flowed through the splice")
+                           "flowed through the splice within %.0fs" % budget)
 
     def endpoints(self, which):
         if which == self.RELAY:

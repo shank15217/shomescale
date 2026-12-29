@@ -1497,11 +1497,21 @@ def _cmd_lock(op, args, engine, auth, server, port, paths):
             raise SystemExit(1)
 
 
-def main():
-    parser = argparse.ArgumentParser(description="shomescale client")
+def build_client_parser() -> argparse.ArgumentParser:
+    """Build the canonical `shomescale` CLI surface (O1 consolidation).
+
+    Single source of truth for the verb list: tests/test_cli_parity.py
+    cross-checks these verbs against docs/CLI.md, so any new verb must be
+    documented there in the same commit. Exit-code convention:
+    0 = success, 1 = operational failure, 2 = usage/config error.
+    """
+    parser = argparse.ArgumentParser(
+        prog="shomescale",
+        description="shomescale client (mesh node agent)")
     subparsers = parser.add_subparsers(dest="command", required=True)
 
-    p_reg = subparsers.add_parser("register")
+    p_reg = subparsers.add_parser(
+        "register", help="enrol this node with the coordinator")
     p_reg.add_argument("--server", required=True)
     p_reg.add_argument("--server-port", type=int, default=shared.DEFAULT_PORT)
     p_reg.add_argument("--name", required=True)
@@ -1553,7 +1563,8 @@ def main():
                        help="coordinator host (default: from config.json)")
     p_rot.add_argument("--server-port", type=int, default=None)
 
-    p_start = subparsers.add_parser("start")
+    p_start = subparsers.add_parser(
+        "start", help="start the mesh client (foreground, or --bg daemon)")
     p_start.add_argument("--server", required=True)
     p_start.add_argument("--server-port", type=int, default=shared.DEFAULT_PORT)
     p_start.add_argument("--bg", action="store_true", help="Background daemon mode")
@@ -1564,9 +1575,10 @@ def main():
     p_start.add_argument("--ephemeral", action="store_true",
                          help="memory-only identity; never write state to disk")
 
-    subparsers.add_parser("stop")
+    subparsers.add_parser("stop", help="stop the mesh client daemon")
 
-    p_stat = subparsers.add_parser("status")
+    p_stat = subparsers.add_parser(
+        "status", help="show node/daemon state ('--json' for machines)")
     p_stat.add_argument("--server")
     p_stat.add_argument("--server-port", type=int, default=shared.DEFAULT_PORT)
     p_stat.add_argument("--json", action="store_true",
@@ -1730,9 +1742,10 @@ def main():
     p_dns = subparsers.add_parser(
         "dns", help="DNS policy status / policy-aware queries")
     dns_sub = p_dns.add_subparsers(dest="dns_command", required=True)
-    p_dns_status = dns_sub.add_parser("status")
+    p_dns_status = dns_sub.add_parser("status", help="effective DNS policy")
     p_dns_status.add_argument("--json", action="store_true")
-    p_dns_query = dns_sub.add_parser("query")
+    p_dns_query = dns_sub.add_parser(
+        "query", help="resolve a name through the policy-aware resolver")
     p_dns_query.add_argument("name")
     p_dns_query.add_argument("--type", default="A", choices=("A", "AAAA"))
     p_dns_query.add_argument("--json", action="store_true")
@@ -1745,7 +1758,8 @@ def main():
 
     p_state = subparsers.add_parser("state", help="export/import device state")
     state_sub = p_state.add_subparsers(dest="state_command", required=True)
-    p_st_exp = state_sub.add_parser("export")
+    p_st_exp = state_sub.add_parser(
+        "export", help="print a state envelope (no key material by default)")
     p_st_exp.add_argument("-o", "--out", default="-")
     p_st_exp.add_argument("--with-key", action="store_true",
                           help="include private key material (default: NO)")
@@ -1769,7 +1783,11 @@ def main():
 
     parser.add_argument("--version", action="version",
                         version=f"shomescale {shared.VERSION}")
+    return parser
 
+
+def main():
+    parser = build_client_parser()
     args = parser.parse_args()
     paths = _resolve_paths()
 
@@ -1790,7 +1808,7 @@ def main():
         if not cfg or not cfg.get("pubkey"):
             logger.error("up: not registered (see errors above); not "
                          "starting")
-            return
+            sys.exit(1)  # O1: 'up' must not exit 0 when it did not come up
         cmd_start(args.server, args.server_port, args.bg, paths)
     elif args.command == "rotate":
         cmd_rotate(args.server, args.server_port, paths)

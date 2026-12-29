@@ -488,6 +488,12 @@ class TestGracefulShutdown:
         with pytest.raises(ConnectionRefusedError):
             socket.create_connection(("127.0.0.1", port), timeout=2)
         s = socket.socket()                # port is really released
+        # SO_REUSEADDR is not a workaround: the LISTEN socket must be gone
+        # (proven by ECONNREFUSED above); the leftover TIME_WAIT entries
+        # from our own client connection would otherwise hold the port for
+        # ~60 s on Linux and raise EADDRINUSE on the plain bind (py3.9 legs
+        # hit this when thread-join timing let the TW entries age in).
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         s.bind(("127.0.0.1", port))
         s.close()
 

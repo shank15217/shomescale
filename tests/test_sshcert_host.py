@@ -416,9 +416,16 @@ def test_install_then_uninstall_round_trip_is_file_clean(host):
 def test_validate_sshd_accepts_good_and_refuses_bad_config(tmp_path):
     if not (os.path.exists("/usr/sbin/sshd") or shutil.which("sshd")):
         pytest.skip("sshd not installed")
+    # Hermetic: sshd -t refuses ANY config when the host has no host keys
+    # ("no hostkeys available" on bare CI runners), so pin a temp key instead
+    # of relying on system keys.
+    hk = str(tmp_path / "hostkey")
+    subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "",
+                    "-f", hk], check=True, timeout=60)
     cfg = str(tmp_path / "sshd_config")
     with open(cfg, "w") as f:
-        f.write("Port 2222\nListenAddress 127.0.0.1\nUsePAM no\n")
+        f.write("Port 2222\nListenAddress 127.0.0.1\nUsePAM no\n"
+                "HostKey %s\n" % hk)
     sshhost.validate_sshd(config=cfg)                    # must not raise
     bad = str(tmp_path / "bad")
     with open(bad, "w") as f:

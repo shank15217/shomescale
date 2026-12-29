@@ -23,6 +23,7 @@ guards that no flow-reporting surface crept back in.
 
 import base64
 import json
+import logging
 import os
 import socket
 import subprocess
@@ -504,6 +505,36 @@ def test_route_table_covers_the_whole_protocol_surface():
             assert spec["audit"], f"config action {action} has no audit action"
 
 
+def test_config_audit_names_are_in_the_action_catalog():
+    """t_52940d6f: a ROUTE_TABLE audit name missing from ACTION_CATALOG is
+    not cosmetic — AuditLog.append refuses it and _emit_audit degrades the
+    lost evidence to a CRITICAL log line (the train shipped 14 such names).
+    Every CONFIG-class audit name must be a real, appendable chain event.
+
+    Carve-out: the P5 API plane (api_token_*/oauth_client_*/webhook_*) is
+    audited on its OWN hash chain (shomescale_api.AuditChain ->
+    api_audit.jsonl); double-emitting onto the main chain would corrupt
+    per-chain sequence verification (documented in ROUTE_TABLE).
+    """
+    api_plane = {a for a in server_mod.ROUTE_TABLE
+                 if a.startswith(("api_token_", "oauth_client_",
+                                  "webhook_"))}
+    assert api_plane, "API-plane carve-out went stale — re-check design"
+    for action, spec in server_mod.ROUTE_TABLE.items():
+        if action in api_plane:
+            continue
+        names = spec["audit"]
+        if names is None:
+            continue
+        if isinstance(names, str):
+            names = (names,)
+        for name in names:
+            assert name in audit_mod.ACTION_CATALOG, (
+                f"CONFIG action {action} emits '{name}' which is not in "
+                "ACTION_CATALOG — its chain evidence would be silently "
+                "dropped (t_52940d6f regression)")
+
+
 def _make_online_router(h, name="router1", cidr="10.77.0.0/24"):
     peer = h.register_peer(name)
     uid, priv = peer["uuid"], peer["privkey"]
@@ -567,6 +598,33 @@ def test_config_endpoints_emit_exactly_one(harness):
            lambda: h.admin({"action": "revoke_route", "uuid": uid,
                             "cidr": cidr}, admin_id, secret), "route_revoked")
 
+    # ---- t_52940d6f: peer-owned CONFIG paths --------------------------
+    # logout / lock_aum_publish / nodekey_sig_publish were ROUTE_TABLE
+    # CONFIG but their owning paths emitted nothing. A REFUSED publish is
+    # still exactly one event (evidence of intent), same rule as
+    # revoke-unknown above.
+    peer = h.register_peer("g8c")
+    cuid, priv = peer["uuid"], peer["privkey"]
+    expect("lock_aum_publish (refused AUM)",
+           lambda: h.peer({"action": "lock_aum_publish", "aum": "!!!"},
+                          cuid, priv),
+           "lock_aum_published")
+    expect("nodekey_sig_publish (refused subject)",
+           lambda: h.peer({"action": "nodekey_sig_publish",
+                           "node_pub": "nope", "tlpub": "t", "sig": "s"},
+                          cuid, priv),
+           "nodekey_sig_published")
+    before = len(h.events())
+    r = h.peer({"action": "logout"}, cuid, priv)
+    assert r["status"] == "ok"
+    got = [e for e in h.events()[before:]
+           if e["action"] == "device_logged_out"]
+    assert len(got) == 1
+    assert got[0]["actor"] == {"type": "device", "id": cuid}, \
+        "logout actor must be the AUTHENTICATED uuid"
+    assert not [e for e in h.events()[before:]
+                if e["action"] != "device_logged_out"]
+
 
 def test_read_and_telemetry_endpoints_emit_nothing(harness):
     h = harness
@@ -583,6 +641,9 @@ def test_read_and_telemetry_endpoints_emit_nothing(harness):
     h.peer({"action": "get_peers"}, uid, priv)
     h.peer({"action": "get_keys", "uuid": uid}, uid, priv)
     h.peer({"action": "report_path", "paths": {}}, uid, priv)
+    # R2.6 lock since-read ships public chain material — READ, never a
+    # chain event (its CONFIG siblings publish do emit; t_52940d6f)
+    assert h.peer({"action": "lock_aum_since"}, uid, priv)["status"] == "ok"
     h.admin({"action": "get_status"}, admin_id, secret)
     h.admin({"action": "list_routes"}, admin_id, secret)
     # observer telemetry with the right internal token: still no event
@@ -595,6 +656,245 @@ def test_read_and_telemetry_endpoints_emit_nothing(harness):
            peer2["uuid"], peer2["privkey"])
     assert h.events()[before:] == [], "read/telemetry actions must not audit"
     # and the chain is still intact after all of this
+    assert h.audit.verify().ok
+
+
+def test_lock_aum_since_relayless_backend_emits_nothing(tmp_path, caplog):
+    """Review-D1 (D-1) regression. PgStore HA fronts carry no `lock_relay`,
+    so every peer polling `lock_aum_since` takes the not_supported branch.
+    That branch used to fall into the publish emit block with
+    ROUTE_TABLE["lock_aum_since"]["audit"] == None: AuditLog.append
+    raised AuditError and _emit_audit logged a CRITICAL + traceback on
+    EVERY request (authenticated log amplification + pollution of the
+    audit-integrity alarm channel). Pin: a not_supported READ emits ZERO
+    chain events and logs nothing on the CRITICAL audit channel."""
+    import logging
+
+    import server as server_mod
+
+    audit = audit_mod.AuditLog(str(tmp_path / "audit.jsonl"))
+
+    class NoRelay:  # the PgStore-HA shape: no lock_relay attribute
+        pass
+
+    with caplog.at_level(logging.CRITICAL):
+        resp = server_mod._dispatch_peer(
+            "lock_aum_since", {}, {"uuid": "n1"}, ("1.2.3.4", 9),
+            NoRelay(), audit)
+    assert resp["status"] == "error"
+    assert resp["code"] == "not_supported"
+    assert audit.iter_events() == [], \
+        "not_supported READ must not touch the audit chain"
+    assert audit.verify().ok
+    bad = [r for r in caplog.records if "AUDIT APPEND FAILED" in r.getMessage()]
+    assert not bad, \
+        f"not_supported READ must stay silent on the audit alarm channel: {bad}"
+
+
+# ---------------------------------------------------------------------------
+# 5c. Sidecar anchoring (t_52940d6f): lifecycle-events.jsonl and
+#     policy-events.jsonl are RAW trails that must never share
+#     audit.jsonl; the chain covers them via `sidecar_anchored` events
+#     (one per appended line + a whole-file baseline at wire time).
+# ---------------------------------------------------------------------------
+
+def _sha256(b: bytes) -> str:
+    import hashlib
+    return hashlib.sha256(b).hexdigest()
+
+
+def _sidecar_lines(path):
+    if not os.path.exists(path):
+        return []
+    with open(path, encoding="utf-8") as f:
+        return [ln.rstrip("\n") for ln in f if ln.strip()]
+
+
+def test_unwired_sidecars_emit_no_chain_events(harness):
+    """Store-level use (no server wiring) behaves EXACTLY as before:
+    sidecar lines land, chain stays empty."""
+    h = harness
+    before = len(h.events())
+    h.store.audit.emit("node_key_rotated", device_id="x")
+    h.store.append_audit_event("policy_applied", diff="y")
+    assert h.events()[before:] == []
+    assert h.audit.verify().ok
+
+
+def test_sidecar_anchor_exactly_once_per_line(harness):
+    h = harness
+    server_mod.wire_sidecar_anchors(h.store, h.audit)
+    before = len(h.events())
+    h.store.audit.emit("node_key_extended", device_id="u1")
+    h.store.audit.emit("node_key_extended", device_id="u2")
+    anchors = [e for e in h.events()[before:]
+               if e["action"] == "sidecar_anchored"]
+    assert [a["details"]["seq"] for a in anchors] == [1, 2]
+    lines = _sidecar_lines(os.path.join(h.base, "lifecycle-events.jsonl"))
+    assert len(lines) == 2
+    for a, line in zip(anchors, lines):
+        assert a["details"]["sha256"] == _sha256(line.encode("utf-8"))
+        assert a["details"]["event"] == "node_key_extended"
+        assert a["details"]["sidecar"] == "lifecycle-events.jsonl"
+        assert a["actor"] == {"type": "server", "id": "sidecar-anchor"}
+    # the anchor must not corrupt the chain or double-count
+    assert h.count("sidecar_anchored") == 2
+    assert h.audit.verify().ok
+
+
+def test_sidecar_anchor_covers_real_revoke_lifecycle_line(harness):
+    """A wire-driven admin revoke leaves BOTH chain evidence (revoked) and
+    a raw lifecycle sidecar line — and the sidecar line gets its own
+    anchor, byte-identical, in the same chain."""
+    h = harness
+    server_mod.wire_sidecar_anchors(h.store, h.audit)
+    admin_id, secret = h.enroll_admin()
+    h.register_peer("anch1")
+    before = len(h.events())
+    r = h.admin({"action": "revoke", "peer": "anch1"}, admin_id, secret)
+    assert r["status"] == "ok"
+    new = h.events()[before:]
+    revoked = [e for e in new if e["action"] == "revoked"]
+    anchors = [e for e in new if e["action"] == "sidecar_anchored"]
+    assert len(revoked) == 1
+    lines = _sidecar_lines(os.path.join(h.base, "lifecycle-events.jsonl"))
+    assert lines, "revoke must still write its raw lifecycle line"
+    assert len(anchors) == 1
+    assert anchors[0]["details"]["sha256"] == _sha256(
+        lines[-1].encode("utf-8"))
+    assert anchors[0]["details"]["event"] == "peer_revoked"
+    assert h.audit.verify().ok
+
+
+def test_sidecar_baseline_anchor_covers_preexisting_lines(harness):
+    """History that predates the wiring is covered once, whole-file, and
+    per-line seqs continue the sidecar's own line numbering."""
+    h = harness
+    h.store.audit.emit("node_key_rotated", device_id="old")
+    h.store.audit.emit("node_key_rotated", device_id="older")
+    raw = open(os.path.join(h.base, "lifecycle-events.jsonl"), "rb").read()
+    before = len(h.events())
+    server_mod.wire_sidecar_anchors(h.store, h.audit)
+    evs = h.events()[before:]
+    assert [e["action"] for e in evs] == ["sidecar_anchored"]
+    det = evs[0]["details"]
+    assert det["scope"] == "file" and det["lines"] == 2
+    assert det["sha256"] == _sha256(raw)
+    b2 = len(h.events())
+    h.store.audit.emit("node_key_rotated", device_id="new")
+    anchors = [e for e in h.events()[b2:]
+               if e["action"] == "sidecar_anchored"]
+    assert len(anchors) == 1
+    assert anchors[0]["details"]["seq"] == 3
+    assert h.audit.verify().ok
+
+
+def test_ha_store_readoption_wires_sidecar_anchors(harness):
+    """Review-D2: a store adopted by the HA reconnect probe MUST be
+    anchored at adoption (degraded start misses the startup wiring), and
+    re-adoption must be idempotent: no duplicate baseline anchor, no
+    per-line seq reset."""
+    h = harness
+    # Sidecar history that predates adoption (written before the failover).
+    h.store.audit.emit("node_key_rotated", device_id="pre-adoption")
+    assert h.count("sidecar_anchored") == 0
+
+    # Degraded start: there is no store to wire into (silent no-op).
+    server_mod.wire_sidecar_anchors(None, h.audit)
+    assert h.count("sidecar_anchored") == 0
+
+    api = server_mod.ApiFront(store=None, reconnect_probe=lambda: h.store)
+    server_mod.run_store_reconnect(api, interval=0.01, audit=h.audit)
+    assert api.store is h.store
+
+    # Adoption emitted the whole-file baseline anchor covering history.
+    baselines = [e for e in h.events()
+                 if e["action"] == "sidecar_anchored"
+                 and e["details"].get("scope") == "file"]
+    assert len(baselines) == 1
+    assert baselines[0]["details"]["sidecar"] == "lifecycle-events.jsonl"
+    assert baselines[0]["details"]["lines"] == 1
+
+    # New lines anchor per-line, continuing the sidecar's line numbering.
+    h.store.audit.emit("node_key_extended", device_id="post")
+    per_line = [e for e in h.events() if e["action"] == "sidecar_anchored"
+                and "scope" not in e["details"]]
+    assert [e["details"]["seq"] for e in per_line] == [2]
+
+    # A later failover swap back to the SAME store + chain is a no-op:
+    # no second baseline, no seq reset (next line continues at 3).
+    server_mod.wire_sidecar_anchors(h.store, h.audit)
+    assert h.count("sidecar_anchored") == 2
+    h.store.audit.emit("node_key_extended", device_id="post2")
+    per_line = [e for e in h.events() if e["action"] == "sidecar_anchored"
+                and "scope" not in e["details"]]
+    assert [e["details"]["seq"] for e in per_line] == [2, 3]
+    assert h.audit.verify().ok
+
+
+def test_ha_store_adoption_without_audit_logs_critical(harness, caplog):
+    """Review-D2: an adopted store that cannot be wired must log LOUDLY
+    (CRITICAL, UNANCHORED) — never silently unanchored sidecars."""
+    h = harness
+    api = server_mod.ApiFront(store=None, reconnect_probe=lambda: h.store)
+    with caplog.at_level(logging.CRITICAL):
+        server_mod.run_store_reconnect(api, interval=0.01, audit=None)
+    assert api.store is h.store
+    assert any("UNANCHORED" in r.getMessage() and r.levelno >= logging.CRITICAL
+               for r in caplog.records)
+
+
+def test_policy_sidecar_anchored_by_reload(monkeypatch):
+    """reload_acls under the R2.3 PolicyManager: the legacy
+    policy_applied/policy_rejected sink stays in policy-events.jsonl
+    (two-writers-corruption rule) and EVERY line is anchored into the
+    chain — the init-apply line via its whole-file baseline, the reload
+    line via a per-line anchor."""
+    monkeypatch.setattr("shomescale_rotation.generate_keypair",
+                        fake_generate_keypair)
+    monkeypatch.delenv(auth.ENROLL_TOKEN_ENV, raising=False)
+    v3 = os.path.join(REPO, "tests", "fixtures", "policy_v3_10nodes.json")
+    h = AuditHarness(acls_file=v3)
+    try:
+        server_mod.wire_sidecar_anchors(h.store, h.audit)
+        baselines = [e for e in h.events() if e["action"] == "sidecar_anchored"
+                     and e["details"].get("scope") == "file"]
+        assert len(baselines) == 1, "store-init policy line needs a baseline"
+        assert baselines[0]["details"]["sidecar"] == "policy-events.jsonl"
+        admin_id, secret = h.enroll_admin()
+        before = len(h.events())
+        r = h.admin({"action": "reload_acls"}, admin_id, secret)
+        assert r["status"] == "ok"
+        new = h.events()[before:]
+        anchors = [e for e in new if e["action"] == "sidecar_anchored"]
+        assert len(anchors) == 1
+        lines = _sidecar_lines(os.path.join(h.base, "policy-events.jsonl"))
+        assert len(lines) == 2  # init apply + reload
+        assert anchors[0]["details"]["seq"] == 2
+        assert anchors[0]["details"]["sha256"] == _sha256(
+            lines[1].encode("utf-8"))
+        assert anchors[0]["details"]["event"] == "policy_applied"
+        assert h.audit.verify().ok
+    finally:
+        h.stop()
+
+
+def test_anchor_digest_detects_sidecar_tampering(harness):
+    """The point of anchoring: a rewritten sidecar line no longer matches
+    its anchored digest — offline verification can prove it."""
+    h = harness
+    server_mod.wire_sidecar_anchors(h.store, h.audit)
+    h.store.audit.emit("node_key_extended", device_id="u1")
+    anchor = [e for e in h.events() if e["action"] == "sidecar_anchored"][-1]
+    path = os.path.join(h.base, "lifecycle-events.jsonl")
+    lines = _sidecar_lines(path)
+    forged = lines[-1].replace("u1", "u9")
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines[:-1] + [forged]) + "\n")
+    tampered = _sidecar_lines(path)
+    assert anchor["details"]["sha256"] != _sha256(
+        tampered[-1].encode("utf-8"))
+    # (and the CHAIN itself is untouched — anchoring never weakens it)
     assert h.audit.verify().ok
 
 

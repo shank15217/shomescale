@@ -121,6 +121,36 @@ ACTION_CATALOG: frozenset = frozenset({
     "funnel_rate_limited",
     "acme_issued",
     "acme_failed",
+    # ---- integration-train completion (t_52940d6f) --------------------
+    # The train merged stages whose ROUTE_TABLE audit names never made it
+    # into this catalogue; AuditLog.append refused them and _emit_audit
+    # logged CRITICAL — evidence silently missing. Completing the
+    # catalogue closes that class of bug (a G8 test now pins every
+    # CONFIG-class ROUTE_TABLE name to this set).
+    # R2.4 enrollment plane (auth keys + device approval workflow)
+    "auth_key_created",
+    "auth_key_revoked",
+    "device_unapproved",
+    "approval_mode_changed",
+    # R2.5 key-lifecycle admin plane (raw lifecycle trail is anchored
+    # separately via sidecar_anchored)
+    "key_extended",
+    "key_expiry_changed",
+    # S6 peer self-service logout (emitted by the owning peer path)
+    "device_logged_out",
+    # R2.6 lock relay PUBLISH pair: the coordinator mutates the relayed
+    # AUM chain / sig store even though it stays opaque (lock_aum_applied
+    # above is the NODE-side event; publish is the coordinator-side one).
+    "lock_aum_published",
+    "nodekey_sig_published",
+    # P2 DNS / device prefs / S2b route-selection policy changes
+    "device_prefs_updated",
+    "dns_policy_updated",
+    "route_policy_updated",
+    # t_52940d6f sidecar anchoring: one event per appended line of
+    # lifecycle-events.jsonl / policy-events.jsonl (and a whole-file
+    # baseline at wire time), carrying the sha256 of the exact bytes.
+    "sidecar_anchored",
 })
 
 ACTOR_TYPES = ("user", "device", "server", "authkey")

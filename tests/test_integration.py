@@ -5,7 +5,9 @@ store + ACL + rotation + protocol in a realistic flow.
 """
 
 import json
+import shutil
 import socket
+import tempfile
 import threading
 import time
 import unittest.mock
@@ -67,7 +69,12 @@ class TestIntegrationRegistration:
         # ACLs unconfigured. F1 semantics: a CONFIGURED file that is
         # missing fails closed (deny-all), so "no ACLs" must be None.
         self.acls_file = None
-        self.peers_file = "/tmp/test_int_peers.json"
+        # Per-test private dir (t_8fc6c2f7 D-2): a fixed /tmp path is a
+        # host-global rendezvous point — a concurrent pytest run (or a
+        # crashed one whose writer lease lingered on the dead pid) booted
+        # this store STANDBY and turned register into 503/store_unavailable.
+        self._tmpdir = tempfile.mkdtemp(prefix="shome-int-reg-")
+        self.peers_file = os.path.join(self._tmpdir, "peers.json")
 
         # Create empty peers file
         with open(self.peers_file, "w") as f:
@@ -91,6 +98,8 @@ class TestIntegrationRegistration:
                     os.remove(f)
             except OSError:
                 pass
+        # Sidecars (.epoch, .seq.json, ...) die with the private dir.
+        shutil.rmtree(self._tmpdir, ignore_errors=True)
 
     def _send(self, req):
         """Send request to the server and get response."""
@@ -256,8 +265,10 @@ class TestIntegrationWithACLs:
     """Integration tests with ACL enforcement."""
 
     def setup_method(self):
-        self.acls_file = "/tmp/test_int_acl2.json"
-        self.peers_file = "/tmp/test_int_peers2.json"
+        self.acls_file = "/tmp/test_int_acl2.%d.json" % os.getpid()
+        # Per-process unique path (t_8fc6c2f7 D-2): see TestIntegrationRegistration.
+        self._tmpdir = tempfile.mkdtemp(prefix="shome-int-acl-")
+        self.peers_file = os.path.join(self._tmpdir, "peers.json")
 
         # Write an ACL config that isolates two groups
         acl_config = {
@@ -291,6 +302,7 @@ class TestIntegrationWithACLs:
                     os.remove(f)
             except OSError:
                 pass
+        shutil.rmtree(self._tmpdir, ignore_errors=True)
 
     def _send(self, req):
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
