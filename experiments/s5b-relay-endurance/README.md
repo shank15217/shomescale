@@ -24,3 +24,5 @@ Outputs per run dir: run_meta.json, run.log, rss.jsonl (relay RSS/threads/
 CPU + full relay stats every 10 s), phase_{warm,main,overshoot}.json
 (counters, drop accounting, latency p50/p95/p99/max, slow-tail counts),
 summary.json (machine-checked acceptance). Exit 0 iff all checks pass.
+
+See `results.md` for the recorded acceptance run (PASS, 2026-12-29).

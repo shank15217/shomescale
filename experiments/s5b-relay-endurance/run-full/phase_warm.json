@@ -1,0 +1,57 @@
+{
+ "phase": "warm",
+ "started": 1798576293.535,
+ "seconds": 5,
+ "pps_per_direction": 100,
+ "payload_bytes": 512,
+ "frame_bytes": 582,
+ "relay_delta": {
+  "enqueued": 1000,
+  "fwd": 1000,
+  "rx_data": 1000
+ },
+ "shim_delta": {
+  "A": {
+   "sent": 500,
+   "injected": 500
+  },
+  "B": {
+   "sent": 500,
+   "injected": 500
+  }
+ },
+ "A": {
+  "sent": 500,
+  "send_wall_s": 4.99,
+  "rate_windows_pps": [],
+  "received": 500,
+  "duplicates": 0,
+  "bad_payload": 0,
+  "missing": 0,
+  "latency_ms": {
+   "p50": 9.59,
+   "p95": 9.865,
+   "p99": 10.037,
+   "max": 499.831,
+   "over_100ms": 1,
+   "over_400ms": 1
+  }
+ },
+ "B": {
+  "sent": 500,
+  "send_wall_s": 4.99,
+  "rate_windows_pps": [],
+  "received": 500,
+  "duplicates": 0,
+  "bad_payload": 0,
+  "missing": 0,
+  "latency_ms": {
+   "p50": 2.549,
+   "p95": 2.811,
+   "p99": 2.912,
+   "max": 6.23,
+   "over_100ms": 0,
+   "over_400ms": 0
+  }
+ }
+}
