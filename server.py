@@ -19,6 +19,7 @@ import socket
 import sys
 import threading
 import time
+import weakref
 from typing import Tuple
 
 import shared
@@ -322,14 +323,42 @@ def _sidecar_anchor_sink(audit, sidecar_name: str):
     return sink
 
 
+# Review-D2: stores whose sidecars are already anchored by THIS process.
+# Keyed weakly so test stores and swapped-out stores can be collected; the
+# value is the audit instance they were wired to (a store re-adopted under a
+# different chain must re-baseline, the same store under the same chain must
+# NOT get a second baseline anchor or a reset seq).
+_wired_sidecar_stores: weakref.WeakKeyDictionary[object, object] = (
+    weakref.WeakKeyDictionary())
+_wired_sidecar_lock = threading.Lock()
+
+
+def sidecar_anchors_wired(store, audit) -> bool:
+    """True if wire_sidecar_anchors already bound ``store`` to ``audit``."""
+    try:
+        with _wired_sidecar_lock:
+            return _wired_sidecar_stores.get(store) is audit
+    except TypeError:  # unhashable / non-weakref-able test double
+        return False
+
+
 def wire_sidecar_anchors(store, audit) -> None:
     """Attach the audit chain to this store's raw sidecar writers.
 
-    Idempotent per store (re-wiring replaces the sink and re-baselines).
-    Backends without a given sidecar writer are skipped: the Postgres HA
-    store keeps lifecycle/policy state in its own tables, not sidecars.
+    Idempotent per (store, audit): a store already anchored to this chain
+    by this process is skipped (no duplicate baseline anchor, no seq
+    reset). Re-wiring a store under a DIFFERENT audit replaces the sink
+    and re-baselines. Backends without a given sidecar writer are
+    skipped: the Postgres HA store keeps lifecycle/policy state in its
+    own tables, not sidecars.
+
+    Review-D2: callers must re-wire after every store (re)adoption —
+    startup AND the HA reconnect/failover swap (run_store_reconnect).
     """
     if audit is None or store is None:
+        return
+    if sidecar_anchors_wired(store, audit):
+        logger.debug("sidecar anchors already wired for this store; skipped")
         return
 
     def wire(path: str, attach, name: str) -> None:
@@ -353,6 +382,11 @@ def wire_sidecar_anchors(store, audit) -> None:
     if callable(attach_policy):
         path = str(getattr(store, "audit_file", "") or "")
         wire(path, attach_policy, os.path.basename(path) or "policy-events.jsonl")
+    try:
+        with _wired_sidecar_lock:
+            _wired_sidecar_stores[store] = audit
+    except TypeError:  # non-weakref-able object: wiring still active
+        pass
 
 
 def _audit_admin_action(audit, action, req, store, admin_rec, response,
@@ -1989,11 +2023,18 @@ def run_timeout_checker(api):
         time.sleep(shared.CHECK_INTERVAL)
 
 
-def run_store_reconnect(api, interval=5.0):
+def run_store_reconnect(api, interval=5.0, audit=None):
     """Degraded replica: probe for the store; on success adopt ITS epoch.
 
     Never resurrects a local epoch (§4.6.6): the swap-in store object
     carries the authoritative epoch; this process has none of its own.
+
+    Review-D2: the adopted store NEVER went through the startup wiring,
+    so the sidecar anchors (lifecycle/policy raw trails → audit chain)
+    are attached here too. With no audit available the swap is refused-
+    loudly (the store is still adopted for serving, but the operator is
+    told the sidecars run unanchored — docs/audit-logging.md promises
+    per-front anchoring, silence would be a lie).
     """
     if api.probe is None:
         return
@@ -2009,6 +2050,26 @@ def run_store_reconnect(api, interval=5.0):
             except StoreUnavailable:
                 pass
             else:
+                # Review-D2: re-wire sidecar anchors on the adopted store.
+                # Idempotent per (store, audit), so a later failover swap
+                # back to an already-anchored store cannot duplicate the
+                # baseline anchor or reset the per-line seq.
+                if audit is None:
+                    logger.critical(
+                        "HA: store adopted WITHOUT an audit chain — "
+                        "lifecycle/policy sidecars will run UNANCHORED. "
+                        "Restart with the audit subsystem enabled.")
+                else:
+                    try:
+                        wire_sidecar_anchors(store, audit)
+                    except Exception:
+                        # The chain itself may be the failing component;
+                        # the CRITICAL log is the loud, dependency-free
+                        # signal (mirrors _emit_audit's failure path).
+                        logger.critical(
+                            "HA: sidecar anchor wiring FAILED on the "
+                            "adopted store — lifecycle/policy sidecars "
+                            "run UNANCHORED until fixed", exc_info=True)
                 return
         time.sleep(interval)
 
@@ -2298,6 +2359,11 @@ def start_server(host, port, bg, log_file, pid_file, peers_file, web_port, dns_p
     # pre-existing history gets one whole-file digest anchor. A backend
     # without sidecar writers (PgStore HA) is a no-op here.
     wire_sidecar_anchors(api.store, audit)
+    if api.store is None:
+        # Review-D2: degraded start — there is nothing to anchor yet. The
+        # reconnect probe wires the adopted store (run_store_reconnect).
+        logger.warning("HA degraded start: no store to anchor sidecars "
+                       "into; anchoring will be wired on store adoption")
 
     # DNS on port 53 requires setcap or root
     if dns_port > 0 and dns_port < 1024 and os.geteuid() != 0:
@@ -2324,7 +2390,7 @@ def start_server(host, port, bg, log_file, pid_file, peers_file, web_port, dns_p
 
     threading.Thread(target=run_timeout_checker, args=(api,), daemon=True).start()
     if api.probe is not None:
-        threading.Thread(target=run_store_reconnect, args=(api,),
+        threading.Thread(target=run_store_reconnect, args=(api, 5.0, audit),
                          daemon=True).start()
 
     if dns_port > 0:

@@ -69,7 +69,13 @@ hash. Writing them into `audit.jsonl` would corrupt the chain (its
 trails keep their own files and the chain covers them by **anchoring**:
 
 - At startup `server.wire_sidecar_anchors(store, audit)` attaches to both
-  writers. Existing lines are covered once, whole-file: a
+  writers; an HA replica that starts degraded re-wires the store object
+  it adopts at reconnect/failover time (`run_store_reconnect`), so no
+  store is ever served with unanchored sidecars — and an adoption that
+  cannot be wired logs CRITICAL instead of passing silently (Review-D2).
+  Wiring is idempotent per (store, chain): a re-adopted store gets no
+  duplicate baseline anchor and no per-line seq reset. Existing lines
+  are covered once, whole-file: a
   `sidecar_anchored` chain event carries `scope:"file"`, the line count
   and the sha256 of the file bytes.
 - Every sidecar line appended afterwards lands as **exactly one**

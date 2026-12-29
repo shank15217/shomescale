@@ -23,6 +23,7 @@ guards that no flow-reporting surface crept back in.
 
 import base64
 import json
+import logging
 import os
 import socket
 import subprocess
@@ -786,6 +787,61 @@ def test_sidecar_baseline_anchor_covers_preexisting_lines(harness):
     assert len(anchors) == 1
     assert anchors[0]["details"]["seq"] == 3
     assert h.audit.verify().ok
+
+
+def test_ha_store_readoption_wires_sidecar_anchors(harness):
+    """Review-D2: a store adopted by the HA reconnect probe MUST be
+    anchored at adoption (degraded start misses the startup wiring), and
+    re-adoption must be idempotent: no duplicate baseline anchor, no
+    per-line seq reset."""
+    h = harness
+    # Sidecar history that predates adoption (written before the failover).
+    h.store.audit.emit("node_key_rotated", device_id="pre-adoption")
+    assert h.count("sidecar_anchored") == 0
+
+    # Degraded start: there is no store to wire into (silent no-op).
+    server_mod.wire_sidecar_anchors(None, h.audit)
+    assert h.count("sidecar_anchored") == 0
+
+    api = server_mod.ApiFront(store=None, reconnect_probe=lambda: h.store)
+    server_mod.run_store_reconnect(api, interval=0.01, audit=h.audit)
+    assert api.store is h.store
+
+    # Adoption emitted the whole-file baseline anchor covering history.
+    baselines = [e for e in h.events()
+                 if e["action"] == "sidecar_anchored"
+                 and e["details"].get("scope") == "file"]
+    assert len(baselines) == 1
+    assert baselines[0]["details"]["sidecar"] == "lifecycle-events.jsonl"
+    assert baselines[0]["details"]["lines"] == 1
+
+    # New lines anchor per-line, continuing the sidecar's line numbering.
+    h.store.audit.emit("node_key_extended", device_id="post")
+    per_line = [e for e in h.events() if e["action"] == "sidecar_anchored"
+                and "scope" not in e["details"]]
+    assert [e["details"]["seq"] for e in per_line] == [2]
+
+    # A later failover swap back to the SAME store + chain is a no-op:
+    # no second baseline, no seq reset (next line continues at 3).
+    server_mod.wire_sidecar_anchors(h.store, h.audit)
+    assert h.count("sidecar_anchored") == 2
+    h.store.audit.emit("node_key_extended", device_id="post2")
+    per_line = [e for e in h.events() if e["action"] == "sidecar_anchored"
+                and "scope" not in e["details"]]
+    assert [e["details"]["seq"] for e in per_line] == [2, 3]
+    assert h.audit.verify().ok
+
+
+def test_ha_store_adoption_without_audit_logs_critical(harness, caplog):
+    """Review-D2: an adopted store that cannot be wired must log LOUDLY
+    (CRITICAL, UNANCHORED) — never silently unanchored sidecars."""
+    h = harness
+    api = server_mod.ApiFront(store=None, reconnect_probe=lambda: h.store)
+    with caplog.at_level(logging.CRITICAL):
+        server_mod.run_store_reconnect(api, interval=0.01, audit=None)
+    assert api.store is h.store
+    assert any("UNANCHORED" in r.getMessage() and r.levelno >= logging.CRITICAL
+               for r in caplog.records)
 
 
 def test_policy_sidecar_anchored_by_reload(monkeypatch):
