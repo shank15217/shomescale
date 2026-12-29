@@ -28,8 +28,11 @@ from test_console_p6 import ConsoleHarness
 
 PUB = "AAAA" + "A" * 40
 
-PATHS = {"bob": {"state": "relayed", "evidence": "no-hairpin"},
-         "carol": {"state": "direct", "evidence": "spliced"}}
+# Snapshot-shaped (client_path.state_snapshot): the store boundary now
+# whitelists evidence as a scalar DICT (t_ddcb6284 PG parity), so the
+# old bare-string evidence would be dropped — use the real shape.
+PATHS = {"bob": {"state": "relayed", "evidence": {"reason": "no-hairpin"}},
+         "carol": {"state": "direct", "evidence": {"reason": "spliced"}}}
 
 NETCHECK = {"udp": True, "udp_blocked": False, "ipv6_supported": False,
             "mapping_varies_by_dest": True, "hairpin": None,

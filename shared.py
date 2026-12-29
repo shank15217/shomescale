@@ -253,13 +253,19 @@ TELEMETRY_TS_MAX = 1e12       # plausibility bound for epoch timestamps
 
 
 def telemetry_sanitize_str(value, max_len: int = TELEMETRY_STR_MAX):
-    """Bounded single-line string, or None when the value fails the rule.
+    """Bounded single-line printable string, or None when the value
+    fails the rule.
 
-    Same netcheck-class rule (R1 D6): <= max_len chars, no CR/LF —
-    untrusted client text must never become a log-injection channel.
+    Same netcheck-class rule (R1 D6), tightened at the store/trust
+    boundary (review t_c65daf28 R7-A2, folded into t_ddcb6284):
+    <= max_len chars, no CR/LF, and str.isprintable() — which also
+    rejects NUL, ESC/ANSI and U+2028/2029 that the CR/LF-only rule
+    passed. Untrusted client text must never become a log-injection or
+    terminal-escape channel, even into JSON-escaped sinks.
     """
     if (isinstance(value, str) and 0 < len(value) <= max_len
-            and "\n" not in value and "\r" not in value):
+            and "\n" not in value and "\r" not in value
+            and value.isprintable()):
         return value
     return None
 

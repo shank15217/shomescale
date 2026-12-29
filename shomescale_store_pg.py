@@ -1636,11 +1636,16 @@ class PgStore:
 
     @classmethod
     def _clean_bounded_str(cls, value):
-        """Netcheck-class string rule (R1 D6): <=64 chars, no CR/LF —
-        untrusted client text must never become a log-injection or
-        store-growth channel. Returns None when the value fails."""
+        """Netcheck-class string rule (R1 D6), tightened at the store
+        boundary (t_ddcb6284 / review R7-A2): <=64 chars, no CR/LF, and
+        str.isprintable() — which additionally drops NUL, ESC/ANSI and
+        U+2028/2029 the CR/LF-only rule passed. Kept byte-identical in
+        behavior to PeersStore._clean_bounded_str (the JSON copy);
+        tests/test_store_path_boundary.py pins the parity. Returns None
+        when the value fails."""
         if isinstance(value, str) and len(value) <= cls.PATH_STR_MAX \
-                and "\n" not in value and "\r" not in value:
+                and "\n" not in value and "\r" not in value \
+                and value.isprintable():
             return value
         return None
 
@@ -1684,9 +1689,11 @@ class PgStore:
                 out["evidence"] = cls._clean_scalar_dict(evidence)
             if "netcheck" in entry:
                 # Per-path netcheck fragment: bounded scalars, kept as
-                # GIVEN (the JSON backend stores path payloads verbatim;
-                # expanding into the full netcheck shape would break the
-                # round-trip parity — only size/type rules apply here).
+                # GIVEN (both backends now whitelist path payloads at
+                # the store boundary — t_ddcb6284 brought the JSON copy
+                # to parity; expanding into the full netcheck shape
+                # would break the round-trip parity, so only size/type
+                # rules apply here).
                 nested = entry.get("netcheck")
                 out["netcheck"] = (cls._clean_scalar_dict(nested)
                                    if isinstance(nested, dict) else None)
@@ -1713,10 +1720,12 @@ class PgStore:
     @staticmethod
     def _clean_netcheck(report):
         """The JSON store's netcheck whitelist EXACTLY (S4c, R1 D6):
-        NETCHECK_FIELDS booleans, NETCHECK_STRINGS bounded strings,
-        everything else dropped. The constants are imported lazily from
-        PeersStore so they stay the single source of truth without the
-        PG backend pulling the JSON store's import graph at module
+        NETCHECK_FIELDS booleans, NETCHECK_STRINGS bounded-printable
+        strings (shared PeersStore._clean_bounded_str rule, tightened
+        with str.isprintable under t_ddcb6284), everything else
+        dropped. The constants and the string rule are imported lazily
+        from PeersStore so they stay the single source of truth without
+        the PG backend pulling the JSON store's import graph at module
         import time."""
         from shomescale_store import PeersStore
         clean = {}
@@ -1728,9 +1737,10 @@ class PgStore:
             value = report.get(key)
             if value is None:
                 clean[key] = None
-            elif isinstance(value, str) and len(value) <= 64 and \
-                    "\n" not in value and "\r" not in value:
-                clean[key] = value
+            else:
+                value = PeersStore._clean_bounded_str(value)
+                if value is not None:
+                    clean[key] = value
         return clean
 
     def _record_peer_meta(self, action, name_or_uuid, payload):

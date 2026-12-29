@@ -1496,6 +1496,104 @@ class PeersStore(RoutesStoreMixin, DnsPolicyStoreMixin):
                     return uid
             return None
 
+    # ---- Untrusted report boundary (t_ddcb6284) -------------------------
+    # JSON parity with PgStore._clean_path_report (R7-T2): client-supplied
+    # path payloads are whitelist-sanitized AT THE STORE BOUNDARY, so
+    # peers.json only ever holds normalized bytes — the R7 read-layer
+    # sanitizers (_diag_str, telemetry gate) stay as defense in depth,
+    # not the only line. This is the JSON copy of the rule; the PG copy
+    # lives in shomescale_store_pg.py and tests/test_store_path_boundary.py
+    # asserts byte-equal outputs on a shared adversarial battery — keep
+    # the two in sync (numeric finiteness/isfinite, when it lands under
+    # t_dbf81728, must be adopted by BOTH copies in the same commit).
+    PATH_MAX_ENTRIES = 512   # one entry per tracked peer, hard cap
+    PATH_STR_MAX = 64        # same bounds as the netcheck string rule
+    _PATH_STR_FIELDS = ("state", "aim", "aim_endpoint")
+    _PATH_NUM_FIELDS = ("fails", "cooldown", "last_transition")
+
+    @classmethod
+    def _clean_bounded_str(cls, value):
+        """Netcheck-class string rule (R1 D6), tightened at the store
+        boundary: <=PATH_STR_MAX chars, no CR/LF, and str.isprintable()
+        — which additionally drops NUL, ESC/ANSI and U+2028/2029 that
+        the CR/LF-only rule passed (review t_c65daf28 R7-A2). Returns
+        None when the value fails; hostile fields are DROPPED whole,
+        never truncated (truncation would silently forge prefixes).
+        """
+        if isinstance(value, str) and len(value) <= cls.PATH_STR_MAX \
+                and "\n" not in value and "\r" not in value \
+                and value.isprintable():
+            return value
+        return None
+
+    @classmethod
+    def _clean_scalar_dict(cls, data):
+        """Dict of scalar values only: keys and str values follow the
+        bounded-string rule, nested containers are dropped, <=16 keys.
+        Mirrors PgStore._clean_scalar_dict."""
+        ev = {}
+        for k, v in list(data.items())[:16]:
+            k = cls._clean_bounded_str(k)
+            if k is None:
+                continue
+            if v is None or isinstance(v, (bool, int, float)):
+                ev[k] = v
+            else:
+                v = cls._clean_bounded_str(v)
+                if v is not None:
+                    ev[k] = v
+        return ev
+
+    @classmethod
+    def _clean_path_report(cls, paths):
+        """Whitelist-sanitize a report_path payload (client-controlled).
+
+        Mirrors PgStore._clean_path_report (R7-T2). Shape is
+        client_path.state_snapshot(): peer name -> {state, aim,
+        aim_endpoint, ladder, fails, cooldown, evidence,
+        last_transition, netcheck}. Anything outside that whitelist is
+        DROPPED, containers are size-bounded — well-formed reports
+        round-trip unchanged (PG parity); adversarial ones can neither
+        bloat peers.json nor plant control/escape bytes in it.
+        """
+        clean = {}
+        if not isinstance(paths, dict):
+            return clean
+        for name, entry in list(paths.items())[:cls.PATH_MAX_ENTRIES]:
+            name = cls._clean_bounded_str(name)
+            if name is None or not isinstance(entry, dict):
+                continue
+            out = {}
+            for key in cls._PATH_STR_FIELDS:
+                value = cls._clean_bounded_str(entry.get(key))
+                if value is not None:
+                    out[key] = value
+            for key in cls._PATH_NUM_FIELDS:
+                if key not in entry:
+                    continue  # only fields the client actually sent
+                value = entry[key]
+                if isinstance(value, bool):
+                    continue  # bool is an int subclass; not a number here
+                if value is None or isinstance(value, (int, float)):
+                    out[key] = value
+            ladder = entry.get("ladder")
+            if isinstance(ladder, list):
+                out["ladder"] = [s for s in (
+                    cls._clean_bounded_str(x) for x in ladder[:16])
+                    if s is not None]
+            evidence = entry.get("evidence")
+            if isinstance(evidence, dict):
+                out["evidence"] = cls._clean_scalar_dict(evidence)
+            if "netcheck" in entry:
+                # Per-path netcheck fragment: bounded scalars, kept as
+                # GIVEN (expanding into the full netcheck shape would
+                # break round-trip parity — only size/type rules here).
+                nested = entry.get("netcheck")
+                out["netcheck"] = (cls._clean_scalar_dict(nested)
+                                   if isinstance(nested, dict) else None)
+            clean[name] = out
+        return clean
+
     def record_path(self, name_or_uuid, paths):
         """Store per-peer path states reported by a node (report_path).
 
@@ -1503,6 +1601,20 @@ class PeersStore(RoutesStoreMixin, DnsPolicyStoreMixin):
         dashboard ("why is this pair relayed?"). Dashboard metadata
         only — NOT part of the distributed netmap, so no seq bump; but
         it is a file write, so a standby must not perform it.
+
+        The payload is client-controlled and is normalized through
+        _clean_path_report BEFORE the write (t_ddcb6284, PG parity):
+        only whitelisted fields, bounded printable strings, and capped
+        containers ever reach peers.json.
+
+        Migration/scrub note: this normalizes NEW writes only — payloads
+        stored earlier keep their stored bytes until the peer's next
+        report_path REPLACES the whole "paths" key (healthy clients
+        re-report continuously via the R7-T6 snapshot loop), and the
+        read layers keep sanitizing at read time meanwhile. A stale
+        on-disk artifact can be scrubbed offline by loading peers.json,
+        re-writing peers[uid]["paths"] through _clean_path_report, and
+        saving under the writer lease — no schema change is involved.
         """
         ref = self._require_writer("record_path")
         if ref:
@@ -1513,7 +1625,7 @@ class PeersStore(RoutesStoreMixin, DnsPolicyStoreMixin):
                 uid = self.name_index.get(name_or_uuid)
             if uid is None:
                 return False
-            self.peers[uid]["paths"] = paths
+            self.peers[uid]["paths"] = self._clean_path_report(paths)
             self.peers[uid]["paths_updated"] = time.time()
             self._save_unlocked()
         return True
@@ -1531,6 +1643,9 @@ class PeersStore(RoutesStoreMixin, DnsPolicyStoreMixin):
 
         DIAGNOSIS ONLY: path selection reads handshake state (record_path),
         never this field — a client may claim anything about its NAT.
+        Strings go through the same boundary rule as record_path
+        (bounded AND isprintable, t_ddcb6284/R7-A2); the PG copy of this
+        whitelist (PgStore._clean_netcheck) shares the identical rule.
         Returns False for unknown nodes; True when stored.
         """
         clean = {}
@@ -1542,9 +1657,10 @@ class PeersStore(RoutesStoreMixin, DnsPolicyStoreMixin):
             value = report.get(key)
             if value is None:
                 clean[key] = None
-            elif isinstance(value, str) and len(value) <= 64 and \
-                    "\n" not in value and "\r" not in value:
-                clean[key] = value
+            else:
+                value = self._clean_bounded_str(value)
+                if value is not None:
+                    clean[key] = value
         with self.lock:
             uid = self.peers.get(name_or_uuid, {}).get("uuid")
             if uid is None:
