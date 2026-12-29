@@ -44,7 +44,7 @@ CLK_TCK = os.sysconf("SC_CLK_TCK")
 
 STATE = os.path.join(HERE, ".labstate.json")
 PIDFILE = os.path.join(HERE, ".lab_pids")
-# G5 (gate acceptance): no process-name kills (pkill/killall). Lab pids are
+# G5 (gate acceptance): no process-NAME sweep kills. Lab pids are
 # recorded by spawn() into PIDFILE and reaped by PID below; the cmdline
 # marker check guards against killing a recycled pid that is no longer ours.
 LAB_CMD_MARKERS = ("s5-0-relay-dataplane/", "ping -q -i 1 10.77.0.")
@@ -87,7 +87,7 @@ def build():
 
 def down(quiet=False):
     # G5: PID-tracked reap (see reap()) instead of the old path-pattern
-    # pkill sweeps for relay/shim/punch processes and the self-directed
+    # old name-sweep kills for relay/shim/punch processes and the self-directed
     # dummy-lane pings (10.77.0.9x) / unroutable MTU probes (10.77.0.10x)
     # that never get ICMP replies and used to accumulate across runs
     # (harness bug #2).
@@ -157,7 +157,7 @@ def kill_pids(pids):
 def reap():
     """Kill lab processes recorded by spawn() (this or a previous run).
 
-    Replaces the old path-pattern pkill sweeps: each pid from the pidfile
+    Replaces the old path-pattern sweep kills: each pid from the pidfile
     is verified against /proc/<pid>/cmdline before its process group is
     killed, so a recycled pid that no longer runs a lab command is left
     alone.

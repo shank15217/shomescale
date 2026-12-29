@@ -3,11 +3,34 @@
 import json
 import os
 import sys
+import time
 import unittest.mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 import client_daemon
+
+
+class _StopOnSleepTime:
+    """`time`-module proxy installed INTO client_daemon's namespace.
+
+    sleep() flips the daemon stop flag; every other attribute passes to the
+    real module. NEVER patch client_daemon.time.sleep instead: that patches
+    the stdlib time module GLOBALLY, so a background thread leaked by an
+    earlier test file (e.g. the live NAT relay matrix rows) trips
+    _stop_requested the instant it sleeps, and the daemon exits before its
+    first generate_conf/report_path (parity-E2 full-suite red, 3-5 tests of
+    this file failing only when acceptance/test_nat_relay_matrix ran first).
+    """
+
+    def __init__(self, real):
+        self._real = real
+
+    def sleep(self, seconds):
+        client_daemon._stop_requested = True
+
+    def __getattr__(self, name):
+        return getattr(self._real, name)
 
 
 BASE_CONFIG = {
@@ -63,10 +86,8 @@ def _drive_one_loop(tmp_path, features=None, extra_config=None,
              unittest.mock.patch.object(client_daemon, "verify_listening_port",
                                         return_value=True), \
              unittest.mock.patch.object(client_daemon, "RouteManager") as m_mgr, \
-             unittest.mock.patch.object(client_daemon.time, "sleep",
-                                        side_effect=lambda s: setattr(
-                                            client_daemon, "_stop_requested",
-                                            True)):
+             unittest.mock.patch.object(client_daemon, "time",
+                                        _StopOnSleepTime(time)):
             if tick_raises is not None:
                 m_mgr.return_value.tick.side_effect = tick_raises
             client_daemon.run(config, config_file, "127.0.0.1", 10000)
@@ -156,10 +177,8 @@ def _drive_nat(tmp_path, features=None, extra_config=None, tick_result=None):
              unittest.mock.patch.object(client_daemon, "verify_listening_port",
                                         return_value=True), \
              unittest.mock.patch.object(client_daemon, "PathManager") as m_path, \
-             unittest.mock.patch.object(client_daemon.time, "sleep",
-                                        side_effect=lambda s: setattr(
-                                            client_daemon, "_stop_requested",
-                                            True)):
+             unittest.mock.patch.object(client_daemon, "time",
+                                        _StopOnSleepTime(time)):
             if tick_result is not None:
                 m_path.return_value.tick.return_value = tick_result
                 m_path.return_value.state_snapshot.return_value = {
