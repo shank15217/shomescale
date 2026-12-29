@@ -89,6 +89,11 @@ ALLOWLIST = {
         "above) and ShimB binds an EPHEMERAL (port 0) underlay socket so the "
         "relay observes the node's real NAT tuple; ShimB's injection sockets "
         "are 127.0.0.1-only by construction. Added on R6.2b t_6de6296b",
+    "test_netns_r62c_relayb.py": "bind() appears inside quoted python "
+        "scripts (TLS splice + challenge broker) executed via 'ip netns "
+        "exec' INSIDE the isolated s62_* netns testbed, torn down with the "
+        "namespaces (never a host listener); same pattern as "
+        "test_netns_s4b_ladder.py; R6.2c t_cd9710af",
 }
 
 LOOPBACK_TOKENS = ("127.0.0.1", "localhost", "LOOPBACK", "::1")

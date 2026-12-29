@@ -163,7 +163,12 @@ PEER_ACTIONS = frozenset({"hello", "get_peers", "get_keys", "rotate",
                           # get_relay_map hands out the DERPMap-shaped relay
                           # map, report_home_region stores the node's home
                           # region for redistribution in get_peers.
-                          "get_relay_map", "report_home_region"})
+                          "get_relay_map", "report_home_region",
+                          # R6.2c: option-B bind challenge fetch — the node
+                          # proves allocation-possession by reading ITS OWN
+                          # challenge over this authenticated channel
+                          # (client_relayb.control_channel_challenge).
+                          "relayb_challenge"})
 
 
 # Window during which a peer's PREVIOUS key may still authenticate, solely

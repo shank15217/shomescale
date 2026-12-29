@@ -1007,6 +1007,13 @@ def _run_daemon(config, config_file, server_host=None, server_port=None):
         try:
             req = {"action": "hello", "uuid": node_id,
                    "port": config["listen_port"]}
+            # R6.2c: announce that this node runs a relay-B shim. The
+            # server marks the AUTHENTICATED node key capable and only
+            # then projects pair allocations (relay_b_vni) into the
+            # netmap; nodes without the field never see a RELAY_UDP
+            # candidate (client_relayb keys the rung off that field).
+            if relay_b_bridge is not None:
+                req["relay_b"] = True
             # Include local endpoint for LAN-direct mesh
             if local_ip:
                 req["local_endpoint"] = f"{local_ip}:{config['listen_port']}"

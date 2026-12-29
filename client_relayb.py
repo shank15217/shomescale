@@ -186,18 +186,29 @@ class RelayBBridge:
         return base64.b64decode(pub, validate=True)
 
     def ladder_endpoints(self) -> Dict[str, str]:
-        """{directory pubkey: relay endpoint} — ONLY for bound peers.
+        """{directory pubkey: WG endpoint} — ONLY for bound peers.
 
         This mapping IS the ladder's RELAY_UDP candidate set; peers that
         were ungranted, timed out or were never bound are absent, which
         is exactly the ladder's "candidate vanished -> demote" signal.
+
+        The VALUE is the endpoint the daemon must put on the WG peer
+        (R6.2c): the peer's LOOPBACK INJECTION port, not the relay
+        address. ``client_wireguard.generate_conf`` treats an aim as
+        literally the endpoint, and the kernel WG handshake must land on
+        the shim socket that owns the framing — pointing wg0 at the
+        relay's own host:port would send raw WG into a relay that only
+        parses 70-byte framed datagrams, and the rung would never carry
+        traffic. The shim->relay underlay is owned by ShimB alone.
         """
         out = {}
         with self._lock:
             for pub in self._vnis:
                 try:
-                    if self.shim.peer_state(self._raw(pub)) == "bound":
-                        out[pub] = self.relay_endpoint
+                    raw = self._raw(pub)
+                    if self.shim.peer_state(raw) == "bound":
+                        out[pub] = "127.0.0.1:%d" % \
+                            self.shim.peer_inject_port(raw)
                 except (KeyError, binascii.Error, ValueError):
                     continue
         return out

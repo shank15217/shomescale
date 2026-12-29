@@ -402,10 +402,13 @@ class PathManager:
         RELAY_UDP candidate (R6.2b): ``relay_b`` — a mapping
         ``{pubkey: "host:port"}`` of peers this node holds a live, BOUND
         option-B allocation toward (the daemon feeds it from
-        ``client_relayb.RelayBBridge.ladder_endpoints()``, which reports
-        only currently-bound shim peers). A grant that revokes or a bind
-        that dies simply vanishes from the mapping, and the next ``sync``
-        demotes the peer off the rung (R6.2 "demotion on recheck").
+        ``client_relayb.RelayBBridge.ladder_endpoints()``; since R6.2c the
+        mapped value is the peer's LOOPBACK INJECTION port — the endpoint
+        the WG peer must actually use, because ``generate_conf`` applies
+        an aim verbatim and only the shim socket speaks framed B). A
+        grant that revokes or a bind that dies simply vanishes from the
+        mapping, and the next ``sync`` demotes the peer off the rung
+        (R6.2 "demotion on recheck").
         RELAY_TLS candidate: the control-plane ``endpoint`` — the address
         the peer is reachable at via the always-available TLS-framed
         fallback relay (S5a = ADR option C).

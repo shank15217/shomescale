@@ -383,13 +383,18 @@ class TestRelayRestart:
         try:
             bridge.sync_peers([{"name": "b", "pubkey": PUB_B,
                                 "relay_b_vni": VNI}])
-            assert bridge.ladder_endpoints() == {PUB_B: bpair.endpoint}
+            # R6.2c: the reported endpoint is the WG endpoint the daemon
+            # must apply — the peer's LOOPBACK INJECTION port (aim IS the
+            # wg endpoint; the relay address would receive raw WG it
+            # cannot parse). Key-set semantics unchanged.
+            inj = "127.0.0.1:%d" % bridge.shim.peer_inject_port(PUB_RAW_B)
+            assert bridge.ladder_endpoints() == {PUB_B: inj}
             bpair.restart_server()
             # traffic resumes over the persisted bindings, no re-handshake
             assert bpair.exchange(b"after-restart") == b"after-restart"
             # the bridge's peer is still bound => the ladder candidate set
             # (and therefore the ladder SHAPE) is unchanged across restart
-            assert bridge.ladder_endpoints() == {PUB_B: bpair.endpoint}
+            assert bridge.ladder_endpoints() == {PUB_B: inj}
         finally:
             bridge.close()
 
@@ -540,13 +545,15 @@ class TestBridgeCandidateWiring:
                                 "relay_b_vni": VNI},
                                {"name": "c", "pubkey": PUB_A}])  # no vni
             eps = bridge.ladder_endpoints()
-            assert eps == {PUB_B: bpair.endpoint}
+            # R6.2c: value = loopback injection port (see TestRelayRestart)
+            inj = "127.0.0.1:%d" % bridge.shim.peer_inject_port(PUB_RAW_B)
+            assert eps == {PUB_B: inj}
             peers = [{"name": "b", "pubkey": PUB_B, "endpoint": C_EP,
                       "nat_type": "symmetric"},
                      {"name": "c", "pubkey": PUB_A, "endpoint": C_EP}]
             ctxs = cp.PathManager().peer_contexts(peers, relay_b=eps)
             by_name = {c["name"]: c for c in ctxs}
-            assert by_name["b"][cp.RELAY_UDP] == bpair.endpoint
+            assert by_name["b"][cp.RELAY_UDP] == inj
             assert by_name["c"][cp.RELAY_UDP] is None
             assert by_name["b"][cp.RELAY_TLS] == C_EP
         finally:
