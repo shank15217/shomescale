@@ -263,11 +263,21 @@ class Lab:
             fm.ns_exec(ns, "ip", "link", "set", "wg0", "up")
             keys[side] = (priv, pub)
             keys[side + "_mesh"] = mesh
+        # /32 mesh addressing needs the explicit peer routes or the mesh is
+        # simply "Network is unreachable" (same pitfall as the S4b harness)
+        fm.ns_exec(fm.NS_C, "ip", "route", "add",
+                   fm.MESH["s"] + "/32", "dev", "wg0", check=False)
+        fm.ns_exec(fm.NS_S, "ip", "route", "add",
+                   fm.MESH["c"] + "/32", "dev", "wg0", check=False)
         self.keys = keys
 
     def wg_add_peer(self, ns, priv_side, peer_pub, endpoint):
-        fm.ns_exec(ns, "wg", "set", "wg0", "peer", peer_pub, "endpoint",
-                   endpoint, "persistent-keepalive", "25")
+        # allowed-ips is what makes WG route the mesh at all: without it
+        # the peer carries no payload (handshake only) and mesh pings die
+        remote = fm.MESH["s"] if priv_side == "c" else fm.MESH["c"]
+        fm.ns_exec(ns, "wg", "set", "wg0", "peer", peer_pub, "allowed-ips",
+                   remote + "/32", "endpoint", endpoint,
+                   "persistent-keepalive", "25")
 
     def wg_set_endpoint(self, ns, peer_pub, endpoint):
         fm.ns_exec(ns, "wg", "set", "wg0", "peer", peer_pub, "endpoint",
@@ -492,6 +502,17 @@ def test_ac1_variance_direct_rate_delta(lab):
         records.append(run_attempt(lab, False, i + 1000))
     on, off = _rate_rows(records)
     delta = on["rate"] - off["rate"]
+    # measurement-first: the report captures the numbers even when an
+    # acceptance assert below fails (a failed citable run must still be
+    # diagnosable from its JSON)
+    report = os.environ.get("SHOMESCALE_D13V_REPORT")
+    if report:
+        with open(report, "w") as f:
+            json.dump({"lab": "d13v-variance-l2", "n_per_arm": N_ATTEMPTS,
+                       "budget": LAB_BUDGET, "rate_pps": LAB_RATE,
+                       "spray_on": on, "spray_off": off,
+                       "delta": round(delta, 4), "records": records}, f,
+                      indent=1)
     assert delta >= 0.30, "AC1: spray delta %.2f < 0.30 (on=%r off=%r)" % (
         delta, on, off)
     assert on["ci95"][1] < off["ci95"][0] or off["ci95"][1] < on["ci95"][0], \
@@ -505,14 +526,6 @@ def test_ac1_variance_direct_rate_delta(lab):
             assert r["budget_max"] <= LAB_BUDGET
             # both sides spray at most budget packets per attempt window
             assert r["packets_sent"] <= 2 * LAB_BUDGET + 64, r
-    report = os.environ.get("SHOMESCALE_D13V_REPORT")
-    if report:
-        with open(report, "w") as f:
-            json.dump({"lab": "d13v-variance-l2", "n_per_arm": N_ATTEMPTS,
-                       "budget": LAB_BUDGET, "rate_pps": LAB_RATE,
-                       "spray_on": on, "spray_off": off,
-                       "delta": round(delta, 4), "records": records}, f,
-                      indent=1)
 
 
 def test_ac4_symmetric_pair_stays_relay(lab):
