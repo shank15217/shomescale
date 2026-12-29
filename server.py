@@ -2300,8 +2300,13 @@ def stop_server(pid_file):
 # CLI
 # ---------------------------------------------------------------------------
 
-def main():
-    parser = argparse.ArgumentParser(description="shomescale server")
+def build_server_parser() -> argparse.ArgumentParser:
+    """Build the coordinator CLI surface (`server.py`). O1: same rationale
+    as client.build_client_parser — tests/test_cli_parity.py cross-checks
+    these verbs against docs/CLI.md."""
+    parser = argparse.ArgumentParser(
+        prog="shomescale-server",
+        description="shomescale server (coordinator)")
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     sp = subparsers.add_parser("start", help="Start the server")
@@ -2650,7 +2655,11 @@ def main():
     w_rm = webhook_sub.add_parser("remove", parents=[net],
                                   help="Remove a webhook")
     w_rm.add_argument("--id", required=True)
+    return parser
 
+
+def main():
+    parser = build_server_parser()
     args = parser.parse_args()
 
     pid_file = os.path.abspath("server.pid")

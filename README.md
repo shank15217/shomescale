@@ -39,8 +39,8 @@ See [shomescale-architecture.html](shomescale-architecture.html) for the full in
 
 | Module | Purpose |
 |--------|---------|
-| `server.py` | Server entry point (TCP + HTTP + DNS) |
-| `client.py` | Client CLI (register, start, stop, status) |
+| `server.py` | Server entry point (TCP + HTTP + DNS) + coordinator CLI (`shomescale-server` verbs) |
+| `client.py` | Canonical `shomescale` client CLI — one surface for the full verb union (register/up/start/stop/status, lock, serve, ssh, install-host, diag, state, update, …); full reference in [docs/CLI.md](docs/CLI.md) |
 | `client_daemon.py` | Background daemon (heartbeat, peer sync, key rotation detection) |
 | `client_wireguard.py` | WireGuard interface management |
 | `client_dns.py` | DNS forwarding setup (dnsmasq) |
