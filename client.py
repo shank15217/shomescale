@@ -1313,6 +1313,181 @@ def _parse_trust(spec):
     return out
 
 
+def _exit_detect_dns_ip():
+    """First routable nameserver from resolv.conf (bypass candidate)."""
+    import ipaddress
+    try:
+        with open("/etc/resolv.conf") as f:
+            for line in f:
+                parts = line.split()
+                if len(parts) >= 2 and parts[0] == "nameserver":
+                    ip = parts[1]
+                    try:
+                        ipaddress.ip_address(ip)
+                    except ValueError:
+                        continue
+                    if not ip.startswith("127.") and ip != "::1":
+                        return ip
+    except OSError:
+        pass
+    return None
+
+
+def _exit_peer_auth(config, state_dir):
+    """Authenticated peer identity for get_peers (same rules as status)."""
+    if not config.get("uuid"):
+        return None
+    if config.get("privkey"):
+        return {"uuid": config["uuid"], "privkey": config["privkey"]}
+    import shomescale_identity as ident
+    if os.path.exists(os.path.join(state_dir, ident.NODE_KEY_FILE)):
+        node_priv, _ = ident.load_or_create_node_key(state_dir)
+        return {"uuid": config["uuid"], "privkey": node_priv}
+    return None
+
+
+def cmd_exit(args, paths):
+    """`shomescale exit enable|disable|status` — S3-C exit data plane.
+
+    enable is the dangerous direction and CONFIRMS: it routes ALL
+    internet egress through a third-party node. It also refuses without
+    the feature grant (features.json exit.enabled), without root, and —
+    non-interactively — without --yes. The module-level preflight then
+    refuses again unless the control-path bypass is installed AND the
+    control plane answers through it.
+    """
+    import client_exit
+    import socket
+    from client_features import load_features
+
+    state_dir = os.path.dirname(paths["config"]) or "."
+    config = _load_config(paths["config"]) or {}
+    feats = load_features(os.path.join(state_dir, "features.json"))
+    exit_feats = feats.get("exit") or {}
+    verb = args.exit_command
+
+    def _fail(msg, code=1):
+        print(f"error: {msg}", file=sys.stderr)
+        sys.exit(code)
+
+    server_host = config.get("server_host")
+    server_port = config.get("server_port", shared.DEFAULT_PORT)
+    server_ip = None
+    if server_host:
+        try:
+            server_ip = socket.gethostbyname(str(server_host))
+        except OSError:
+            _fail(f"cannot resolve control server {server_host!r}")
+
+    if verb == "status":
+        out = dict(client_exit.load_exit_state(config))
+        out.update(client_exit.exit_status(server_ip=server_ip))
+        if getattr(args, "json", False):
+            print(json.dumps(out, indent=2, sort_keys=True))
+        else:
+            print(f"exit enabled:    {out['enabled']} "
+                  f"(peer: {out.get('peer_name') or out.get('peer_uuid') or '-'}, "
+                  f"kill switch: {out['kill_switch']}, "
+                  f"route_ipv6: {out['route_ipv6']})")
+            print(f"interface up:    {out['interface_up']} "
+                  f"(fwmark {out['fwmark'] or '-'})")
+            print(f"kill switch:     "
+                  f"{'drop rule installed' if out['kill_switch_rule'] else 'ABSENT'}")
+            print(f"bypass rules:    {out['bypass_rules'] or 'none'}")
+            if out["control_route_get"]:
+                via = client_exit.EXIT_INTERFACE
+                print(f"control route:   {out['control_route_get']}"
+                      + ("   <== LEAK: via " + via
+                         if out["control_via_exit"] else ""))
+        return 0
+
+    if verb == "disable":
+        if os.geteuid() != 0:
+            _fail("exit disable needs root (wg-quick down)")
+        res = client_exit.disable_exit(server_ip=server_ip,
+                                       dns_ip=_exit_detect_dns_ip())
+        _save_config(paths["config"],
+                     client_exit.update_exit_config(config, None))
+        print("exit disabled: wg-quick down in %.2fs, bypass removed, "
+              "selection cleared in config.json" % res["down_seconds"])
+        return 0 if res["ok"] else 1
+
+    # --- enable ----------------------------------------------------------
+    if not exit_feats.get("enabled"):
+        _fail("exit feature is not enabled for this node (features.json: "
+              'exit.enabled = true)', code=2)
+    kill_switch = bool(exit_feats.get("kill_switch", True))
+    node = args.node or config.get("exit_node")
+    if not node:
+        _fail("no exit node named and none selected in config.json",
+              code=2)
+    if not config.get("privkey") or not config.get("internal_ip"):
+        _fail("register first (need WG keys + internal_ip in config.json)",
+              code=2)
+    if os.geteuid() != 0:
+        _fail("exit enable needs root (wg-quick, ip rule, sysctl, nft)")
+    if not args.yes:
+        print("This routes ALL internet egress through "
+              f"'{node}'. The control plane, LAN{'' if not kill_switch else ' and kill-switch exemptions'} "
+              "stay direct.")
+        if sys.stdin.isatty():
+            if input("Proceed? [y/N] ").strip().lower() not in ("y", "yes"):
+                print("aborted")
+                return 1
+        else:
+            _fail("non-interactive enable requires --yes", code=2)
+
+    peer_auth = _exit_peer_auth(config, state_dir)
+    if peer_auth is None:
+        _fail("no authenticated identity (uuid + node key) — re-register",
+              code=2)
+    from shomescale_auth import authed_request
+    import shomescale_transport
+    insecure = bool(config.get("server_plaintext"))
+    try:
+        resp = authed_request(server_host, server_port,
+                              {"action": "get_peers"}, peer=peer_auth,
+                              server_fingerprint=(
+                                  config.get("server_fingerprint") or None),
+                              insecure_plaintext=insecure,
+                              tls=not insecure)
+    except (shomescale_transport.TransportError, OSError) as e:
+        _fail(f"control-plane fetch failed: {e}")
+    if resp.get("status") != "ok":
+        _fail("get_peers failed: %s"
+              % resp.get("msg", resp.get("code")))
+    target, err = client_exit.resolve_exit_target(
+        resp["peers"], str(node), own_name=config.get("name"))
+    if err:
+        _fail(err)
+
+    dns_ip = args.dns_ip or _exit_detect_dns_ip()
+    res = client_exit.enable_exit(
+        privkey=config["privkey"], client_ip=config["internal_ip"],
+        target=target, server_ip=server_ip, control_port=server_port,
+        dns_ip=dns_ip, lan_cidrs=list(args.lan) or None,
+        kill_switch=kill_switch, conf_dir=args.conf_dir)
+    if not res["ok"]:
+        for r in res["refusals"]:
+            print(f"refused: {r}", file=sys.stderr)
+        return 1
+    state = {"enabled": True, "peer_uuid": target.get("uuid"),
+             "peer_name": target.get("name"),
+             "kill_switch": kill_switch, "route_ipv6": False,
+             "applied_at": int(time.time())}
+    _save_config(paths["config"],
+                 client_exit.update_exit_config(config, state))
+    print(f"exit ENABLED via {target['name']} ({target['endpoint']}): "
+          f"{client_exit.EXIT_INTERFACE} up, default egress through the "
+          f"exit; kill switch {'on' if kill_switch else 'OFF'}; "
+          "control bypass pref %d%s"
+          % (client_exit.RULE_PREF_CONTROL,
+             ("/%d" % client_exit.RULE_PREF_DNS) if dns_ip else ""))
+    print("note: armed revert (§7.2) lands with S3-D; verify reachability "
+          "before closing this session")
+    return 0
+
+
 def cmd_lock(args, paths):
     import shomescale_lock as lockmod
     op = args.lock_command
@@ -1750,6 +1925,36 @@ def build_client_parser() -> argparse.ArgumentParser:
     p_dns_query.add_argument("--type", default="A", choices=("A", "AAAA"))
     p_dns_query.add_argument("--json", action="store_true")
 
+    # --- S3-C: exit node data plane --------------------------------------
+    p_exit = subparsers.add_parser(
+        "exit", help="exit node: enable|disable|status (dedicated wg-exit0)")
+    exit_sub = p_exit.add_subparsers(dest="exit_command", required=True)
+    p_ex_en = exit_sub.add_parser(
+        "enable", help="route ALL internet egress through an approved "
+                       "exit node (confirmation required)")
+    p_ex_en.add_argument("node", nargs="?", default=None,
+                         help="exit node name/uuid (default: current "
+                              "exit_node selection in config.json)")
+    p_ex_en.add_argument("--yes", action="store_true",
+                         help="skip the confirmation prompt (required "
+                              "non-interactively)")
+    p_ex_en.add_argument("--lan", action="append", default=[],
+                         metavar="CIDR",
+                         help="extra LAN CIDR exempted from the kill "
+                              "switch (repeatable)")
+    p_ex_en.add_argument("--dns-ip", default=None,
+                         help="remote DNS server to bypass (default: "
+                              "auto-detect from resolv.conf)")
+    p_ex_en.add_argument("--conf-dir", default="/etc/wireguard",
+                         help="directory for the rendered wg-exit0.conf")
+    p_ex_dis = exit_sub.add_parser(
+        "disable", help="wg-quick down wg-exit0, restore the original "
+                        "default route, flush the kill switch")
+    p_ex_st = exit_sub.add_parser(
+        "status", help="local exit dataplane state (no control-plane "
+                       "round-trip)")
+    p_ex_st.add_argument("--json", action="store_true")
+
     # --- P9: service lifecycle -------------------------------------------
     p_wait = subparsers.add_parser(
         "wait", help="block until this node is online (exit 0) or timeout")
@@ -1847,6 +2052,8 @@ def main():
         sys.exit(cmd_set(args, paths))
     elif args.command == "dns":
         sys.exit(cmd_dns(args, paths))
+    elif args.command == "exit":
+        sys.exit(cmd_exit(args, paths))
     elif args.command == "wait":
         import shomescale_lifecycle
         ok = shomescale_lifecycle.wait_online(

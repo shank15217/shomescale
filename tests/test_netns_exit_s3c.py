@@ -1,0 +1,409 @@
+"""shomescale S3-C L2 netns tests: the exit data plane on the real kernel.
+
+Topology (design §8 L2; SKIP-guarded root + SHOMESCALE_NETNS_TESTS=1):
+
+    [s3c_cli 172.16.0.2] --veth-- [s3c_net 172.16.0.1 = ROUTER+EXIT NODE]
+        control server 172.16.9.9 and DNS 172.16.8.8 live on s3c_net's lo
+        (REACHED ONLY VIA THE DEFAULT ROUTE — so the pref-100/101 bypass
+        rules are load-bearing, exactly the T7 threat model);
+        [s3c_net n1 10.99.91.1] --veth-- [s3c_int 10.99.91.2, lo 203.0.113.9
+        fake internet with an HTTP sink on :8099].
+
+Covers every S3-C acceptance row:
+  * curl egresses via wg-exit0 (route lookup + real wg transfer counters);
+  * `ip route get <server_ip>` does NOT use wg-exit0 (T7);
+  * preflight REFUSES enable when the control plane is unreachable, and
+    leaves no dataplane residue;
+  * rp_filter=1 on wg-exit0 FAILS where the documented sysctls
+    (all=2 + iface=0) succeed — proving they are necessary, not cargo;
+  * kill switch drops outbound (counter-attributed) when the exit dies
+    under the client instead of leaking to the old default;
+  * down restores the original default in <1 s and control stays
+    reachable.
+
+Driven through the real :mod:`client_exit` module via
+``netns_runner(ns)`` — the same code path the CLI dispatches.
+"""
+import json
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import time
+
+import pytest
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+
+import client_exit  # noqa: E402
+from shomescale_exit import render_exit_dataplane  # noqa: E402
+
+pytestmark = pytest.mark.skipif(
+    not (os.geteuid() == 0
+         and os.environ.get("SHOMESCALE_NETNS_TESTS") == "1"
+         and shutil.which("ip") and shutil.which("nft")
+         and shutil.which("wg") and shutil.which("wg-quick")
+         and shutil.which("curl")),
+    reason="needs root + ip/nft/wg/wg-quick/curl + SHOMESCALE_NETNS_TESTS=1")
+
+CLI, NET, INT = "s3c_cli", "s3c_net", "s3c_int"
+SCRATCH = "/tmp/s3ct"
+CONF_DIR = os.path.join(SCRATCH, "etc-wireguard")
+
+CLIENT_IP = "100.64.71.10"
+EXIT_IP = "100.64.71.1"
+GW = "172.16.0.1"
+SERVER_IP = "172.16.9.9"      # control plane, ONLY reachable via default
+DNS_IP = "172.16.8.8"         # remote resolver, likewise
+INTERNET = "203.0.113.9"
+CTRL_PORT = 8443
+HTTP_PORT = 8099
+
+
+_IP_SUBCMDS = ("link", "addr", "route", "rule", "-j", "-4", "-6")
+
+
+def _run(ns, argv, check=False):
+    argv = [str(a) for a in argv]
+    if argv[0] in _IP_SUBCMDS:
+        argv = ["ip"] + argv
+    proc = subprocess.run(["ip", "netns", "exec", ns] + argv,
+                          capture_output=True, text=True)
+    if check and proc.returncode != 0:
+        raise AssertionError("cmd %r in %s failed: %s"
+                             % (argv, ns, proc.stderr.strip()))
+    return proc
+
+
+def _gj(ns, *argv):
+    p = _run(ns, ["ip", "-j"] + [str(a) for a in argv])
+    try:
+        return json.loads(p.stdout or "[]")
+    except json.JSONDecodeError:
+        return []
+
+
+def _keypair():
+    priv = subprocess.run(["wg", "genkey"], capture_output=True,
+                          text=True, check=True).stdout.strip()
+    pub = subprocess.run(["wg", "pubkey"], input=priv, capture_output=True,
+                         text=True, check=True).stdout.strip()
+    return priv, pub
+
+
+CTRL_SRC = (
+    "import socket,sys\n"
+    "s=socket.socket(); s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)\n"
+    "s.bind((sys.argv[1],int(sys.argv[2]))); s.listen(8)\n"
+    "print('ready',flush=True)\n"
+    "while True:\n"
+    "    c,_=s.accept(); c.close()\n"
+)
+HTTP_SRC = (
+    "import socket\n"
+    "s=socket.socket(); s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)\n"
+    "s.bind(('0.0.0.0',%d)); s.listen(8)\n"
+    "print('ready',flush=True)\n"
+    "while True:\n"
+    "    c,_=s.accept()\n"
+    "    try:\n"
+    "        c.recv(2048)\n"
+    "        c.sendall(b'HTTP/1.0 200 OK\\r\\nContent-Length: 2\\r\\n\\r\\nOK')\n"
+    "    except OSError: pass\n"
+    "    c.close()\n" % HTTP_PORT
+)
+
+
+class Topo:
+    def __init__(self):
+        self.ctrl_proc = None
+        self.http_proc = None
+        self.client_priv, self.client_pub = _keypair()
+        self.exit_priv, self.exit_pub = _keypair()
+        self.run_cli = client_exit.netns_runner(CLI)
+        self.run_net = client_exit.netns_runner(NET)
+        self.enabled = False
+
+
+def _wait_port(ns, host, port, want_open=True, timeout=6.0):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        p = _run(ns, [sys.executable, "-c", client_exit._PROBE_SRC, host,
+                      str(port), "0.5"])
+        if (p.returncode == 0) == want_open:
+            return True
+        time.sleep(0.2)
+    return False
+
+
+@pytest.fixture(scope="module")
+def topo():
+    subprocess.run(["modprobe", "wireguard"], capture_output=True)
+    shutil.rmtree(SCRATCH, ignore_errors=True)
+    os.makedirs(CONF_DIR)
+    for ns in (CLI, NET, INT):
+        subprocess.run(["ip", "netns", "add", ns], capture_output=True)
+        _run(ns, ["link", "set", "lo", "up"])
+    # underlay cli <-> net (created from the HOST netns; each end lands in
+    # its own namespace)
+    subprocess.run(["ip", "link", "add", "n0", "netns", NET, "type", "veth",
+                    "peer", "name", "c0", "netns", CLI],
+                   capture_output=True, text=True, check=True)
+    _run(NET, ["link", "set", "n0", "up"], check=True)
+    _run(CLI, ["link", "set", "c0", "up"], check=True)
+    _run(NET, ["addr", "add", "%s/24" % GW, "dev", "n0"], check=True)
+    _run(CLI, ["addr", "add", "172.16.0.2/24", "dev", "c0"], check=True)
+    _run(CLI, ["route", "add", "default", "via", GW], check=True)
+    # router <-> internet
+    subprocess.run(["ip", "link", "add", "n1", "netns", NET, "type", "veth",
+                    "peer", "name", "i0", "netns", INT],
+                   capture_output=True, text=True, check=True)
+    _run(NET, ["link", "set", "n1", "up"], check=True)
+    _run(INT, ["link", "set", "i0", "up"], check=True)
+    _run(NET, ["addr", "add", "10.99.91.1/24", "dev", "n1"], check=True)
+    _run(INT, ["addr", "add", "10.99.91.2/24", "dev", "i0"], check=True)
+    _run(INT, ["route", "add", "default", "via", "10.99.91.2"], check=True)
+    _run(INT, ["addr", "add", "%s/32" % INTERNET, "dev", "lo"], check=True)
+    # control plane + resolver on the router's lo, beyond the default route
+    _run(NET, ["addr", "add", "%s/32" % SERVER_IP, "dev", "lo"], check=True)
+    _run(NET, ["addr", "add", "%s/32" % DNS_IP, "dev", "lo"], check=True)
+    _run(NET, ["route", "add", "default", "via", "10.99.91.2"], check=True)
+    _run(NET, ["sysctl", "-qw", "net.ipv4.ip_forward=1"], check=True)
+    # baseline router policy (pre-exit): everything forwards+masquerades
+    base = os.path.join(SCRATCH, "baseline.nft")
+    with open(base, "w") as f:
+        f.write('table inet s3cbase {\n'
+                '  chain f {\n'
+                '    type filter hook forward priority filter; '
+                'policy accept;\n'
+                '  }\n'
+                '  chain p {\n'
+                '    type nat hook postrouting priority srcnat; '
+                'policy accept;\n'
+                '    oifname "n1" masquerade;\n'
+                '  }\n'
+                '}\n')
+    subprocess.run(["ip", "netns", "exec", NET, "nft", "-f", base],
+                   capture_output=True, text=True, check=True)
+    t = Topo()
+    t.http_proc = subprocess.Popen(
+        ["ip", "netns", "exec", INT, sys.executable, "-c", HTTP_SRC])
+    assert _wait_port(INT, "127.0.0.1", HTTP_PORT), "http sink did not start"
+    t.ctrl_proc = subprocess.Popen(
+        ["ip", "netns", "exec", NET, sys.executable, "-c", CTRL_SRC,
+         SERVER_IP, str(CTRL_PORT)])
+    assert _wait_port(CLI, SERVER_IP, CTRL_PORT), "control plane did start"
+    yield t
+    for proc in (t.ctrl_proc, t.http_proc):
+        if proc and proc.poll() is None:
+            proc.kill()
+    subprocess.run(["sh", "-c",
+                    "nft delete table inet s3cbase 2>/dev/null;"
+                    " nft delete table inet shomescale_exit 2>/dev/null"],
+                   capture_output=True)
+    for ns in (CLI, NET, INT):
+        subprocess.run(["ip", "netns", "del", ns], capture_output=True)
+    shutil.rmtree(SCRATCH, ignore_errors=True)
+
+
+def start_control(t):
+    t.ctrl_proc = subprocess.Popen(
+        ["ip", "netns", "exec", NET, sys.executable, "-c", CTRL_SRC,
+         SERVER_IP, str(CTRL_PORT)])
+    assert _wait_port(CLI, SERVER_IP, CTRL_PORT)
+
+
+def stop_control(t):
+    t.ctrl_proc.terminate()
+    t.ctrl_proc.wait(timeout=5)
+    assert _wait_port(CLI, SERVER_IP, CTRL_PORT, want_open=False)
+
+
+def enable(t, **kw):
+    kw.setdefault("privkey", t.client_priv)
+    kw.setdefault("client_ip", CLIENT_IP)
+    kw.setdefault("target", {"name": "exitbox", "uuid": "u-exit",
+                             "pubkey": t.exit_pub,
+                             "endpoint": "%s:51820" % GW})
+    kw.setdefault("server_ip", SERVER_IP)
+    kw.setdefault("control_port", CTRL_PORT)
+    kw.setdefault("dns_ip", DNS_IP)
+    kw.setdefault("conf_dir", CONF_DIR)
+    kw.setdefault("run", t.run_cli)
+    kw.setdefault("probe_dst", INTERNET)
+    return client_exit.enable_exit(**kw)
+
+
+def curl(ns, dst=INTERNET, port=HTTP_PORT, timeout=4):
+    p = _run(ns, ["curl", "-s", "-m", str(timeout), "-o", "/dev/null",
+                  "-w", "%{http_code}", "http://%s:%d/" % (dst, port)])
+    return p.returncode == 0 and p.stdout.strip() == "200"
+
+
+# ---------------------------------------------------------------------------
+# Acceptance rows (ordered: each leaves the state the next depends on)
+# ---------------------------------------------------------------------------
+
+def test_0_baseline_direct_egress(topo):
+    """Pre-exit: the fake internet is reachable DIRECT (so later failures
+    are attributable to the exit, never to the fixture)."""
+    assert curl(CLI)
+
+
+def test_1_preflight_refuses_dead_control_plane(topo):
+    """Acceptance: refuse to enable when control connect fails — with NO
+    dataplane residue (design §4.3.2, the no-lockout gate)."""
+    stop_control(topo)
+    try:
+        res = enable(topo)
+        assert res["ok"] is False
+        assert any("control-plane TCP connect" in r for r in res["refusals"])
+        assert _run(CLI, ["link", "show", "wg-exit0"]).returncode != 0
+        prefs = [r.get("priority") for r in _gj(CLI, "rule", "show")]
+        assert client_exit.RULE_PREF_CONTROL not in prefs  # bypass rolled back
+        assert curl(CLI)  # the node still works exactly as before
+    finally:
+        start_control(topo)
+
+
+def test_2_enable_and_egress_via_wg_exit0(topo):
+    """Acceptance: curl egresses via wg-exit0 (route lookup AND the exit
+    node's WireGuard transfer counters, not just a config claim)."""
+    # bring up the exit node itself: dedicated interface + S3-B rendered
+    # dataplane applied VERBATIM (placeholder resolved on-host)
+    exit_conf = os.path.join(SCRATCH, "exit-side", "wg-exit0.conf")
+    os.makedirs(os.path.dirname(exit_conf), exist_ok=True)
+    with open(exit_conf, "w") as f:
+        f.write("[Interface]\nAddress = %s/32\nPrivateKey = %s\n"
+                "ListenPort = 51820\n\n[Peer]\nPublicKey = %s\n"
+                "AllowedIPs = %s/32\nPersistentKeepalive = 25\n"
+                % (EXIT_IP, topo.exit_priv, topo.client_pub, CLIENT_IP))
+    p = _run(NET, ["wg-quick", "up", exit_conf])
+    assert p.returncode == 0, p.stderr
+    dp = render_exit_dataplane(EXIT_IP, [CLIENT_IP])
+    res = client_exit.apply_exit_dataplane(
+        dp, run=topo.run_net,
+        nft_path=os.path.join(SCRATCH, "exit-dataplane.nft"))
+    assert res["ok"], res
+    assert res["egress"] == "n1"   # auto:default-route resolved on-host
+
+    rx_before = _wg_rx(NET)
+    res = enable(topo)
+    assert res["ok"], res
+    topo.enabled = True
+    got = _run(CLI, ["route", "get", INTERNET], check=True).stdout
+    assert "dev wg-exit0" in got, got
+    assert curl(CLI)
+    assert _wg_rx(NET) > rx_before, "exit node counted no tunnel traffic"
+
+
+def _wg_rx(ns):
+    p = _run(ns, ["wg", "show", "wg-exit0", "transfer"])
+    total = 0
+    for line in (p.stdout or "").splitlines():
+        for tok in line.split():
+            if tok.endswith("KiB"):
+                total += int(tok.replace("KiB", "")) or 0
+    return total
+
+
+def test_3_control_path_bypass_survives_active_exit(topo):
+    """Acceptance (T7): ip route get <server_ip> does NOT use wg-exit0,
+    the pref-100/101 rules exist, control answers through them, and the
+    kill-switch drop rule is installed."""
+    got = _run(CLI, ["route", "get", SERVER_IP], check=True).stdout
+    assert "wg-exit0" not in got and "dev c0" in got, got
+    got = _run(CLI, ["route", "get", DNS_IP], check=True).stdout
+    assert "wg-exit0" not in got and "dev c0" in got, got
+    rules = {r.get("priority"): r.get("dst") for r in _gj(CLI, "rule",
+                                                          "show")}
+    assert rules[client_exit.RULE_PREF_CONTROL] == SERVER_IP + "/32"
+    assert rules[client_exit.RULE_PREF_DNS] == DNS_IP + "/32"
+    assert client_exit.tcp_probe(topo.run_cli, SERVER_IP, CTRL_PORT)
+    st = client_exit.exit_status(conf_path=os.path.join(CONF_DIR,
+                                                        "wg-exit0.conf"),
+                                 server_ip=SERVER_IP, run=topo.run_cli)
+    assert st["interface_up"] and st["fwmark"]
+    assert st["kill_switch_rule"] and not st["control_via_exit"]
+
+
+def test_4_rp_filter_documented_sysctls_are_necessary(topo):
+    """Acceptance: strict rp_filter FAILS the exit, the documented pair
+    (all=2 loose AND wg-exit0=0) SUCCEEDS — the sysctls are load-bearing.
+
+    The kernel uses max(conf/all, conf/iface); strict mode drops the
+    asymmetric internet replies arriving on wg-exit0 because main still
+    says the best reverse path is the physical interface.
+    """
+    run = topo.run_cli
+    assert curl(CLI)
+    _run(CLI, ["sysctl", "-qw", "net.ipv4.conf.wg-exit0.rp_filter=1"],
+         check=True)
+    _run(CLI, ["sysctl", "-qw", "net.ipv4.conf.all.rp_filter=1"], check=True)
+    assert not curl(CLI, timeout=3), "strict rp_filter must break the exit"
+    # documented sysctls restore it (no reconnect, no re-enable)
+    assert not client_exit.apply_sysctls(run)
+    rp = client_exit.read_rp_filter(run)
+    assert rp["net.ipv4.conf.all.rp_filter"] == 2
+    assert rp["net.ipv4.conf.wg-exit0.rp_filter"] == 0
+    assert curl(CLI), "documented sysctls must keep the exit working"
+
+
+def _drop_wgquick_rules():
+    """Remove wg-quick's ip rules (leave local/main/default + our pref
+    100/101): reproduces 'tunnel machinery gone, main default usable'
+    WITHOUT running PreDown — the exact state a leaked exit ends in."""
+    keep = {0, 100, 101, 32766, 32767}
+    for r in _gj(CLI, "rule", "show"):
+        prio = r.get("priority")
+        if prio not in keep:
+            _run(CLI, ["rule", "del", "pref", str(prio)])
+
+
+def _ks_counter():
+    p = _run(CLI, ["nft", "-t", "list", "chain", "inet", "shomescale_exit",
+                   "ks"])
+    out = p.stdout or ""
+    if "counter" not in out:
+        return None
+    for tok in out.replace("counter packets", "counter").split():
+        if tok.isdigit():
+            return int(tok)
+    return 0
+
+
+def test_5_kill_switch_drops_instead_of_leaking(topo):
+    """Acceptance: with the exit dead under the client (tunnel rules gone,
+    main's default route usable again), outbound is DROPPED by the
+    kill-switch chain — counter-attributed — not leaked to the old
+    default path."""
+    _drop_wgquick_rules()
+    got = _run(CLI, ["route", "get", INTERNET], check=True).stdout
+    assert "dev c0" in got, "fixture: leak-prone route not in place"
+    assert not curl(CLI, timeout=3), "traffic LEAKED past the kill switch"
+    counter = _ks_counter()
+    assert counter is not None and counter >= 1, \
+        "kill-switch chain recorded no drops (counter=%r)" % counter
+    # exemptions still live while blocking: control plane answers direct
+    assert client_exit.tcp_probe(topo.run_cli, SERVER_IP, CTRL_PORT)
+
+
+def test_6_disable_restores_original_state_under_1s(topo):
+    """Acceptance: down restores the original default route in <1 s, the
+    kill switch is flushed, and the control plane stays reachable."""
+    res = client_exit.disable_exit(
+        conf_path=os.path.join(CONF_DIR, "wg-exit0.conf"),
+        server_ip=SERVER_IP, dns_ip=DNS_IP, run=topo.run_cli)
+    assert res["ok"]
+    assert res["down_seconds"] < 1.0, res
+    assert _run(CLI, ["link", "show", "wg-exit0"]).returncode != 0
+    got = _run(CLI, ["route", "get", INTERNET], check=True).stdout
+    assert ("via %s" % GW) in got and "dev c0" in got, got
+    assert client_exit.tcp_probe(topo.run_cli, SERVER_IP, CTRL_PORT)
+    st = client_exit.exit_status(conf_path=os.path.join(CONF_DIR,
+                                                        "wg-exit0.conf"),
+                                 server_ip=SERVER_IP, run=topo.run_cli)
+    assert st["interface_up"] is False
+    assert st["kill_switch_rule"] is False       # PreDown flushed the chain
+    assert st["bypass_rules"] == []              # bypass fully removed
