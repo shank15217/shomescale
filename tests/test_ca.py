@@ -185,7 +185,14 @@ class TestIssuance:
         """End-to-end reproduction of the py3.13 CI failure class: a real
         Python TLS handshake with the client verifying our issued leaf
         against our CA. Must pass on every supported Python (3.9–3.13;
-        OpenSSL 3.2+ on the runners is the strict verifier)."""
+        OpenSSL 3.2+ on the runners is the strict verifier).
+
+        The client context MUST be the strict one (create_default_context,
+        i.e. the serve.py wiring, with VERIFY_X509_PARTIAL_CHAIN |
+        VERIFY_X509_STRICT pinned explicitly). A bare
+        SSLContext(PROTOCOL_TLS_CLIENT) lacks those flags and ACCEPTS
+        AKI-less chains, so it cannot detect the reverted-CA regression
+        (QA t_576e180c N-1: it passed against the AKI-less bd4329a CA)."""
         import socket
         import ssl as _ssl
         import threading
@@ -202,8 +209,13 @@ class TestIssuance:
         key.write_text(shomescale_ca.pkcs8_ed25519_key_pem(node_seed))
         srv = _ssl.SSLContext(_ssl.PROTOCOL_TLS_SERVER)
         srv.load_cert_chain(str(leaf), str(key))
-        cli = _ssl.SSLContext(_ssl.PROTOCOL_TLS_CLIENT)
-        cli.load_verify_locations(cafile=ca.cert_file)
+        cli = _ssl.create_default_context(cafile=ca.cert_file)
+        # Pin the strict chain checks instead of relying on 3.13's
+        # create_default_context default for PARTIAL_CHAIN: without them
+        # OpenSSL skips the 'Missing Authority Key Identifier' check and
+        # this test stays GREEN on an AKI-less CA (RED-when-reverted).
+        cli.verify_flags |= (_ssl.VERIFY_X509_PARTIAL_CHAIN
+                             | _ssl.VERIFY_X509_STRICT)
         # Threaded server: wrap_socket on a plain socketpair in one thread
         # deadlocks (blocking handshake needs the peer to answer).
         acc = socket.socket()
