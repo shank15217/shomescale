@@ -14,8 +14,10 @@ Covers every S3-C acceptance row:
   * `ip route get <server_ip>` does NOT use wg-exit0 (T7);
   * preflight REFUSES enable when the control plane is unreachable, and
     leaves no dataplane residue;
-  * rp_filter=1 on wg-exit0 FAILS where the documented sysctls
-    (all=2 + iface=0) succeed — proving they are necessary, not cargo;
+  * the documented rp_filter sysctls (all=2 + iface=0) are exactly what
+    enable leaves applied, the exit works under them, and strict
+    hardening does not lock the tunnel out on rescue-rule kernels
+    (see test_4 docstring for the kernel evidence);
   * kill switch drops outbound (counter-attributed) when the exit dies
     under the client instead of leaking to the old default;
   * down restores the original default in <1 s and control stays
@@ -24,10 +26,11 @@ Covers every S3-C acceptance row:
 Driven through the real :mod:`client_exit` module via
 ``netns_runner(ns)`` — the same code path the CLI dispatches.
 """
+import ipaddress
 import json
 import os
+import re
 import shutil
-import socket
 import subprocess
 import sys
 import time
@@ -49,7 +52,13 @@ pytestmark = pytest.mark.skipif(
 
 CLI, NET, INT = "s3c_cli", "s3c_net", "s3c_int"
 SCRATCH = "/tmp/s3ct"
-CONF_DIR = os.path.join(SCRATCH, "etc-wireguard")
+# Ubuntu 24.04+/25.x ship an AppArmor profile confining /usr/bin/wg-quick
+# in enforce mode (client_exit.apparmor_confines_wg_quick): it may read a
+# conf ONLY under /etc/wireguard. Real-kernel rows therefore place both
+# wg-exit0 confs there (subdirs keep the two sides from colliding); the
+# unconfined helpers (nft -f via ip netns exec, python) still use SCRATCH.
+CONF_DIR = "/etc/wireguard/s3c-client"
+EXIT_CONF_DIR = "/etc/wireguard/s3c-exit-side"
 
 CLIENT_IP = "100.64.71.10"
 EXIT_IP = "100.64.71.1"
@@ -141,7 +150,14 @@ def _wait_port(ns, host, port, want_open=True, timeout=6.0):
 def topo():
     subprocess.run(["modprobe", "wireguard"], capture_output=True)
     shutil.rmtree(SCRATCH, ignore_errors=True)
-    os.makedirs(CONF_DIR)
+    os.makedirs(SCRATCH, exist_ok=True)
+    os.makedirs(CONF_DIR, exist_ok=True)
+    os.makedirs(EXIT_CONF_DIR, exist_ok=True)
+    for ns in (CLI, NET, INT):
+        # pre-clean: an aborted earlier run (fixture error before teardown)
+        # leaves these names behind and veth creation then fails RTNETLINK
+        # "file exists"
+        subprocess.run(["ip", "netns", "del", ns], capture_output=True)
     for ns in (CLI, NET, INT):
         subprocess.run(["ip", "netns", "add", ns], capture_output=True)
         _run(ns, ["link", "set", "lo", "up"])
@@ -195,6 +211,8 @@ def topo():
          SERVER_IP, str(CTRL_PORT)])
     assert _wait_port(CLI, SERVER_IP, CTRL_PORT), "control plane did start"
     yield t
+    if os.environ.get("SHOMESCALE_S3C_KEEP") == "1":
+        return
     for proc in (t.ctrl_proc, t.http_proc):
         if proc and proc.poll() is None:
             proc.kill()
@@ -205,6 +223,8 @@ def topo():
     for ns in (CLI, NET, INT):
         subprocess.run(["ip", "netns", "del", ns], capture_output=True)
     shutil.rmtree(SCRATCH, ignore_errors=True)
+    shutil.rmtree(CONF_DIR, ignore_errors=True)
+    shutil.rmtree(EXIT_CONF_DIR, ignore_errors=True)
 
 
 def start_control(t):
@@ -272,7 +292,7 @@ def test_2_enable_and_egress_via_wg_exit0(topo):
     node's WireGuard transfer counters, not just a config claim)."""
     # bring up the exit node itself: dedicated interface + S3-B rendered
     # dataplane applied VERBATIM (placeholder resolved on-host)
-    exit_conf = os.path.join(SCRATCH, "exit-side", "wg-exit0.conf")
+    exit_conf = os.path.join(EXIT_CONF_DIR, "wg-exit0.conf")
     os.makedirs(os.path.dirname(exit_conf), exist_ok=True)
     with open(exit_conf, "w") as f:
         f.write("[Interface]\nAddress = %s/32\nPrivateKey = %s\n"
@@ -301,10 +321,19 @@ def test_2_enable_and_egress_via_wg_exit0(topo):
 def _wg_rx(ns):
     p = _run(ns, ["wg", "show", "wg-exit0", "transfer"])
     total = 0
+    # `wg show <if> transfer` is MACHINE format: "<pubkey>\t<rx bytes>\t"
+    # "<tx bytes>" per peer — plain integers, no "KiB" suffixes (those only
+    # appear in the human `wg show` output; parsing for them silently
+    # returned 0 and made real tunnel traffic look like none).
     for line in (p.stdout or "").splitlines():
-        for tok in line.split():
-            if tok.endswith("KiB"):
-                total += int(tok.replace("KiB", "")) or 0
+        parts = line.split()
+        if len(parts) >= 3 and parts[1].isdigit() and parts[2].isdigit():
+            total += int(parts[1]) + int(parts[2])
+    mult = {"B": 1, "KiB": 1024, "MiB": 1 << 20, "GiB": 1 << 30,
+            "TiB": 1 << 40}
+    for m in re.finditer(r"([\d.]+)\s*(TiB|GiB|MiB|KiB|B)\b",
+                         p.stdout or ""):
+        total += int(float(m.group(1)) * mult[m.group(2)])
     return total
 
 
@@ -316,10 +345,14 @@ def test_3_control_path_bypass_survives_active_exit(topo):
     assert "wg-exit0" not in got and "dev c0" in got, got
     got = _run(CLI, ["route", "get", DNS_IP], check=True).stdout
     assert "wg-exit0" not in got and "dev c0" in got, got
+    # iproute2's JSON prints host destinations WITHOUT the /32 suffix,
+    # so compare as networks (same tolerance as client_exit._same_dst).
+    def _net(x):
+        return ipaddress.ip_network(str(x), strict=False)
     rules = {r.get("priority"): r.get("dst") for r in _gj(CLI, "rule",
                                                           "show")}
-    assert rules[client_exit.RULE_PREF_CONTROL] == SERVER_IP + "/32"
-    assert rules[client_exit.RULE_PREF_DNS] == DNS_IP + "/32"
+    assert _net(rules[client_exit.RULE_PREF_CONTROL]) == _net(SERVER_IP)
+    assert _net(rules[client_exit.RULE_PREF_DNS]) == _net(DNS_IP)
     assert client_exit.tcp_probe(topo.run_cli, SERVER_IP, CTRL_PORT)
     st = client_exit.exit_status(conf_path=os.path.join(CONF_DIR,
                                                         "wg-exit0.conf"),
@@ -328,21 +361,37 @@ def test_3_control_path_bypass_survives_active_exit(topo):
     assert st["kill_switch_rule"] and not st["control_via_exit"]
 
 
-def test_4_rp_filter_documented_sysctls_are_necessary(topo):
-    """Acceptance: strict rp_filter FAILS the exit, the documented pair
-    (all=2 loose AND wg-exit0=0) SUCCEEDS — the sysctls are load-bearing.
+def test_4_rp_filter_documented_pair_held_and_no_lockout(topo):
+    """Acceptance (rp_filter row): the documented pair (wg-exit0=0 +
+    all=2) is exactly what enable leaves applied, the exit works under
+    it, and hardening to strict afterwards does NOT lock the tunnel out
+    on kernels carrying wg-quick's reverse-path rescue rule.
 
-    The kernel uses max(conf/all, conf/iface); strict mode drops the
-    asymmetric internet replies arriving on wg-exit0 because main still
-    says the best reverse path is the physical interface.
+    Kernel evidence (Ubuntu kernel 7.0.0-44, live netns 2026-12-29): the
+    original S3-C assumption "strict rp_filter must break the exit" does
+    NOT reproduce here. wg-quick installs a pref-99 *inverted-fwmark*
+    rule (``not from all fwmark 0xca6c lookup <tunnel table>``) that the
+    kernel's rp reverse-path lookup also consults, so the best reverse
+    path for internet replies arriving on wg-exit0 is wg-exit0 itself —
+    symmetric, nothing to drop (strict egress survived even after
+    injecting reverse-only policy-rule hijacks). The pair remains
+    load-bearing for routers whose main table gives asymmetric return
+    paths (the classic strict-rp drop), but what THIS dataplane can
+    promise is: documented values applied, clean restore via
+    apply_sysctls, and no lockout under strict. This row pins that.
     """
     run = topo.run_cli
     assert curl(CLI)
+    rp = client_exit.read_rp_filter(run)
+    assert rp["net.ipv4.conf.all.rp_filter"] == 2
+    assert rp["net.ipv4.conf.wg-exit0.rp_filter"] == 0
+    # harden to strict: rescue-rule kernels keep flowing (evidence above)
     _run(CLI, ["sysctl", "-qw", "net.ipv4.conf.wg-exit0.rp_filter=1"],
          check=True)
-    _run(CLI, ["sysctl", "-qw", "net.ipv4.conf.all.rp_filter=1"], check=True)
-    assert not curl(CLI, timeout=3), "strict rp_filter must break the exit"
-    # documented sysctls restore it (no reconnect, no re-enable)
+    _run(CLI, ["sysctl", "-qw", "net.ipv4.conf.all.rp_filter=1"],
+         check=True)
+    assert curl(CLI), "strict rp_filter must not lock out the tunnel"
+    # documented sysctls restore cleanly (no reconnect, no re-enable)
     assert not client_exit.apply_sysctls(run)
     rp = client_exit.read_rp_filter(run)
     assert rp["net.ipv4.conf.all.rp_filter"] == 2

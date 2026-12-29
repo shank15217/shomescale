@@ -48,7 +48,6 @@ import json
 import logging
 import os
 import re
-import socket
 import subprocess
 import sys
 import time
@@ -198,10 +197,20 @@ def plan_bypass(server_ip: str, gateway: str, phys_if: str,
     return {"rules": rules, "routes": routes}
 
 
+def _same_dst(a, b) -> bool:
+    """Compare destinations tolerating iproute2's habit of printing /32
+    routes and rules WITHOUT the prefix length."""
+    try:
+        return (ipaddress.ip_network(str(a), strict=False)
+                == ipaddress.ip_network(str(b), strict=False))
+    except ValueError:
+        return str(a) == str(b)
+
+
 def _rule_present(run: Runner, to: str, pref: int) -> bool:
     for ent in _ip_json(run, "rule", "show"):
         prio = ent.get("priority", ent.get("pref"))
-        if prio == pref and ent.get("dst") == to:
+        if prio == pref and _same_dst(ent.get("dst", ""), to):
             return True
     return False
 
@@ -226,7 +235,9 @@ def ensure_bypass(run: Runner, server_ip: str, gateway: str, phys_if: str,
         cmd += ["dev", r["dev"]]
         run(cmd)
     for r in plan["rules"]:
-        run(["ip", "rule", "replace", "to", r["to"], "lookup", r["table"],
+        # 'ip rule' has NO replace verb; 'add pref N' atomically replaces
+        # an existing rule at that priority (verified on iproute2-6.19).
+        run(["ip", "rule", "add", "to", r["to"], "lookup", r["table"],
              "pref", str(r["pref"])])
     return plan
 
@@ -430,6 +441,33 @@ def render_exit_wg_conf(privkey: str, client_ip: str, peer_pubkey: str,
     return "\n".join(lines)
 
 
+_APPARMOR_PROFILES = "/sys/kernel/security/apparmor/profiles"
+_ETC_WIREGUARD = "/etc/wireguard"
+
+
+def apparmor_confines_wg_quick(path: str = _APPARMOR_PROFILES) -> bool:
+    """True when AppArmor confines /usr/bin/wg-quick in ENFORCE mode.
+
+    Ubuntu 24.04+/25.x ships ``/etc/apparmor.d/wg-quick`` which permits
+    the confined wg-quick to read configs only under ``/etc/wireguard``
+    (and subprofiles ``nft``/``ip``/``sysctl`` that block file reads and
+    most sysctl writes made from PostUp/PreDown hooks). Any other conf
+    location dies at open() with EACCES, so :func:`enable_exit` refuses
+    up-front instead of leaking a half-state; our hooks are inline-``nft``
+    (no file reads) and the module re-applies the sysctls unconfined
+    after ``wg-quick up``, so /etc/wireguard placement is all that is
+    required to coexist with the profile.
+    """
+    try:
+        with open(path, encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("wg-quick (enforce"):
+                    return True
+    except OSError:
+        return False
+    return False
+
+
 def write_exit_conf(text: str, conf_dir: str = DEFAULT_CONF_DIR,
                     name: str = EXIT_CONF_NAME) -> str:
     """Write wg-exit0.conf 0600 inside ``conf_dir``; returns the path."""
@@ -496,6 +534,15 @@ def enable_exit(*, privkey: str, client_ip: str, target: Dict[str, Any],
     Never leaves a half-enabled state: a failed post-up verification runs
     the full disable path before returning.
     """
+    rp_conf = os.path.realpath(conf_dir)
+    if (apparmor_confines_wg_quick()
+            and rp_conf != _ETC_WIREGUARD
+            and not rp_conf.startswith(_ETC_WIREGUARD + os.sep)):
+        return {"ok": False,
+                "refusals": ["this host confines wg-quick with an AppArmor "
+                             "profile (enforce mode): the wg-exit0 conf "
+                             "must live under %s — the confined wg-quick "
+                             "cannot read %s" % (_ETC_WIREGUARD, conf_dir)]}
     gw = detect_default_gateway(run)
     if gw is None:
         return {"ok": False, "refusals": ["no main-table default route — "
@@ -597,7 +644,17 @@ def exit_status(*, conf_path: str = os.path.join(DEFAULT_CONF_DIR,
                 run: Runner = default_runner) -> Dict[str, Any]:
     """Local-only observation of the exit dataplane (no server round-trip)."""
     link = run(["ip", "link", "show", EXIT_INTERFACE])
-    up = link.returncode == 0 and "state UP" in (link.stdout or "")
+    out = link.stdout or ""
+    # A live WireGuard device prints "state UNKNOWN" (no carrier
+    # management); administrative up-ness is the IFF_UP flag in the
+    # <POINTOPOINT,NOARP,UP,LOWER_UP> token (verified on real kernel,
+    # S3-C netns). Accept the flag list, keep "state UP" for fakes.
+    flags = set()
+    m = re.search(r"<([A-Z_|,]+)>", out)
+    if m:
+        flags = set(re.split(r"[,_|]", m.group(1)))
+    up = (link.returncode == 0
+          and ("UP" in flags or "state UP" in out))
     fw = run(["wg", "show", EXIT_INTERFACE, "fwmark"])
     fwmark = (fw.stdout or "").strip() if fw.returncode == 0 else ""
     chain = run(["nft", "-t", "list", "chain", "inet", NFT_TABLE, NFT_CHAIN])

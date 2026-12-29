@@ -84,7 +84,7 @@ class FakeNet:
             j([{"ifname": self.dev,
                 "addr_info": [{"local": "192.168.1.5", "prefixlen": 24,
                                "scope": "global", "family": "inet"}]}])
-        elif argv[:3] == ["ip", "rule", "replace"]:
+        elif argv[:3] in (["ip", "rule", "replace"], ["ip", "rule", "add"]):
             assert argv[3] == "to"
             to, pref = argv[4], int(argv[-1])
             self.rules = [r for r in self.rules
@@ -181,6 +181,35 @@ def enable_args(net, **kw):
     kw.setdefault("conf_dir", tempfile.mkdtemp(prefix="s3c-unit-"))
     kw.setdefault("run", net.run)
     return kw
+
+
+@pytest.fixture(autouse=True)
+def _hermetic_apparmor(monkeypatch):
+    """Unit tests fake the runner; a REAL host AppArmor profile must not
+    veto them (enable tests use tmp conf dirs). Gate tests re-patch it."""
+    monkeypatch.setattr(client_exit, "apparmor_confines_wg_quick",
+                        lambda *a: False)
+
+
+_REAL_AA_PARSER = client_exit.apparmor_confines_wg_quick
+
+
+def test_apparmor_profile_parser(tmp_path):
+    p = tmp_path / "profiles"
+    p.write_text("wg (enforce)\nwg-quick (enforce)\nwg-quick//nft (enforce)\n")
+    assert _REAL_AA_PARSER(str(p)) is True
+    p.write_text("wg-quick (complain)\n")
+    assert _REAL_AA_PARSER(str(p)) is False
+    assert _REAL_AA_PARSER(str(tmp_path / "absent")) is False
+
+
+def test_enable_refuses_conf_outside_etc_wireguard_when_confined(monkeypatch):
+    monkeypatch.setattr(client_exit, "apparmor_confines_wg_quick",
+                        lambda *a: True)
+    res = client_exit.enable_exit(**enable_args(FakeNet()))
+    assert res["ok"] is False
+    assert any("AppArmor" in r and "/etc/wireguard" in r
+               for r in res["refusals"])
 
 
 # ---------------------------------------------------------------------------

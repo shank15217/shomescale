@@ -1947,7 +1947,7 @@ def build_client_parser() -> argparse.ArgumentParser:
                               "auto-detect from resolv.conf)")
     p_ex_en.add_argument("--conf-dir", default="/etc/wireguard",
                          help="directory for the rendered wg-exit0.conf")
-    p_ex_dis = exit_sub.add_parser(
+    exit_sub.add_parser(
         "disable", help="wg-quick down wg-exit0, restore the original "
                         "default route, flush the kill switch")
     p_ex_st = exit_sub.add_parser(
