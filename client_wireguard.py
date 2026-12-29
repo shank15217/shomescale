@@ -5,10 +5,10 @@ and interface management (up/down/restart/sync).
 
 Local mesh: when two nodes share a LAN subnet, they connect directly
 via local_endpoint instead of the directory server's observed (NAT'd)
-endpoint — this feeds the DIRECT_LAN rung of the five-state connection
-ladder in client_path.py (DIRECT_LAN > DIRECT_WAN > PEER_RELAY >
-DERP_RELAY > BLOCKED). Bring-up starts at the control-plane endpoint
-(DERP_RELAY) and promotes up the ladder on handshake/transfer evidence.
+endpoint — this feeds the LAN_DIRECT rung of the five-state connection
+ladder in client_path.py (LAN_DIRECT > OBSERVED_DIRECT > PEER_RELAY >
+RELAY_TLS > BLOCKED). Bring-up starts at the control-plane endpoint
+(RELAY_TLS) and promotes up the ladder on handshake/transfer evidence.
 """
 
 import ipaddress
@@ -192,8 +192,8 @@ def generate_conf(config, peers, include_interface=True, subnet=None, nat=None):
     ``aims`` carries the connection ladder's current per-peer endpoint:
     when the ladder has an aim for a peer, the aim IS the endpoint — the
     state machine's health evidence is only coherent when wg0 carries
-    exactly what it aims at. The DIRECT_LAN rung lives *inside* the ladder
-    (bring-up starts at DERP_RELAY, R1 D2; LAN peers reach their local
+    exactly what it aims at. The LAN_DIRECT rung lives *inside* the ladder
+    (bring-up starts at RELAY_TLS, R1 D2; LAN peers reach their local
     endpoint by promotion), so no config-side LAN shortcut overrides an
     aim. With ``nat=None`` (feature off) the old local-mesh rule applies:
     same-subnet peers use local_endpoint, and the output matches pre-S4
@@ -239,7 +239,7 @@ def generate_conf(config, peers, include_interface=True, subnet=None, nat=None):
 
         # Path state machine aim (S4b): the aim outranks everything — it is
         # what the ladder is pointed at, and its rung owns the priority
-        # (DIRECT_LAN > DIRECT_WAN > PEER_RELAY > DERP_RELAY).
+        # (LAN_DIRECT > OBSERVED_DIRECT > PEER_RELAY > RELAY_TLS).
         if peer["name"] in aims:
             endpoint = aims[peer["name"]]
 

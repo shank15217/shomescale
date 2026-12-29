@@ -14,7 +14,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 import client
 import client_daemon
-from client_path import (HYSTERESIS, DERP_RELAY, DIRECT_WAN, PathManager)
+from client_path import (HYSTERESIS, RELAY_TLS, OBSERVED_DIRECT, PathManager)
 
 PUB = "abcd1234pubkeyPUBKEYpubkeyPUBKEYpubkeyPUBKEYpUB="
 REL_EP = "198.51.100.2:51820"
@@ -23,11 +23,11 @@ REL_EP = "198.51.100.2:51820"
 def _snapshot():
     return {
         "node-b": {
-            "state": DERP_RELAY, "aim": DERP_RELAY,
+            "state": RELAY_TLS, "aim": RELAY_TLS,
             "aim_endpoint": REL_EP,
-            "ladder": [DIRECT_WAN, DERP_RELAY],
+            "ladder": [OBSERVED_DIRECT, RELAY_TLS],
             "fails": 0, "cooldown": 60.0,
-            "evidence": {"tier": DERP_RELAY, "assumed": False,
+            "evidence": {"tier": RELAY_TLS, "assumed": False,
                          "last_handshake_age": 4.0, "rx_bytes": 999,
                          "endpoint": REL_EP, "consecutive_failures": 0},
             "last_transition": None, "netcheck": None,
@@ -52,7 +52,7 @@ class TestDaemonSnapshotFile:
         dst = tmp_path / "path_state.json"
         payload = json.loads(dst.read_text())
         assert payload["thresholds"] == HYSTERESIS
-        assert payload["peers"]["node-b"]["state"] == DERP_RELAY
+        assert payload["peers"]["node-b"]["state"] == RELAY_TLS
         assert payload["updated"] > 0
         assert not (tmp_path / "path_state.json.tmp").exists()
         # mode 0600: telemetry rides next to the private key
@@ -64,11 +64,11 @@ class TestDaemonSnapshotFile:
         pm = _FakePM(_snapshot())
         client_daemon._write_path_state(pm, str(cfg), force=True)
         first = (tmp_path / "path_state.json").read_text()
-        pm.snap["node-b"]["state"] = DIRECT_WAN
+        pm.snap["node-b"]["state"] = OBSERVED_DIRECT
         client_daemon._write_path_state(pm, str(cfg))     # throttled
         assert (tmp_path / "path_state.json").read_text() == first
         client_daemon._write_path_state(pm, str(cfg), force=True)
-        assert "DIRECT_WAN" in (tmp_path / "path_state.json").read_text()
+        assert "OBSERVED_DIRECT" in (tmp_path / "path_state.json").read_text()
 
     def test_write_never_raises_on_unwritable_dir(self, tmp_path):
         # best-effort: diagnostics must never take the data plane down
@@ -87,7 +87,7 @@ class TestDiagLadder:
         paths = {"config": str(cfg), "wg_conf": str(tmp_path / "wg0.conf")}
         client.cmd_diag(paths)
         out = capsys.readouterr().out
-        assert "node-b: tier=DERP_RELAY aim=DERP_RELAY@" + REL_EP in out
+        assert "node-b: tier=RELAY_TLS aim=RELAY_TLS@" + REL_EP in out
         assert "evidence: last_handshake_age=4.0 rx_bytes=999" in out
         assert "updated: 1797000000.0" in out
 
@@ -112,6 +112,6 @@ class TestDiagLadder:
         cfg.write_text("{}")
         client_daemon._write_path_state(pm, str(cfg), force=True)
         payload = json.loads((tmp_path / "path_state.json").read_text())
-        assert payload["peers"]["b"]["state"] == DERP_RELAY
+        assert payload["peers"]["b"]["state"] == RELAY_TLS
         assert payload["peers"]["b"]["aim_endpoint"] == REL_EP
         assert os.path.exists(tmp_path / "path_state.json")

@@ -5,9 +5,9 @@ Topology (built fresh per test, torn down after):
     [s4b_a]--veth--[bridge s4bb0 172.16.99.0/24]--veth--[s4b_b]
                         \\--veth-- [s4b_r: UDP splice on :51821]
 
-wg0 lives only in A and B; both peers' DERP_RELAY endpoint is the splice
+wg0 lives only in A and B; both peers' RELAY_TLS endpoint is the splice
 in s4b_r — a real, working relay-forward of WG UDP, the tier that S5a will
-replace with a framed DERP slot. DIRECT_WAN candidates are the underlay
+replace with a framed DERP slot. OBSERVED_DIRECT candidates are the underlay
 addresses themselves; nft input filters partition them off (the "no
 reachable direct candidate" regime). The splice is never touched by the
 direct-path filters, so the bottom rung is always available — exactly the
@@ -29,8 +29,8 @@ is ``client_path.DEMOTE_WINDOW`` (300 s). All windows are MEASURED and
 printed, never asserted at vendor numbers.
 
 Covers (card acceptance 2-4):
-  * two nodes with no reachable direct candidates START on DERP_RELAY and
-    reach DIRECT_WAN once a candidate becomes reachable — the observed
+  * two nodes with no reachable direct candidates START on RELAY_TLS and
+    reach OBSERVED_DIRECT once a candidate becomes reachable — the observed
     state sequence never contains BLOCKED;
   * killing the direct path demotes within the documented window and the
     existing session resumes (mesh ping flows again, keys untouched);
@@ -52,7 +52,7 @@ import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-from client_path import (BLOCKED, DERP_RELAY, DIRECT_LAN, DIRECT_WAN,
+from client_path import (BLOCKED, RELAY_TLS, LAN_DIRECT, OBSERVED_DIRECT,
                          PEER_RELAY, PathManager, _kill_proc_group,
                          _SPLICE_MARKER)
 
@@ -307,11 +307,11 @@ def topo():
 
 def make_pm(t):
     """Real PathManager driven through A's netns; peer ladder:
-    DIRECT_WAN (underlay) > DERP_RELAY (splice)."""
+    OBSERVED_DIRECT (underlay) > RELAY_TLS (splice)."""
     pm = PathManager(interface="wg0", runner=lambda argv: run(A, argv),
                      **FAST)
-    ctx = {"name": "b", "pubkey": t.pub[B], DIRECT_LAN: None,
-           DIRECT_WAN: WAN_EP, PEER_RELAY: None, DERP_RELAY: RELAY_EP}
+    ctx = {"name": "b", "pubkey": t.pub[B], LAN_DIRECT: None,
+           OBSERVED_DIRECT: WAN_EP, PEER_RELAY: None, RELAY_TLS: RELAY_EP}
     pm.sync([ctx])
     t.wg_aim(A, pm.aims()["b"])
     return pm
@@ -341,7 +341,7 @@ def run_until(t, pm, pred, timeout):
 
 
 # ---------------------------------------------------------------------------
-# AC2 — bring-up starts at DERP_RELAY, reaches DIRECT_WAN once a candidate
+# AC2 — bring-up starts at RELAY_TLS, reaches OBSERVED_DIRECT once a candidate
 #       becomes reachable; BLOCKED never occurs on the way.
 # ---------------------------------------------------------------------------
 
@@ -349,34 +349,34 @@ def test_l2_bringup_starts_derp_and_promotes_to_wan(topo):
     t = topo
     t.partition_direct()
     pm = make_pm(t)
-    # FIRST observed path, before any evidence: DERP_RELAY, never BLOCKED
+    # FIRST observed path, before any evidence: RELAY_TLS, never BLOCKED
     snap = pm.state_snapshot()["b"]
-    assert snap["state"] == DERP_RELAY
+    assert snap["state"] == RELAY_TLS
     assert snap["aim_endpoint"] == RELAY_EP
 
     # the relay path must ACTUALLY carry WG: handshake completes and mesh
     # pings flow while the direct candidate is partitioned off
     relay_up = run_until(t, pm, lambda ev: t.ping(A, B), timeout=15)
     assert t.handshake_age(A) is not None
-    assert pm.state_snapshot()["b"]["state"] == DERP_RELAY
+    assert pm.state_snapshot()["b"]["state"] == RELAY_TLS
     assert not [e for e in t.events if BLOCKED in (e["from"], e["to"])]
 
     # candidate becomes reachable
     t.open_all()
     promote_at = run_until(
         t, pm,
-        lambda ev: pm.state_snapshot()["b"]["state"] == DIRECT_WAN,
+        lambda ev: pm.state_snapshot()["b"]["state"] == OBSERVED_DIRECT,
         timeout=20)
     promotes = [e for e in t.events
-                if e["kind"] == "promote" and e["to"] == DIRECT_WAN]
-    assert promotes, "no DERP_RELAY->DIRECT_WAN promote observed; %r" % t.events
-    assert promotes[0]["from"] == DERP_RELAY
+                if e["kind"] == "promote" and e["to"] == OBSERVED_DIRECT]
+    assert promotes, "no RELAY_TLS->OBSERVED_DIRECT promote observed; %r" % t.events
+    assert promotes[0]["from"] == RELAY_TLS
     states = [e["from"] for e in t.events] + [e["to"] for e in t.events]
     assert BLOCKED not in states, "BLOCKED appeared as an intermediate state"
     # the aim moved onto the direct candidate and traffic kept flowing
     assert pm.aims()["b"] == WAN_EP
     assert t.ping(A, B)
-    print("MEASURED s4b l2: relay up in %.1fs, DERP_RELAY->DIRECT_WAN "
+    print("MEASURED s4b l2: relay up in %.1fs, RELAY_TLS->OBSERVED_DIRECT "
           "%.1fs after candidate opened (harness %r)"
           % (relay_up, promote_at, FAST))
 
@@ -393,19 +393,19 @@ def test_l2_direct_kill_demotes_within_window_and_resumes(topo):
     run_until(t, pm, lambda ev: t.handshake_age(A) is not None, timeout=15)
     t.open_all()
     run_until(t, pm,
-              lambda ev: pm.state_snapshot()["b"]["state"] == DIRECT_WAN,
+              lambda ev: pm.state_snapshot()["b"]["state"] == OBSERVED_DIRECT,
               timeout=20)
 
     # kill the direct path
     t.partition_direct()
     demoted_at = run_until(
         t, pm,
-        lambda ev: pm.state_snapshot()["b"]["state"] == DERP_RELAY,
+        lambda ev: pm.state_snapshot()["b"]["state"] == RELAY_TLS,
         timeout=FAST_DEMOTE_WINDOW + 12)
     demotes = [e for e in t.events
-               if e["kind"] == "demote" and e["from"] == DIRECT_WAN]
-    assert demotes, "no demote event after killing DIRECT_WAN"
-    assert demotes[0]["to"] == DERP_RELAY
+               if e["kind"] == "demote" and e["from"] == OBSERVED_DIRECT]
+    assert demotes, "no demote event after killing OBSERVED_DIRECT"
+    assert demotes[0]["to"] == RELAY_TLS
     assert demoted_at <= FAST_DEMOTE_WINDOW + 10, (
         "demote took %.1fs, window %.1fs + 10 s slack"
         % (demoted_at, FAST_DEMOTE_WINDOW))
@@ -431,7 +431,7 @@ def test_l2_relay_drop_does_not_demote_direct(topo):
     run_until(t, pm, lambda ev: t.handshake_age(A) is not None, timeout=15)
     t.open_all()
     run_until(t, pm,
-              lambda ev: pm.state_snapshot()["b"]["state"] == DIRECT_WAN,
+              lambda ev: pm.state_snapshot()["b"]["state"] == OBSERVED_DIRECT,
               timeout=20)
     t.events.clear()
 
@@ -439,10 +439,10 @@ def test_l2_relay_drop_does_not_demote_direct(topo):
     deadline = time.monotonic() + 12          # >> the 3-probe confirm window
     while time.monotonic() < deadline:
         step(t, pm)
-    assert pm.state_snapshot()["b"]["state"] == DIRECT_WAN, (
+    assert pm.state_snapshot()["b"]["state"] == OBSERVED_DIRECT, (
         "relay path death demoted a healthy direct path: %r" % t.events)
     real = [e for e in t.events if e["from"] != e["to"]]
     assert real == [], "gratuitous transitions on relay death: %r" % real
     assert t.ping(A, B), "direct session stopped flowing when relay died"
-    print("MEASURED s4b l2: relay DROPped for 12 s under live DIRECT_WAN: "
+    print("MEASURED s4b l2: relay DROPped for 12 s under live OBSERVED_DIRECT: "
           "%d state transitions, ping ok" % len(real))
