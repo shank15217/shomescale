@@ -167,7 +167,7 @@ class ModelNat(threading.Thread):
         self._pp = (host_mac, self._px.getsockname()[4], b"\x08\x00")
         self._ctrl = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self._ctrl.bind((pub, CTRL_PORT))
-        self._stop = threading.Event()
+        self._end = threading.Event()
         self._seq = window[0]
 
     def _alloc(self):
@@ -241,7 +241,7 @@ class ModelNat(threading.Thread):
         self._px.send(self._frame(out, self._pp[0], self._pp[1]))
 
     def run(self):
-        while not self._stop.is_set():
+        while not self._end.is_set():
             r, _, _ = select.select([self._raw, self._ctrl], [], [], 0.2)
             if self._ctrl in r:
                 data, addr = self._ctrl.recvfrom(64)
@@ -263,7 +263,7 @@ class ModelNat(threading.Thread):
                     self.stats["drop"] += 1
 
     def stop(self):
-        self._stop.set()
+        self._end.set()
 
 
 def _nat_main(a):
@@ -329,12 +329,12 @@ class StunThread(threading.Thread):
         self.sock.bind((bind_ip, 3478))
         self.face = face_ip
         self.only = only_from
-        self._stop = threading.Event()
+        self._end = threading.Event()
 
     def run(self):
         from tests.acceptance.fixtures import f_stun
         self.sock.settimeout(0.2)
-        while not self._stop.is_set():
+        while not self._end.is_set():
             try:
                 data, addr = self.sock.recvfrom(2048)
             except (socket.timeout, TimeoutError, OSError):
@@ -348,7 +348,7 @@ class StunThread(threading.Thread):
                                                   addr[1]), addr)
 
     def stop(self):
-        self._stop.set()
+        self._end.set()
         try:
             self.sock.close()
         except OSError:
@@ -367,11 +367,11 @@ class RelaySplice(threading.Thread):
         self.side = side or {INFRA["n1"]: INFRA["n2"],
                              INFRA["n2"]: INFRA["n1"]}
         self.peer = {}
-        self._stop = threading.Event()
+        self._end = threading.Event()
 
     def run(self):
         self.sock.settimeout(0.2)
-        while not self._stop.is_set():
+        while not self._end.is_set():
             try:
                 d, src = self.sock.recvfrom(65535)
             except (socket.timeout, TimeoutError, OSError):
@@ -382,7 +382,7 @@ class RelaySplice(threading.Thread):
                 self.sock.sendto(d, self.peer[other])
 
     def stop(self):
-        self._stop.set()
+        self._end.set()
         try:
             self.sock.close()
         except OSError:
@@ -411,10 +411,11 @@ while off + 4 <= len(d):
     ln = int.from_bytes(d[off+2:off+4], "big")
     b = d[off+4:off+4+ln]
     if t == 0x0020 and len(b) >= 8:
-        port = int.from_bytes(b[4:6], "big") ^ (f_stun.MAGIC_COOKIE >> 16)
+        # XOR-MAPPED-ADDRESS body: reserved(1) family(1) port(2) addr(4)
+        port = int.from_bytes(b[2:4], "big") ^ (f_stun.MAGIC_COOKIE >> 16)
         ip = bytes(x ^ y for x, y in
-                   zip(b[6:10], __import__("struct").pack("!I",
-                                                           f_stun.MAGIC_COOKIE)))
+                   zip(b[4:8], __import__("struct").pack("!I",
+                                                          f_stun.MAGIC_COOKIE)))
     off += 4 + ln + (ln %% 2)
 sys.stdout.write("%%s:%%d" %% (".".join(map(str, ip)), port))
 """

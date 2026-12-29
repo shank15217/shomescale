@@ -193,16 +193,18 @@ class SprayRunner(threading.Thread):
         self._factory = puncher_factory or Puncher
         self._poll = poll
         self._log = log or logger
-        self._stop = threading.Event()
+        # NOT self._stop: Thread._stop is a threading-internal method and
+        # shadowing it breaks join()
+        self._end = threading.Event()
         self._active = set()
         self._lock = threading.Lock()
         self.stats = {"sprays": 0, "hits": 0, "exhausted": 0}
 
     def stop(self):
-        self._stop.set()
+        self._end.set()
 
     def run(self):
-        while not self._stop.wait(self._poll):
+        while not self._end.wait(self._poll):
             try:
                 self._pump()
             except Exception:                      # never kill the thread
@@ -247,7 +249,7 @@ class SprayRunner(threading.Thread):
                 self.stats["sprays"] += 1
             deadline = time.monotonic() + budget / rate + 2.0
             queue = list(req["ports"])
-            while not self._stop.is_set() and time.monotonic() < deadline:
+            while not self._end.is_set() and time.monotonic() < deadline:
                 if queue:
                     chunk, queue = queue[:16], queue[16:]
                     sent += puncher.spray(chunk)
