@@ -128,11 +128,6 @@ acc.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
 acc.bind(("0.0.0.0", %d))
 acc.listen(8)
 print("READY", file=sys.stderr, flush=True)
-def _stats():
-    while True:
-        print("STATS", relay.stats(), file=sys.stderr, flush=True)
-        time.sleep(1)
-threading.Thread(target=_stats, daemon=True).start()
 def serve(c, addr):
     try:
         line = c.makefile("r").readline()
@@ -255,10 +250,20 @@ class Topology:
             run(ns, ["nft", "delete", "table", "inet", "s62"])  # idempotent
             if not rules:
                 continue
-            script = ("table inet s62 {\n  chain f {\n    type filter "
-                      "hook input priority 0;\n")
+            script = ("table inet s62 {\n"
+                      "  chain f {\n    type filter hook input priority 0;\n")
             for ip, port in rules:
                 script += ("    ip saddr %s udp dport %d drop\n"
+                           % (ip, port))
+            script += "  }\n"
+            # Responses answer from the blocked port to an EPHEMERAL
+            # underlay port, so an input-side saddr rule alone matches
+            # nothing for the relay leg; the output hook is what makes a
+            # peer/relay actually unreachable, like a real middlebox.
+            script += ("  chain o {\n    type filter hook output "
+                       "priority 0;\n")
+            for ip, port in rules:
+                script += ("    ip daddr %s udp dport %d drop\n"
                            % (ip, port))
             script += "  }\n}\n"
             path = os.path.join(self.tmp, "nft-%s.nft" % ns)
@@ -331,19 +336,36 @@ class Topology:
     def transfer(self, node):
         """(rx_bytes, tx_bytes) on wg0 — the mesh-plane counters the
         ladder's promotion evidence reads; the harness uses them as
-        independent proof that the B leg is actually carrying traffic."""
+        independent proof that the B leg is actually carrying traffic.
+
+        ``wg show transfer`` fields are TAB-separated. Recent wg prints
+        bare byte counts ("<rx>\\t<tx>"); some builds print humanized
+        "<rx> bytes\\t<tx> bytes". Both are parsed here; splitting on
+        whitespace and int()ing the unit word together raise and would
+        silently yield (0, 0) on a busy interface.
+        """
         rc, out = run(node, ["wg", "show", "wg0", "transfer"])
         if rc != 0:
             return (0, 0)
+        mult = {"bytes": 1, "KiB": 1024, "MiB": 1024 ** 2, "GiB": 1024 ** 3}
         rx = tx = 0
         for line in (out or "").splitlines():
-            parts = line.split()
-            if len(parts) >= 5:
-                unit = parts[4].rstrip(",")
-                mult = {"bytes": 1, "KiB": 1024, "MiB": 1024 ** 2,
-                        "GiB": 1024 ** 3}.get(unit, 1)
-                rx += int(float(parts[1]) * mult)
-                tx += int(float(parts[3]) * mult)
+            fields = line.split("\t")
+            if len(fields) < 3:
+                continue
+
+            def _b(field):
+                parts = field.split()
+                try:
+                    return int(float(parts[0]) * mult[parts[1]]) \
+                        if len(parts) > 1 else int(float(parts[0]))
+                except (ValueError, KeyError):
+                    return None
+
+            r, t_ = _b(fields[1]), _b(fields[2])
+            if r is not None and t_ is not None:
+                rx += r
+                tx += t_
         return (rx, tx)
 
     def ep_for_tier(self, node, tier):
@@ -600,7 +622,10 @@ def test_relay_kill_demotes_to_tls_within_window(topo):
     demoted_at = None
     t0 = time.monotonic()
     while time.monotonic() - t0 < FAST_DEMOTE_WINDOW + 15:
-        pm.sync([ctx])
+        # sync() itself emits the RELAY_UDP-candidate-withdrawal
+        # transition; step() only harvests tick() events, so collect
+        # sync's transitions here or the demote row goes unproven.
+        t.events.extend(pm.sync([ctx]))
         step(t, pm)
         if pm.state_snapshot()["b"]["state"] == RELAY_TLS:
             demoted_at = time.monotonic() - t0
@@ -609,8 +634,9 @@ def test_relay_kill_demotes_to_tls_within_window(topo):
     assert demoted_at is not None, \
         "never demoted off RELAY_UDP; events=%r" % t.events
     demotes = [e for e in t.events
-               if e["kind"] == "demote" and e["from"] == RELAY_UDP]
-    assert demotes, "no RELAY_UDP->? demote event: %r" % t.events
+               if e["kind"] in ("demote", "retier")
+               and e["from"] == RELAY_UDP]
+    assert demotes, "no RELAY_UDP->? downward event: %r" % t.events
     assert demotes[0]["to"] == RELAY_TLS
     assert demoted_at <= FAST_DEMOTE_WINDOW + 10
     resumed = run_until(t, pm, lambda ev: t.ping(A, B), timeout=20)
