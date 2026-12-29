@@ -1792,6 +1792,25 @@ class PgStore:
             {"netcheck": self._clean_netcheck(report),
              "netcheck_updated": time.time()})
 
+    def record_telemetry(self, name_or_uuid, telemetry):
+        """Store the sanitized hello telemetry self-report (R7-T4).
+
+        JSON parity with PeersStore.record_telemetry: the payload is
+        already the bounded v1 whitelist from shared.telemetry_sanitize
+        (the server sanitizes at the trust boundary BEFORE calling the
+        store), so this method only persists. Rides the existing
+        peers.meta JSONB — no schema change, NO netmap_seq/policy_epoch
+        bump, no peer echo. A standby raises StoreUnavailable (single-
+        writer rule S6b, same as record_path/record_netcheck here).
+        Returns False for unknown nodes; True when stored.
+        """
+        if not isinstance(telemetry, dict) or not telemetry:
+            return False
+        return self._record_peer_meta(
+            "record_telemetry", name_or_uuid,
+            {"telemetry": telemetry,
+             "telemetry_updated": time.time()})
+
     def get_status(self):
         with self.lock:
             self._connect()
@@ -1830,6 +1849,12 @@ class PgStore:
                 "paths_updated": (meta or {}).get("paths_updated", 0),
                 "netcheck": (meta or {}).get("netcheck"),
                 "netcheck_updated": (meta or {}).get("netcheck_updated", 0),
+                # R7-T4 telemetry (PeersStore.get_status parity): the
+                # bounded v1 hello self-report persisted by
+                # record_telemetry into peers.meta.
+                "telemetry": (meta or {}).get("telemetry"),
+                "telemetry_updated": (meta or {}).get("telemetry_updated",
+                                                      0),
                 "last_seen": last_hello or 0,
                 "observed_endpoint": (meta or {}).get("observed_endpoint"),
                 "observed_last_seen": (meta or {}).get("observed_last_seen",

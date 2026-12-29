@@ -898,6 +898,10 @@ def _device_public(uid: str, info: dict, store,
         "paths_updated": info.get("paths_updated", 0),
         "netcheck": info.get("netcheck"),
         "netcheck_updated": info.get("netcheck_updated", 0),
+        # R7-T4 telemetry: bounded v1 hello self-report (sanitized at the
+        # server gate by shared.telemetry_sanitize). Diagnostics only.
+        "telemetry": info.get("telemetry"),
+        "telemetry_updated": info.get("telemetry_updated", 0),
         "observed_endpoint": info.get("observed_endpoint"),
         "observed_last_seen": info.get("observed_last_seen", 0),
     }

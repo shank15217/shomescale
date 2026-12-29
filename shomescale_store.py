@@ -1556,6 +1556,33 @@ class PeersStore(RoutesStoreMixin, DnsPolicyStoreMixin):
             self._save_unlocked()
         return True
 
+    def record_telemetry(self, name_or_uuid, telemetry):
+        """Store the sanitized hello telemetry self-report (R7-T4).
+
+        ``telemetry`` must already be the bounded v1 whitelist produced
+        by shared.telemetry_sanitize at the server trust boundary; this
+        method adds no validation of its own beyond persisting. Same
+        security class as record_netcheck: DIAGNOSIS ONLY metadata —
+        never part of the distributed netmap (no seq bump), never echoed
+        to peers, and a standby must not perform the file write.
+        Returns False for unknown nodes; True when stored.
+        """
+        if not isinstance(telemetry, dict) or not telemetry:
+            return False
+        ref = self._require_writer("record_telemetry")
+        if ref:
+            return False
+        with self.lock:
+            uid = self.peers.get(name_or_uuid, {}).get("uuid")
+            if uid is None:
+                uid = self.name_index.get(name_or_uuid)
+            if uid is None:
+                return False
+            self.peers[uid]["telemetry"] = telemetry
+            self.peers[uid]["telemetry_updated"] = time.time()
+            self._save_unlocked()
+        return True
+
     def set_home_region(self, name_or_uuid, region_id):
         """Store the node's MEASURED home relay region (S5a, report_home_
         region). Validation against the map (unknown / STUN-only regions)
@@ -1831,6 +1858,11 @@ class PeersStore(RoutesStoreMixin, DnsPolicyStoreMixin):
                     "paths_updated": info.get("paths_updated", 0),
                     "netcheck": info.get("netcheck"),
                     "netcheck_updated": info.get("netcheck_updated", 0),
+                    # R7-T4 telemetry: the bounded v1 hello self-report
+                    # (shared.telemetry_sanitize at the server gate).
+                    # Status serializer only — get_peers()/netmap untouched.
+                    "telemetry": info.get("telemetry"),
+                    "telemetry_updated": info.get("telemetry_updated", 0),
                     # Last-seen diagnostics: same security class as the
                     # already-exposed "endpoint" (client-observed wire
                     # address), kept for console/metrics consumers.

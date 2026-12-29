@@ -1293,6 +1293,16 @@ def _dispatch_peer(action, req, ident, addr, store, audit=None):
         if isinstance(netcheck, dict) and ok and \
                 hasattr(store, "record_netcheck"):
             store.record_netcheck(uid, netcheck)
+        # R7-T4: OPTIONAL telemetry self-report rides the authenticated
+        # hello. Absent or unknown-version -> ignored (old clients are
+        # untouched). Sanitized to the bounded v1 whitelist HERE, at the
+        # trust boundary, so the store never sees unsanitized client
+        # text; invalid fields are dropped, never a hello rejection.
+        # Metadata only — never echoed to peers, never bumps netmap_seq.
+        telemetry = shared.telemetry_sanitize(req.get("telemetry"))
+        if telemetry is not None and ok and \
+                hasattr(store, "record_telemetry"):
+            store.record_telemetry(uid, telemetry)
         response["epoch"] = store.epoch
         # S6b: heartbeat answer certified only when THIS instance served
         # it as lease holder; the standby refusal payload (ok=False) keeps
