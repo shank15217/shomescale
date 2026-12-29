@@ -58,6 +58,13 @@ DROP_REASONS = ("acl", "multicast", "fragment", "too_short",
 # invent drifted labels.
 PEER_STATES = ("online", "offline")
 
+# R7-T7: client diagnostic counter names (closed set). The producer
+# whitelist lives in client_telemetry.DIAG_COUNTER_NAMES; a unit test
+# pins the two tuples equal so neither side can drift silently.
+DIAG_COUNTERS = ("route_apply_failures", "dns_apply_failures",
+                 "control_request_failures", "peer_fetch_failures",
+                 "path_failures", "relay_fallbacks", "reconnect_count")
+
 CGNAT_RESERVED = ipaddress.ip_network("100.64.0.0/10")
 
 METRICS_PATH = "/metrics"
@@ -85,6 +92,9 @@ FAMILIES: Dict[str, Tuple[str, str, Tuple[str, ...]]] = {
         "gauge", "Health messages currently reported, by type.", ("type",)),
     "shomescaled_peer_connections": (
         "gauge", "Peer connections by state.", ("state",)),
+    "shomescaled_diag_counter": (
+        "gauge", "Client diagnostic counters since daemon start, by name.",
+        ("name",)),
 }
 
 # label name -> closed value set (None = documented but open)
@@ -92,6 +102,7 @@ _CLOSED_LABEL_VALUES = {
     "path": PATHS,
     "reason": DROP_REASONS,
     "state": PEER_STATES,
+    "name": DIAG_COUNTERS,
 }
 
 

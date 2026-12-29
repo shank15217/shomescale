@@ -336,8 +336,10 @@ class TestDaemonWiring(unittest.TestCase):
 
         import client_daemon
         src = inspect.getsource(client_daemon._run_daemon)
-        # construction is guarded (daemon survives a builder failure)
-        self.assertIn("ClientTelemetry(features=features)", src)
+        # construction is guarded (daemon survives a builder failure);
+        # R7-T7: the call also shares the standalone diag object
+        self.assertIn("ClientTelemetry(features=features,", src)
+        self.assertIn("diagnostics=diag", src)
         # hello carries the snapshot via the never-raising attach
         attach_at = src.index("attach_telemetry(")
         send_at = src.index("response = send_request(active_host")

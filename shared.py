@@ -248,6 +248,7 @@ TELEMETRY_COUNTERS_MAX = 16   # counters map key cap
 TELEMETRY_KEY_MAX = 32        # counter name bound
 TELEMETRY_ERRORS_MAX = 8      # last_errors list length cap
 TELEMETRY_ERR_CODE_MAX = 48   # error code bound
+TELEMETRY_ERR_MSG_MAX = 128   # R7-T7: short_msg bound (producer truncates)
 TELEMETRY_TS_MAX = 1e12       # plausibility bound for epoch timestamps
 
 
@@ -283,9 +284,12 @@ def telemetry_sanitize(raw):
     flat containers from the whitelist — bounded in size, CR/LF-free.
 
     counters: {name<=32: non-negative number}, <=16 entries.
-    last_errors: [{code<=48, count?, ts?}, ...], <=8 entries, non-dict
-      entries dropped (sanitized scalar code/count/ts triples; T7 will
-      populate the producer side).
+    last_errors: [{code<=48, msg<=128?, count?, ts?}, ...], <=8 entries,
+      non-dict entries dropped (sanitized scalar code/msg/count/ts
+      quadruples; R7-T7 populates the producer side). `msg` is the same
+      single-line rule as every free string: over-length or CR/LF-bearing
+      values are DROPPED, so an over-long or newline-bearing message can
+      never become a log-injection or store-growth channel.
     """
     if not isinstance(raw, dict):
         return None
@@ -332,6 +336,10 @@ def telemetry_sanitize(raw):
                                           TELEMETRY_ERR_CODE_MAX)
             if code is not None:
                 entry["code"] = code
+            msg = telemetry_sanitize_str(item.get("msg"),
+                                         TELEMETRY_ERR_MSG_MAX)
+            if msg is not None:
+                entry["msg"] = msg
             count = _telemetry_num(item.get("count"))
             if count is not None:
                 entry["count"] = count

@@ -34,12 +34,213 @@ Semantics of the applied-state fields (client-observed truth):
     failed exchange (a recovery = one reconnect), since daemon start.
 """
 
+import math
 import os
 import sys
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from collections import deque
+from typing import Any, Deque, Dict, List, Optional, Tuple
 
 import shared
+
+
+# ---------------------------------------------------------------------------
+# R7-T7: bounded diagnostic counters + last-errors ring
+# ---------------------------------------------------------------------------
+#
+# The counter NAMES are a CLOSED set: a fixed whitelist, so the counter
+# map can never grow past the schema's 16-entry cap through a coding
+# mistake (bump() on an unknown name is a silent no-op, never a new key),
+# and the P7 metrics family can keep its label values a closed set too.
+# reconnect_count mirrors the T5 top-level field of the same name (same
+# event, one source of truth: ClientTelemetry.note_reconnect drives both).
+
+DIAG_COUNTER_NAMES = (
+    "route_apply_failures",      # router apply/refused + route-HA reconcile
+    "dns_apply_failures",        # policy refused to apply or raised
+    "control_request_failures",  # heartbeat/report_path exchange failures
+    "peer_fetch_failures",       # refused/stale peer payloads
+    "path_failures",             # ladder fell to BLOCKED
+    "relay_fallbacks",           # ladder fell to PEER/DERP_RELAY
+    "reconnect_count",           # successful hellos after a failed one
+)
+
+DIAG_RING_DEFAULT = 5   # last N errors kept in the ring (schema cap is 8)
+DIAG_RING_MAX = shared.TELEMETRY_ERRORS_MAX
+
+
+def sanitize_short_msg(value: Any,
+                       max_len: int = shared.TELEMETRY_ERR_MSG_MAX) -> str:
+    """One-line, control-char-free, <=max_len message ("" when nothing left).
+
+    Deliberately LOSSY rather than drop-everything like the wire gate:
+    locally a mangled-but-truncated message still diagnoses, while the
+    strict ``shared.telemetry_sanitize_str`` gate on the wire keeps the
+    final say (a value we still failed to bound would be dropped there).
+    CR/LF and every other control character become single spaces — a
+    captured exception can never forge a log line (never log-inject).
+    """
+    try:
+        text = value if isinstance(value, str) else (
+            "" if value is None else str(value))
+    except Exception:
+        return ""
+    cleaned = "".join(ch if ch.isprintable() else " " for ch in text)
+    while "  " in cleaned:
+        cleaned = cleaned.replace("  ", " ")
+    cleaned = cleaned.strip()
+    if len(cleaned) > max_len:
+        cleaned = cleaned[:max(max_len - 1, 1)] + "\u2026"  # ellipsis marker
+    return cleaned
+
+
+class ClientDiagnostics:
+    """Bounded diagnostic counters + a last-N error ring for one daemon run.
+
+    All methods are TOTAL: a diagnostics call must never raise into the
+    caller's failure handler (diagnostics report the failure path; they
+    may never become it). Memory is bounded by construction — a closed
+    counter-name whitelist and a ``deque(maxlen=N)`` ring, so no error
+    storm can grow either structure.
+
+    Ring entries are sanitized at WRITE time (never store-then-sanitize):
+      * ``code``  — short single-line label (<=48, from the codebase,
+        never from peer/server text); falls back to ``"error"``.
+      * ``msg``   — ``sanitize_short_msg``: one line, no control chars,
+        <=128 chars. Callers pass THEIR OWN context strings/exception
+        class names, never config values, tokens, keys or payloads.
+      * ``ts``    — finite epoch seconds (omitted when not finite).
+    """
+
+    def __init__(self, ring_size: int = DIAG_RING_DEFAULT) -> None:
+        try:
+            size = int(ring_size)
+        except (TypeError, ValueError):
+            size = DIAG_RING_DEFAULT
+        size = max(1, min(DIAG_RING_MAX, size))
+        self._counters: Dict[str, int] = {
+            name: 0 for name in DIAG_COUNTER_NAMES}
+        self._ring: Deque[Dict[str, Any]] = deque(maxlen=size)
+
+    # -- counters -----------------------------------------------------------
+
+    def bump(self, name: str, n: int = 1) -> None:
+        """Add ``n`` to a whitelisted counter. Unknown names are no-ops
+        (closed set — the map size is fixed at construction). Values
+        saturate at the schema ceiling instead of wrapping or growing."""
+        try:
+            if name not in self._counters:
+                return
+            step = int(n)
+            if step <= 0:
+                return
+            cur = self._counters[name]
+            ceiling = int(shared.TELEMETRY_TS_MAX)
+            self._counters[name] = min(ceiling, cur + step)
+        except Exception:
+            pass  # never propagate into a failure handler
+
+    # -- error ring -----------------------------------------------------------
+
+    def record_error(self, code: Any, msg: Any = None,
+                     now: Optional[float] = None) -> None:
+        """Append one sanitized {code, ts, msg?} entry (oldest evicted)."""
+        try:
+            clean_code = shared.telemetry_sanitize_str(
+                code if isinstance(code, str) else str(code),
+                shared.TELEMETRY_ERR_CODE_MAX) \
+                if code is not None else None
+            entry: Dict[str, Any] = {"code": clean_code or "error"}
+            ts = time.time() if now is None else now
+            try:
+                ts_f = float(ts)
+                if math.isfinite(ts_f) and 0 <= ts_f <= \
+                        shared.TELEMETRY_TS_MAX:
+                    entry["ts"] = ts_f
+            except (TypeError, ValueError):
+                pass
+            short = sanitize_short_msg(msg)
+            if short:
+                entry["msg"] = short
+            self._ring.append(entry)
+        except Exception:
+            pass  # never propagate into a failure handler
+
+    def reset(self) -> None:
+        """Zero every counter and empty the ring (test/ops hygiene)."""
+        for name in self._counters:
+            self._counters[name] = 0
+        self._ring.clear()
+
+    # -- rendering -----------------------------------------------------------
+
+    def counters_snapshot(self) -> Dict[str, int]:
+        """Copy of the counter map (all whitelisted names, always present)."""
+        return dict(self._counters)
+
+    def errors_snapshot(self) -> List[Dict[str, Any]]:
+        """Ring as a plain list, oldest first; entries are copies."""
+        return [dict(e) for e in self._ring]
+
+    def to_payload(self) -> Dict[str, Any]:
+        """The {counters, last_errors} telemetry fragment, JSON-safe.
+
+        ``last_errors`` is omitted while the ring is empty (send what we
+        know, not noise). Size is bounded regardless of history.
+        """
+        out: Dict[str, Any] = {"counters": self.counters_snapshot()}
+        errs = self.errors_snapshot()
+        if errs:
+            out["last_errors"] = errs
+        return out
+
+
+def diagnostics_from_payload(payload: Any) -> Optional[Dict[str, Any]]:
+    """Parse a persisted diagnostics snapshot file; None when unusable.
+
+    Shared by ``shomescale diag`` and the metrics bridge: tolerant of an
+    absent/corrupt file (diagnostics never crash a read-only CLI), and
+    re-runs every string through the wire sanitizer so a hand-edited
+    state file cannot smuggle a multi-line/over-long value into the
+    terminal.
+    """
+    if not isinstance(payload, dict):
+        return None
+    counters = payload.get("counters")
+    errors = payload.get("last_errors")
+    out: Dict[str, Any] = {"counters": {}, "last_errors": []}
+    if isinstance(counters, dict):
+        for key, value in list(counters.items())[:shared.TELEMETRY_COUNTERS_MAX]:
+            name = shared.telemetry_sanitize_str(key, shared.TELEMETRY_KEY_MAX)
+            if name is None:
+                continue
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                continue
+            if value < 0 or value > shared.TELEMETRY_TS_MAX:
+                continue
+            out["counters"][name] = value
+    if isinstance(errors, list):
+        for item in errors[:shared.TELEMETRY_ERRORS_MAX]:
+            if not isinstance(item, dict):
+                continue
+            entry: Dict[str, Any] = {}
+            code = shared.telemetry_sanitize_str(item.get("code"),
+                                                 shared.TELEMETRY_ERR_CODE_MAX)
+            if code is not None:
+                entry["code"] = code
+            msg = shared.telemetry_sanitize_str(item.get("msg"),
+                                                shared.TELEMETRY_ERR_MSG_MAX)
+            if msg is not None:
+                entry["msg"] = msg
+            ts = item.get("ts")
+            if (isinstance(ts, (int, float)) and not isinstance(ts, bool)
+                    and 0 <= ts <= shared.TELEMETRY_TS_MAX):
+                entry["ts"] = ts
+            if entry:
+                out["last_errors"].append(entry)
+    if not out["counters"] and not out["last_errors"]:
+        return None
+    return out
 
 
 def detect_commit() -> Optional[str]:
@@ -108,7 +309,8 @@ class ClientTelemetry:
                  features: Optional[dict] = None,
                  now: Optional[float] = None,
                  commit: Optional[str] = None,
-                 client_version: Optional[str] = None) -> None:
+                 client_version: Optional[str] = None,
+                 diagnostics: Optional[ClientDiagnostics] = None) -> None:
         self._start = time.time() if now is None else float(now)
         self._client_version = shared.telemetry_sanitize_str(
             client_version if client_version is not None
@@ -122,6 +324,11 @@ class ClientTelemetry:
         self.policy_epoch: Optional[int] = None
         self.last_control_ok_ts: Optional[float] = None
         self.reconnect_count = 0
+        # R7-T7: bounded counters + error ring. Owned here so the hello
+        # emits them; the daemon also keeps the reference for local
+        # diag/metrics when telemetry construction itself failed.
+        self.diag = diagnostics if diagnostics is not None \
+            else ClientDiagnostics()
 
     # -- event hooks --------------------------------------------------------
 
@@ -132,8 +339,10 @@ class ClientTelemetry:
     def note_reconnect(self) -> None:
         """A successful hello followed a failed exchange (HA failover,
         connection reset, or a refused heartbeat). Monotonic, bounded by
-        the schema's numeric ceiling on the server gate."""
+        the schema's numeric ceiling on the server gate. R7-T7: one event
+        drives BOTH the top-level field and the counters map (no fork)."""
         self.reconnect_count += 1
+        self.diag.bump("reconnect_count")
 
     def note_netmap(self, epoch: Any) -> None:
         """A guard-ACCEPTED peers payload was applied at this wire epoch."""
@@ -201,6 +410,48 @@ class ClientTelemetry:
                 clean_ep = shared.telemetry_sanitize_str(endpoint)
                 if clean_ep is not None:
                     out["active_coordinator"] = clean_ep
+            # R7-T7: counters + bounded error ring. Collected defensively:
+            # a broken diagnostics fragment drops THAT fragment only.
+            try:
+                frag = self.diag.to_payload()
+            except Exception:
+                frag = {}
+            counters = frag.get("counters")
+            if isinstance(counters, dict):
+                clean_counters: Dict[str, Any] = {}
+                for name, value in list(counters.items())[:
+                        shared.TELEMETRY_COUNTERS_MAX]:
+                    cname = shared.telemetry_sanitize_str(
+                        name, shared.TELEMETRY_KEY_MAX)
+                    if cname is not None and isinstance(value, int) \
+                            and 0 <= value <= shared.TELEMETRY_TS_MAX:
+                        clean_counters[cname] = value
+                if clean_counters:
+                    out["counters"] = clean_counters
+            errors = frag.get("last_errors")
+            if isinstance(errors, list) and errors:
+                clean_errors: List[Dict[str, Any]] = []
+                for err in errors[:shared.TELEMETRY_ERRORS_MAX]:
+                    if not isinstance(err, dict):
+                        continue
+                    ce: Dict[str, Any] = {}
+                    code = shared.telemetry_sanitize_str(
+                        err.get("code"), shared.TELEMETRY_ERR_CODE_MAX)
+                    if code is not None:
+                        ce["code"] = code
+                    msg = shared.telemetry_sanitize_str(
+                        err.get("msg"), shared.TELEMETRY_ERR_MSG_MAX)
+                    if msg is not None:
+                        ce["msg"] = msg
+                    ts = err.get("ts")
+                    if isinstance(ts, (int, float)) \
+                            and not isinstance(ts, bool) \
+                            and 0 <= ts <= shared.TELEMETRY_TS_MAX:
+                        ce["ts"] = ts
+                    if ce:
+                        clean_errors.append(ce)
+                if clean_errors:
+                    out["last_errors"] = clean_errors
             if len(out) <= 1:  # version only: nothing worth sending
                 return None
             return out
