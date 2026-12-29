@@ -185,10 +185,13 @@ class TestValidation:
         with pytest.raises(PolicyRejected, match="unsupported"):
             compile_policy(_write(tmp_path, "icmp.json", doc))
 
-    def test_autogroup_internet_rejected(self, tmp_path):
+    def test_autogroup_internet_rejected_outside_dst(self, tmp_path):
+        # S3-A flip: autogroup:internet is now VALID as the sole grants dst
+        # (exit-node authorization, see tests/test_policy_exit_node.py); it
+        # must still be rejected in every other position.
         doc = self._base()
-        doc["grants"][0]["dst"] = ["autogroup:internet"]
-        with pytest.raises(PolicyRejected, match="out of scope"):
+        doc["grants"][0]["src"] = ["autogroup:internet"]
+        with pytest.raises(PolicyRejected, match="sole 'dst'"):
             compile_policy(_write(tmp_path, "ai.json", doc))
 
     def test_srcposture_and_via_reserved_not_enforced(self, tmp_path):

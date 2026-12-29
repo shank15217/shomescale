@@ -185,6 +185,21 @@ Key semantics:
   machine-readable `CheckDecision` (`anonymous_source`, `no_matching_grant`,
   `port_or_protocol_not_granted`, `dropped_by_rule`) — the surface the R2.8
   Serve edge ACL and R5 SSH check-mode build on.
+* **Exit-node grants (S3-A).** `autogroup:internet` is a valid `dst` and
+  nothing else: a grant like
+  `{ "src": ["tag:laptops"], "dst": ["autogroup:internet"], "ip": ["tcp:*", "udp:*"] }`
+  authorizes those devices to *use* an exit node (Tailscale dst-only
+  semantics — the grant names no mesh device, grants no peer visibility, and
+  never appears as a netmap CIDR; `0.0.0.0/0` never rides on `wg0`). It is
+  rejected with a placement error in `src`, in mixed `dst` lists, in the
+  compat `acls` flavor, and in `ssh` rules. `engine.exit_access(name)` /
+  `engine.can_use_exit_node(name)` answer the usage question (reason
+  `no_exit_node_grant` when uncovered — deny-by-default; a mesh-wide
+  `dst: ["*"]` grant never implies exit access), `compile()` carries the
+  verdict per node as `exit_node: {allowed, reason, detail}`, and
+  `engine.may_offer_exit(name)` reads the admin-approved offering set
+  (`autoApprovers.exitNode` selectors or `nodeAttrs` `exit-node`; empty =
+  nobody may offer). Datapath wiring (`wg-exit0`) is S3-B.
 * **Visibility is bidirectional** (P2-6): a one-direction grant shows no
   peer, because the WireGuard tunnel could not carry return traffic.
 * **Legacy migration:** `compile_policy("acls.json", device_names=[...])`

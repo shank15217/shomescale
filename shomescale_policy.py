@@ -41,7 +41,16 @@ proving both directions of every isolation pair fail.
 
 Out of scope for v3 (documented substitutes in design §8.5): ``app``
 capability grants, posture enforcement (``srcPosture`` is parsed and
-reserved), ``via`` routing devices, nested groups, ``autogroup:internet``.
+reserved), ``via`` routing devices, nested groups.
+
+Exit-node authorization (S3-A, Tailscale semantics): ``autogroup:internet``
+is valid **only** as the sole ``dst`` of a grants[] entry. Such a grant
+authorizes the source devices to use *an* exit node; it names no mesh
+destination, never matches a concrete device, and grants no peer visibility
+(dst-only semantics). Deny-by-default holds: no covering exit grant means
+no exit access. ``engine.exit_access(name)`` / ``engine.can_use_exit_node``
+consume these grants; ``engine.may_offer_exit`` reads the admin-approved
+offering set (``autoApprovers.exitNode`` + ``nodeAttrs`` ``exit-node``).
 
 Public API:
 
@@ -89,6 +98,10 @@ _HOST_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
 _EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 _NODE_ATTRS = {"serve", "funnel", "router", "exit-node"}
 _AUTOGROUPS = {"member", "tagged", "self", "owner", "admin"}
+# Exit-node pseudo-destination (S3-A). NOT a mesh selector: valid only as
+# the sole dst of a grants[] exit-node grant; rejected in every other
+# position by parse_selector.
+AUTOGROUP_INTERNET = "autogroup:internet"
 _SECTIONS = {
     "version", "grants", "acls", "ssh", "sshTests", "tagOwners", "groups",
     "hosts", "ipsets", "autoApprovers", "nodeAttrs", "tests",
@@ -139,6 +152,7 @@ REFUSAL_ANONYMOUS = "anonymous_source"
 REFUSAL_NO_GRANT = "no_matching_grant"
 REFUSAL_PORT_PROTO = "port_or_protocol_not_granted"
 REFUSAL_DROPPED = "dropped_by_rule"
+REFUSAL_EXIT_NO_GRANT = "no_exit_node_grant"
 REFUSAL_SSH_NO_RULE = "ssh_no_rule"
 REFUSAL_SSH_PRINCIPAL = "ssh_principal_not_permitted"
 REFUSAL_SSH_TTL = "ssh_ttl_exceeds_max"
@@ -468,8 +482,15 @@ def _looks_ip_or_cidr(s: str) -> bool:
 
 def parse_selector(raw: Any, path: str, groups: Dict[str, List[str]],
                    hosts: Dict[str, str], ipsets: Dict[str, List[str]],
-                   strict: bool) -> Selector:
-    """Parse one selector string. ``strict`` = v3 grants flavor (no globs)."""
+                   strict: bool,
+                   allow_internet: bool = False) -> Selector:
+    """Parse one selector string. ``strict`` = v3 grants flavor (no globs).
+
+    ``allow_internet`` is set ONLY for grants ``dst`` lists: there
+    ``autogroup:internet`` compiles to a Selector of kind ``internet`` (the
+    exit-node pseudo-destination). Everywhere else — src, ssh rules, the
+    compat acls flavor, nodeAttrs — it is rejected with a placement error.
+    """
     if not isinstance(raw, str) or not raw:
         raise PolicyRejected(path, "selector must be a non-empty string")
     s = raw.strip()
@@ -478,9 +499,13 @@ def parse_selector(raw: Any, path: str, groups: Dict[str, List[str]],
     if s.startswith("autogroup:"):
         kind = s[len("autogroup:"):]
         if kind == "internet":
-            raise PolicyRejected(path,
-                                 "autogroup:internet is out of scope for v3 "
-                                 "(exit-node traffic is not mesh policy)")
+            if not allow_internet:
+                raise PolicyRejected(
+                    path,
+                    "autogroup:internet is only valid as the sole 'dst' of a "
+                    "grants[] exit-node grant (src and all other positions "
+                    "select mesh devices)")
+            return Selector("internet", "internet", s)
         if kind not in _AUTOGROUPS:
             raise PolicyRejected(
                 path, "unknown autogroup %r (valid: %s)"
@@ -703,6 +728,10 @@ class PolicyEngine:
         self.rules: List[CompiledRule] = []
         for r in doc.get("_compiled_rules") or []:
             self.rules.append(r)
+        # Compiled autoApprovers.exitNode selectors (S3-A). Empty = nobody
+        # may offer exit service (deny-by-default); assigned by
+        # _validate_and_compile at compile time.
+        self.exit_offer_selectors: List[Selector] = []
         for d in self._devices_src:
             dev = _as_device(d)
             if dev["name"]:
@@ -821,6 +850,11 @@ class PolicyEngine:
         kind = sel.kind
         if kind == "all":
             return True
+        if kind == "internet":
+            # Exit-node pseudo-destination: never a mesh device. Pair
+            # evaluation and netmap CIDR expansion must not match it;
+            # exit_access() is the only consumer of these selectors.
+            return False
         if kind == "name":
             return fnmatch.fnmatchcase(dev["name"], sel.value)
         if kind == "tag":
@@ -955,6 +989,11 @@ class PolicyEngine:
             return CheckDecision(False, REFUSAL_ANONYMOUS,
                                  "anonymous or destination-less request",
                                  self.policy_hash)
+        if str(dest_name).strip().lower() == AUTOGROUP_INTERNET:
+            # Exit-node question, not a mesh pair: route to the dst-only
+            # exit semantics (also serves `tests` entries whose dst is
+            # autogroup:internet).
+            return self.exit_access(source_name, proto, port)
         return self._decide(str(source_name), str(dest_name), None, proto, port)
 
     def is_allowed(self, source_name: Optional[str], dest_name: Optional[str],
@@ -1052,9 +1091,85 @@ class PolicyEngine:
                 return False
         return True
 
+    # -- exit-node authorization (S3-A) --------------------------------------
+
+    def exit_access(self, src_name: Optional[str],
+                    proto: Optional[str] = None,
+                    port: Optional[int] = None) -> CheckDecision:
+        """May ``src_name`` use an exit node (dst ``autogroup:internet``)?
+
+        Additive union over exit grants, deny-by-default: a device without a
+        covering grant is refused with :data:`REFUSAL_EXIT_NO_GRANT`. When a
+        grant covers the source but the requested proto/port falls outside
+        its ``ip`` list the reason is :data:`REFUSAL_PORT_PROTO`. On allow,
+        ``detail`` names the covering grant path (explain output).
+
+        This is usage authorization only — which node actually serves as the
+        exit is the S3-B server decision (admin-approved offering set).
+        """
+        if not src_name:
+            return CheckDecision(False, REFUSAL_ANONYMOUS,
+                                 "anonymous or unnamed device",
+                                 self.policy_hash)
+        src_dev = self._device(str(src_name))
+        src_covered = False
+        for rule in self.rules:
+            if rule.action != "allow":
+                continue
+            if not any(d.kind == "internet" for d in rule.dst):
+                continue
+            if not any(self._selector_matches(s, src_dev, None)
+                       for s in rule.src):
+                continue
+            src_covered = True
+            if rule.ports.matches(proto, port):
+                return CheckDecision(True, REFUSAL_OK,
+                                     "covered by %s" % rule.src_path,
+                                     self.policy_hash)
+        reason = REFUSAL_PORT_PROTO if src_covered else REFUSAL_EXIT_NO_GRANT
+        return CheckDecision(False, reason,
+                             "no exit-node grant covers %s [%s/%s]"
+                             % (src_name, proto or "*", port or "*"),
+                             self.policy_hash)
+
+    def can_use_exit_node(self, src_name: Optional[str]) -> bool:
+        """Boolean form of :meth:`exit_access` for the S3-B server gate."""
+        return bool(self.exit_access(src_name))
+
+    def may_offer_exit(self, name: Optional[str]) -> bool:
+        """Is ``name`` in the admin-approved exit-offering set?
+
+        Two policy surfaces mark a device as an allowed exit node:
+        ``autoApprovers.exitNode`` selectors and ``nodeAttrs`` entries
+        carrying the ``exit-node`` attr. Neither configured = nobody may
+        offer (deny-by-default; the directory server is only offered if the
+        operator names it).
+        """
+        if not name:
+            return False
+        dev = self._device(str(name))
+        if any(self._selector_matches(s, dev, None)
+               for s in self.exit_offer_selectors):
+            return True
+        for entry in self.node_attrs:
+            if "exit-node" in (entry.get("attr") or []):
+                for target in entry.get("target") or []:
+                    t = str(target)
+                    if t.startswith("tag:") and t[4:].lower() in dev["tags"]:
+                        return True
+        return False
+
+    def exit_nodes_allowed(self) -> List[str]:
+        """Names of known devices permitted to offer exit (sorted)."""
+        return sorted(n for n in self._static_devices
+                      if self.may_offer_exit(n))
+
     # -- netmap compilation (§6.3) ------------------------------------------
 
     def _dst_cidrs(self, sel: Selector, src_dev: Dict[str, Any]) -> List[str]:
+        if sel.kind == "internet":
+            return []        # exit grants are reported via exit_node, never
+                             # as mesh netmap CIDRs (no 0.0.0.0/0 on wg0)
         if sel.kind == "net":
             return [str(sel.value)]
         if sel.kind == "host":
@@ -1127,11 +1242,20 @@ class PolicyEngine:
                 "filters": per_peer,
             })
         out_peers.sort(key=lambda e: e["name"])
+        exit_dec = self.exit_access(name)
         return {
             "peers": out_peers,
             "policy_version": self.policy_version,
             "policy_hash": self.policy_hash,
             "policy_epoch": policy_epoch,
+            # S3-A: per-device exit authorization (S3-B gates wg-exit0 on
+            # this). Deliberately NOT a peer entry — 0.0.0.0/0 never rides
+            # on wg0.
+            "exit_node": {
+                "allowed": bool(exit_dec),
+                "reason": exit_dec.reason,
+                "detail": exit_dec.detail,
+            },
         }
 
     # -- dashboard duck-type -------------------------------------------------
@@ -1188,7 +1312,8 @@ def policy_hash_of(doc: Dict[str, Any]) -> str:
 
 
 def _validate_selector_lists(items: Any, path: str, ctx: Dict[str, Any],
-                             strict: bool, defined_tags: Set[str]) -> List[Selector]:
+                             strict: bool, defined_tags: Set[str],
+                             allow_internet: bool = False) -> List[Selector]:
     if isinstance(items, str):
         items = [items]
     if not isinstance(items, list) or not items:
@@ -1196,7 +1321,8 @@ def _validate_selector_lists(items: Any, path: str, ctx: Dict[str, Any],
     out = []
     for i, raw in enumerate(items):
         sel = parse_selector(raw, "%s[%d]" % (path, i), ctx["groups"],
-                             ctx["hosts"], ctx["ipsets"], strict)
+                             ctx["hosts"], ctx["ipsets"], strict,
+                             allow_internet)
         if sel.kind == "tag" and sel.value not in defined_tags:
             raise PolicyRejected("%s[%d]" % (path, i),
                                  "%s not defined in tagOwners" % sel.raw)
@@ -1388,6 +1514,14 @@ def _validate_and_compile(dl: _Deadline, doc: Dict[str, Any], raw_text: str,
     exit_node = auto_appr.get("exitNode") or []
     if not isinstance(exit_node, list):
         raise PolicyRejected("autoApprovers.exitNode", "must be a list")
+    # S3-A: compile the offering selectors now (fail-closed on bad entries);
+    # PolicyEngine.may_offer_exit consumes them. autogroup:internet is NOT
+    # valid here — it is a usage dst, not a device selector.
+    exit_offer_selectors: List[Selector] = []
+    for i, raw in enumerate(exit_node):
+        exit_offer_selectors.append(
+            parse_selector(raw, "autoApprovers.exitNode[%d]" % i,
+                           groups, hosts, ipsets, True))
     ssh = doc.get("ssh") or []
     if not isinstance(ssh, list) or not all(isinstance(e, dict) for e in ssh):
         raise PolicyRejected("ssh", "must be a list of objects")
@@ -1436,7 +1570,14 @@ def _validate_and_compile(dl: _Deadline, doc: Dict[str, Any], raw_text: str,
                 raise PolicyRejected(path, "'ip' is required — ports/protocols "
                                      "must be explicit in v3")
             src = _validate_selector_lists(g.get("src"), path + ".src", ctx, True, defined_tags)
-            dst = _validate_selector_lists(g.get("dst"), path + ".dst", ctx, True, defined_tags)
+            dst = _validate_selector_lists(g.get("dst"), path + ".dst", ctx, True,
+                                           defined_tags, allow_internet=True)
+            if any(d.kind == "internet" for d in dst) and len(dst) != 1:
+                raise PolicyRejected(
+                    path + ".dst",
+                    "an exit-node grant's dst must be exactly "
+                    "['autogroup:internet'] — exit access is dst-only and "
+                    "cannot name mesh destinations in the same grant")
             ip = g["ip"]
             if isinstance(ip, str):
                 ip = [ip]
@@ -1495,6 +1636,7 @@ def _validate_and_compile(dl: _Deadline, doc: Dict[str, Any], raw_text: str,
     engine = PolicyEngine(doc, mode, policy_hash_of(doc), raw_text, comments,
                           devices, source_path)
     engine.rules = rules
+    engine.exit_offer_selectors = exit_offer_selectors
     # R5.1: ssh rules compile (and REFUSE check-mode / over-ceiling maxTTL)
     # at load time — a file that compiles is a file the issuer can honour.
     engine.ssh_rules = compile_ssh_rules(ssh, ctx, defined_tags)
