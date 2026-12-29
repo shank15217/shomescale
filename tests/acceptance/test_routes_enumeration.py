@@ -83,6 +83,12 @@ ALLOWLIST = {
     "shim_b.py": "S5-0 ADR bench harness (t_429aca04): see relay_a.py",
     "dbg_a4.py": "S5-0 ADR bench debug script (t_429aca04): see relay_a.py",
     "dbg_a5.py": "S5-0 ADR bench debug script (t_429aca04): see relay_a.py",
+    "shomescale_relayb.py": "R6.2a/t_a14951db ADR option-B UDP relay: the "
+        "RelayB data-plane listener binds the relay's routable host:port "
+        "(one relay per IP, same operator-listener class as the relay entry "
+        "above) and ShimB binds an EPHEMERAL (port 0) underlay socket so the "
+        "relay observes the node's real NAT tuple; ShimB's injection sockets "
+        "are 127.0.0.1-only by construction. Added on R6.2b t_6de6296b",
 }
 
 LOOPBACK_TOKENS = ("127.0.0.1", "localhost", "LOOPBACK", "::1")
