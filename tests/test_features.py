@@ -49,6 +49,19 @@ class TestEffectiveString:
         assert "exit=off" in s
         assert "safe_mode=0" in s
 
+    def test_port_spray_flattens_comma_safe(self):
+        """D8b regression: the nested port_spray block must flatten like
+        port_mapping — a dict repr inside the comma-separated contract
+        breaks the split(",")-sorted invariant (full-suite red at t_41fd6347)."""
+        s = effective_feature_set(load_features(None))
+        assert "port_spray=off" in s            # default OFF
+        assert "{" not in s and "}" not in s    # no dict-repr leakage
+        f = load_features(None)
+        f["port_spray"]["enabled"] = True
+        s_on = effective_feature_set(f)
+        assert "port_spray=on" in s_on
+        assert s_on.split(",") == sorted(s_on.split(","))
+
     def test_safe_mode_forces_exit_off(self):
         f = load_features(None)
         f["exit"]["enabled"] = True

@@ -24,7 +24,7 @@ from client_features import load_features, log_effective_features
 from client_routes import RouteManager
 from client_router import RouterApplier, enumerate_interfaces, \
     candidate_routes, filter_local_overlaps
-from client_path import HYSTERESIS, PathManager
+from client_path import HYSTERESIS, PathManager, spray_config
 import client_nat
 import shomescale_lock as lockmod
 
@@ -755,6 +755,10 @@ def _run_daemon(config, config_file, server_host=None, server_port=None):
     # recovery). v2 peers drive their own client-side rotation; legacy
     # escrowed peers fetch the server-minted keypair.
     # A PeerRevokedError here is fatal-by-design: it propagates.
+    # D8b: lazily-built spray sender (needs the node's WG keypair, which a
+    # first-run node only has after registration).
+    spray_runner = None
+    spray_hits_seen = 0
     keys = fetch_my_keys(*_server(), node_id, peer_auth=peer_auth)
     if keys and keys.get("key_expired"):
         # R2.5 self-recovery: expired key + both keys still on disk =
@@ -778,6 +782,9 @@ def _run_daemon(config, config_file, server_host=None, server_port=None):
             config["pubkey"] = keys["pubkey"]
             config["key_generation"] = server_gen
             peer_auth["privkey"] = keys["privkey"]
+            if spray_runner is not None:      # punch secrets follow the key
+                spray_runner.stop()
+                spray_runner = None
             _persist_config(config, config_file)
 
     last_peers_hash = None
@@ -889,7 +896,18 @@ def _run_daemon(config, config_file, server_host=None, server_port=None):
             canon_beacon = client_nat.canonical_beacon_endpoint(
                 client_nat.beacon_endpoint_for(server_host))
         beacon_endpoint = canon_beacon
-        nat_mgr = PathManager(interface=shared.WG_INTERFACE)
+        # D8b: birthday-attack port spraying behind the bounded port_spray
+        # feature (OFF by default). The ladder only marks a DIRECT_WAN
+        # attempt spray-due; client_punch.SprayRunner is the sole sender.
+        # Promotion evidence stays 100% WireGuard handshakes, so spraying
+        # can never fake a direct claim (AC4's guarantee).
+        spray_cfg = spray_config(features.get("port_spray"))
+        nat_mgr = PathManager(interface=shared.WG_INTERFACE, spray=spray_cfg)
+        if spray_cfg:
+            logger.info("port_spray on: bounded birthday spray "
+                        "(budget=%d pps=%.1f max_peers=%d)",
+                        spray_cfg["budget"], spray_cfg["rate"],
+                        spray_cfg["max_peers"])
 
     # --- R2.6 tailnet lock ------------------------------------------------
     # The TLK is ALWAYS load-or-create (LockEngine ctor does it even when
@@ -1361,6 +1379,16 @@ def _run_daemon(config, config_file, server_host=None, server_port=None):
             # S4b: per-peer connection ladder. Health evidence is read-only
             # wg-show output; 10 s probe spacing is enforced inside tick().
             if nat_mgr:
+                if nat_mgr.spray and spray_runner is None and \
+                        config.get("pubkey") and peer_auth.get("privkey"):
+                    from client_punch import SprayRunner
+                    spray_runner = SprayRunner(
+                        nat_mgr, peer_auth["privkey"], config["pubkey"],
+                        lambda name: next(
+                            (p.get("pubkey") for p in obs_apply["peers"]
+                             if p.get("name") == name), None),
+                        log=logging.getLogger("shomescale-spray"))
+                    spray_runner.start()
                 try:
                     transitions = nat_mgr.tick()
                     _write_path_state(nat_mgr, config_file,
@@ -1381,6 +1409,15 @@ def _run_daemon(config, config_file, server_host=None, server_port=None):
                                 OSError, RuntimeError) as e:
                             logger.warning("report_path failed: %s", e)
                         # Re-aim takes effect on the next config sync: force it.
+                        last_peers_hash = None
+                        last_peer_check = 0
+                    if spray_runner and \
+                            spray_runner.stats["hits"] > spray_hits_seen:
+                        # D8b: a fresh PONG-confirmed endpoint must reach
+                        # wg0.conf: force the same config-sync as a real
+                        # transition. The ladder itself still only promotes
+                        # on handshake evidence.
+                        spray_hits_seen = spray_runner.stats["hits"]
                         last_peers_hash = None
                         last_peer_check = 0
                 except Exception as e:

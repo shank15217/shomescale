@@ -247,3 +247,83 @@ def netcheck(servers=(), timeout=1.0, source_ip=None,
         port_mapping=port_mapping, hairpin=hairpin, nat_type=nat_type,
         port_mapping_endpoint=endpoint,
         evidence=evidence)
+
+
+# ---------------------------------------------------------------------------
+# D8 — mapping-variance observation (EIM-with-variance ⇒ spray candidates;
+#      symmetric ⇒ spray is NOT the fix, relay stays correct)
+# ---------------------------------------------------------------------------
+#
+# One STUN pass answers "EIM or EDM"; only REPEATED observed-endpoint
+# samples reveal the third case that kills single-endpoint hole-punch: an
+# allocator that is endpoint-INDEPENDENT yet re-allocates the mapped port
+# over time / across destinations (EIM-with-variance — e.g. nft
+# `masquerade ... random`). This is a pure observation over samples the
+# caller already collected (beacon observations, repeated netchecks); it
+# keeps the module's trust posture — a self-report that MAY size a spray
+# candidate set, never one that drives path selection directly.
+
+VARIANCE_STABLE = "stable_eim"                # one port every time: aim it, done
+VARIANCE_EIM_VARYING = "eim_varying"          # same IP, port moves: spray wins
+VARIANCE_ENDPOINT_DEPENDENT = "endpoint_dependent"  # IP moves too: symmetric
+VARIANCE_INSUFFICIENT = "insufficient"        # not enough samples to claim
+
+VARIANCE_KINDS = (VARIANCE_STABLE, VARIANCE_EIM_VARYING,
+                  VARIANCE_ENDPOINT_DEPENDENT, VARIANCE_INSUFFICIENT)
+
+
+def mapping_variance(samples, *, target=0.9, cap=None):
+    """Classify repeated observed-endpoint samples for the D8 spray decision.
+
+    ``samples``: repeated ``host:port`` observations of ONE node's public
+    endpoint (different destinations and/or times). Returns a plain dict:
+
+        kind              one of VARIANCE_KINDS
+        n                 usable samples
+        distinct_ips      observed public addresses
+        distinct_ports    observed public ports
+        port_span       max-min+1 over observed ports (0 when <2 ports)
+        spray_viable      True only for eim_varying
+        candidate_budget  probes per side to cover the observed port span at
+                          ``target`` birthday probability — ONLY for
+                          eim_varying (else None), capped by ``cap``
+
+    AC4 pin: a symmetric (endpoint-dependent) NAT gets spray_viable=False
+    and NO candidate budget — the candidate set stays [observed_endpoint],
+    so the ladder keeps classifying that pair relay and the spray can never
+    claim a false-direct.
+    """
+    from client_path import SPRAY_PACKET_CAP, birthday_budget
+    eps = []
+    for s in samples or ():
+        if not isinstance(s, str) or ":" not in s:
+            continue
+        try:
+            eps.append((s.rsplit(":", 1)[0], int(s.rsplit(":", 1)[1])))
+        except ValueError:
+            continue
+    ips = {h for h, _ in eps}
+    ports = sorted({p for _, p in eps})
+    out = {"kind": VARIANCE_INSUFFICIENT, "n": len(eps),
+           "distinct_ips": len(ips), "distinct_ports": len(ports),
+           "port_span": 0, "spray_viable": False, "candidate_budget": None}
+    if len(eps) < 2:
+        return out
+    if len(ips) > 1:
+        # even the public ADDRESS moved between observations: no endpoint-
+        # independent mapping exists. Spraying ports at such an allocator
+        # is the port-PREDICTION feature the D8 card declares a non-goal.
+        # Relay stays the answer.
+        out["kind"] = VARIANCE_ENDPOINT_DEPENDENT
+        return out
+    if len(ports) == 1:
+        out["kind"] = VARIANCE_STABLE
+        return out
+    span = ports[-1] - ports[0] + 1
+    cap = SPRAY_PACKET_CAP if cap is None else int(cap)
+    out["kind"] = VARIANCE_EIM_VARYING
+    out["port_span"] = span
+    out["spray_viable"] = True
+    out["candidate_budget"] = max(len(ports),
+                                  min(cap, birthday_budget(span, target)))
+    return out
