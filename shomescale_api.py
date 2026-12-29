@@ -985,6 +985,283 @@ def h_devices_get(req, ctx, p, principal):
                                    in principal["scopes"])
 
 
+# ---------------------------------------------------------------------------
+# R7-T3: "why is this pair relayed?" diagnostics (read-only)
+#
+# Derives a human-readable answer from the R7-T1 telemetry fields exposed on
+# the device view (paths / netcheck self-reports, sanitized at write time by
+# record_path / record_netcheck). Diagnostics ONLY: path selection never
+# reads these values and a client may claim anything about its NAT — the
+# verdict is labelled by the data's provenance and carries last-update ages
+# so operators can tell fresh truth from stale claim. Old clients that never
+# reported render as "unknown", never as an error. No key material is ever
+# included (the diagnostics view never takes the devices:keys exception).
+
+_TIER_RANK = {"DIRECT_LAN": 0, "DIRECT_WAN": 1, "PEER_RELAY": 2,
+              "DERP_RELAY": 3, "BLOCKED": 4}
+_RELAY_TIERS = ("PEER_RELAY", "DERP_RELAY")
+_DIRECT_TIERS = ("DIRECT_LAN", "DIRECT_WAN")
+_NAT_BOOL_KEYS = ("udp", "udp_blocked", "ipv6_supported",
+                  "mapping_varies_by_dest", "hairpin")
+_NAT_STR_KEYS = ("ipv4", "ipv6", "port_mapping", "nat_type",
+                 "port_mapping_endpoint")
+
+
+def _diag_num(value):
+    """Numeric telemetry value or None (bool is an int subclass — reject)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return value
+
+
+def _diag_str(value):
+    if not isinstance(value, str) or not value or len(value) > 64:
+        return None
+    if "\n" in value or "\r" in value:
+        return None
+    return value
+
+
+def _diag_bool(value):
+    return value if isinstance(value, bool) else None
+
+
+def _diag_scalars(value, max_keys=16):
+    """Keep only JSON-scalar entries (bounded strings) from a client dict."""
+    out = {}
+    if not isinstance(value, dict):
+        return out
+    for key, val in list(value.items())[:max_keys]:
+        key = _diag_str(key)
+        if key is None:
+            continue
+        if isinstance(val, bool) or val is None:
+            out[key] = val
+        elif isinstance(val, (int, float)):
+            out[key] = val
+        else:
+            text = _diag_str(val)
+            if text is not None:
+                out[key] = text
+    return out
+
+
+def _nat_summary(netcheck):
+    src = netcheck if isinstance(netcheck, dict) else {}
+    out = {key: _diag_bool(src.get(key)) for key in _NAT_BOOL_KEYS}
+    out.update({key: _diag_str(src.get(key)) for key in _NAT_STR_KEYS})
+    return out
+
+
+def _diag_age(ts_value, now):
+    ts_value = _diag_num(ts_value)
+    if ts_value is None or ts_value <= 0:
+        return None
+    return round(max(0.0, now - ts_value), 1)
+
+
+def _peer_verdict(state):
+    if state in _DIRECT_TIERS:
+        return "direct"
+    if state in _RELAY_TIERS:
+        return "relay"
+    if state == "BLOCKED":
+        return "blocked"
+    return "unknown"
+
+
+def _peer_reasons(peer, nat):
+    """Human-readable why for one peer-path, from tier + NAT evidence.
+
+    Every string embeds only bounded, sanitized telemetry text — safe as
+    JSON data; the console renders with textContent only."""
+    reasons = []
+    state = peer["state"]
+    if state in _DIRECT_TIERS:
+        return reasons
+    if state is None:
+        reasons.append("Device reported no ladder state for this peer "
+                       "(old client, or telemetry not uploaded yet).")
+    elif state not in _TIER_RANK:
+        reasons.append("Reported ladder tier is not a known rung: " +
+                       state + " (old client or newer protocol?).")
+    if nat.get("mapping_varies_by_dest") is True:
+        reasons.append("Mapping varies by destination (endpoint-dependent "
+                       "NAT): a hole punched for one peer does not work "
+                       "for others.")
+    if nat.get("nat_type") not in (None, "unknown"):
+        reasons.append("Device reports NAT type: " + nat["nat_type"] + ".")
+    if nat.get("udp_blocked") is True or nat.get("udp") is False:
+        reasons.append("UDP is blocked or unreachable from this device.")
+    if nat.get("hairpin") is False:
+        reasons.append("NAT hairpinning failed: the device cannot loop "
+                       "back to itself through its own NAT mapping.")
+    if state in _RELAY_TIERS:
+        fails = peer["fails"]
+        cooldown = peer["cooldown"]
+        if fails is not None and fails > 0:
+            reasons.append(str(int(fails)) + " consecutive direct-path "
+                           "failures; the ladder demoted this peer to "
+                           "relay.")
+        if cooldown is not None and cooldown > 0:
+            reasons.append("Direct rung in cooldown (~" +
+                           str(int(cooldown)) + "s until the next "
+                           "promotion attempt).")
+        if not any("ladder demoted" in r for r in reasons):
+            reasons.append("Direct rungs never became healthy (see "
+                           "evidence: last handshake age / rx counters).")
+    elif state == "BLOCKED":
+        reasons.append("All ladder rungs failed — peer is BLOCKED; no "
+                       "path carries traffic.")
+    return reasons
+
+
+def _peer_diagnostics(name, snap, nat):
+    snap = snap if isinstance(snap, dict) else {}
+    evidence = _diag_scalars(snap.get("evidence"))
+    fails = _diag_num(evidence.get("consecutive_failures"))
+    if fails is None:
+        fails = _diag_num(snap.get("fails"))
+    peer = {
+        "peer": name,
+        "state": _diag_str(snap.get("state")),
+        "verdict": _peer_verdict(_diag_str(snap.get("state"))),
+        "aim": _diag_str(snap.get("aim")),
+        "aim_endpoint": _diag_str(snap.get("aim_endpoint")),
+        "endpoint": _diag_str(evidence.get("endpoint")),
+        "ladder": ([_diag_str(entry) for entry in ladder_in[:16]
+                    if _diag_str(entry) is not None]
+                   if isinstance(ladder_in := snap.get("ladder"), list)
+                   else []),
+        "fails": fails,
+        "cooldown": _diag_num(snap.get("cooldown")),
+        "last_transition": _diag_num(snap.get("last_transition")),
+        "evidence": evidence,
+    }
+    peer["relay_in_use"] = peer["verdict"] == "relay"
+    peer["reasons"] = _peer_reasons(peer, nat)
+    return peer
+
+
+def build_diagnostics(view: dict, now: Optional[float] = None) -> dict:
+    """Assemble the 'why is this pair relayed?' answer for one device view.
+
+    ``view`` is a public device view (``_device_public`` shape, R7-T1
+    telemetry fields). Pure function — ``now`` injectable for tests."""
+    now = time.time() if now is None else float(now)
+    paths_in = view.get("paths")
+    paths = paths_in if isinstance(paths_in, dict) else {}
+    netcheck = view.get("netcheck") if isinstance(view.get("netcheck"),
+                                                  dict) else None
+    nat = _nat_summary(netcheck)
+    peers = [_peer_diagnostics((_diag_str(name) or "peer")[:64], snap, nat)
+             for name, snap in sorted(paths.items(),
+                                      key=lambda kv: str(kv[0]))[:256]]
+    ranked = [_TIER_RANK.get(p["state"], -1) for p in peers]
+    ranked = [r for r in ranked if r >= 0]
+    if ranked:
+        worst = max(ranked)
+        verdict = {0: "direct", 1: "direct", 2: "relay", 3: "relay",
+                   4: "blocked"}[worst]
+    elif peers:
+        verdict = "unknown"
+    else:
+        verdict = "unknown"
+    has_paths = bool(paths)
+    has_netcheck = netcheck is not None and any(
+        v is not None for v in netcheck.values())
+    if has_paths and has_netcheck:
+        telemetry = "full"
+    elif has_paths or has_netcheck:
+        telemetry = "partial"
+    else:
+        telemetry = "absent"
+    ts = {
+        "paths": _diag_num(view.get("paths_updated")) or 0,
+        "netcheck": _diag_num(view.get("netcheck_updated")) or 0,
+        "last_seen": _diag_num(view.get("last_seen")) or 0,
+        "observed": _diag_num(view.get("observed_last_seen")) or 0,
+    }
+    return {
+        "id": view.get("id"),
+        "name": _diag_str(view.get("name")),
+        "online": bool(view.get("online")),
+        "revoked": bool(view.get("revoked")),
+        "verdict": verdict,
+        "telemetry": telemetry,
+        "peers_reported": len(peers),
+        "peers_relayed": sum(1 for p in peers if p["relay_in_use"]),
+        "peers_unknown": sum(1 for p in peers if p["verdict"] == "unknown"),
+        "peers": peers,
+        "nat": nat,
+        "observed_endpoint": _diag_str(view.get("observed_endpoint")),
+        "updated": ts,
+        "ages": {key: _diag_age(value, now) for key, value in ts.items()},
+        "generated_at": round(now, 1),
+    }
+
+
+def _diagnostics_overview_row(diag: dict) -> dict:
+    return {
+        "id": diag["id"],
+        "name": diag["name"],
+        "online": diag["online"],
+        "revoked": diag["revoked"],
+        "verdict": diag["verdict"],
+        "telemetry": diag["telemetry"],
+        "peers_reported": diag["peers_reported"],
+        "peers_relayed": diag["peers_relayed"],
+        "peers_unknown": diag["peers_unknown"],
+        "nat_type": diag["nat"]["nat_type"],
+        "ages": {"paths": diag["ages"]["paths"],
+                 "netcheck": diag["ages"]["netcheck"]},
+    }
+
+
+@route("GET", "/diagnostics", "devices:read", False)
+def h_diagnostics_overview(req, ctx, p, principal):
+    """Fleet-wide 'who is relayed and why' rows (read-only, no keys)."""
+    store = _store_or_503(ctx)
+    with store.lock:
+        items = [_device_public(uid, dict(info), store)
+                 for uid, info in store.peers.items()]
+    now = time.time()
+    rows = [_diagnostics_overview_row(build_diagnostics(d, now=now))
+            for d in items]
+    q = str(req.q("q", "") or "").lower()
+    if q:
+        rows = [r for r in rows
+                if q in " ".join(str(r.get(k) or "") for k in
+                                 ("name", "id", "verdict",
+                                  "nat_type")).lower()]
+    verdict_filter = str(req.q("verdict", "") or "").lower()
+    if verdict_filter:
+        rows = [r for r in rows if r["verdict"] == verdict_filter]
+    # Relayed/blocked pairs first — they are the ones someone asks about.
+    rows.sort(key=lambda r: (-{"blocked": 2, "relay": 1}.get(r["verdict"],
+                                                            0),
+                             r["name"] or ""))
+    limit = min(int(req.q("limit", 200) or 200), 2000)
+    offset = max(int(req.q("offset", 0) or 0), 0)
+    return 200, {"devices": rows[offset:offset + limit],
+                 "total": len(rows), "offset": offset, "limit": limit}
+
+
+@route("GET", "/devices/{id}/diagnostics", "devices:read", False)
+def h_device_diagnostics(req, ctx, p, principal):
+    """Per-device 'why relayed?' detail. Never carries key material —
+    devices:keys scope is deliberately NOT consulted."""
+    store = _store_or_503(ctx)
+    uid = _find_uid(store, p["id"])
+    with store.lock:
+        info = store.peers.get(uid)
+        if info is None:
+            raise ApiError(404, {"error": "not_found",
+                                 "msg": "no such device"})
+        view = _device_public(uid, dict(info), store)
+    return 200, build_diagnostics(view)
+
+
 @route("PATCH", "/devices/{id}", "devices:write", True)
 def h_devices_patch(req, ctx, p, principal):
     store = _store_or_503(ctx)

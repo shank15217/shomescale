@@ -158,6 +158,7 @@ def _fixture_tables(h):
     revert_version = h.ctx.policy_versions.list(1, 0)[0][0]["id"]
     ids = {
         ("GET", "/devices/{id}"): h.uid_a,
+        ("GET", "/devices/{id}/diagnostics"): h.uid_a,
         ("PATCH", "/devices/{id}"): h.uid_a,
         ("DELETE", "/devices/{id}"): h.uid_del,
         ("PUT", "/devices/{id}/dns"): h.uid_a,
