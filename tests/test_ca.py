@@ -9,6 +9,7 @@ import base64
 import hashlib
 import json
 import os
+import re
 import ssl
 import subprocess
 import time
@@ -137,6 +138,103 @@ class TestIssuance:
                             "basicConstraints").stdout
         assert "CA:TRUE" in ca_ext
         assert "CA:TRUE" not in leaf_ext
+
+    @needs_openssl
+    def test_leaf_and_ca_carry_matching_aki(self, tmp_path):
+        """AKI regression (CI run 52495933592, py3.13 legs): OpenSSL 3.2+
+        refuses a chain whose issued cert lacks authorityKeyIdentifier when
+        the issuer carries a SKI ('Missing Authority Key Identifier').
+        keyIdentifier must be the SHA-1 of the CA public-key BIT STRING,
+        i.e. equal to the CA's own SKI (RFC 5280 4.2.1.1)."""
+        ca = CertAuthority(str(tmp_path))
+        ca.init()
+        res = ca.issue("node-a", _tls_pub())
+        leaf = tmp_path / "node.crt"
+        leaf.write_text(res["cert_pem"])
+
+        def ext(path, name):
+            out = _openssl("x509", "-in", str(path), "-noout",
+                           "-ext", name)
+            assert out.returncode == 0, out.stderr
+            return out.stdout
+
+        def keyid(text):
+            # OpenSSL prints the keyid bare or prefixed 'keyid:' depending on
+            # version — grab the colon-separated hex run either way.
+            m = re.search(r"([0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2})+)", text)
+            assert m, text
+            return m.group(1).replace(":", "").upper()
+
+        leaf_aki = ext(leaf, "authorityKeyIdentifier")
+        # leaf AKI == CA SKI
+        ca_ski = ext(ca.cert_file, "subjectKeyIdentifier")
+        leaf_keyid, ca_keyid = keyid(leaf_aki), keyid(ca_ski)
+        assert leaf_keyid == ca_keyid
+        # CA cert carries an AKI too, self-consistent with its own SKI
+        ca_aki = ext(ca.cert_file, "authorityKeyIdentifier")
+        assert keyid(ca_aki) == ca_keyid
+        # ground truth: keyid == SHA-1(SPKI BIT STRING) computed in-process
+        seed = json.load(open(ca.key_file))["seed"]
+        from shomescale_identity import ed25519_pub_from_seed
+        ca_pub = ed25519_pub_from_seed(base64.b64decode(seed))
+        expect = hashlib.sha1(
+            shomescale_ca.der_bitstring(ca_pub)).hexdigest().upper()
+        assert expect == ca_keyid == leaf_keyid
+
+    def test_tls_handshake_verifies_leaf_chain(self, tmp_path):
+        """End-to-end reproduction of the py3.13 CI failure class: a real
+        Python TLS handshake with the client verifying our issued leaf
+        against our CA. Must pass on every supported Python (3.9–3.13;
+        OpenSSL 3.2+ on the runners is the strict verifier)."""
+        import socket
+        import ssl as _ssl
+        import threading
+        node_seed = os.urandom(32)
+        from shomescale_identity import ed25519_pub_from_seed
+        pub = base64.b64encode(
+            ed25519_pub_from_seed(node_seed)).decode()
+        ca = CertAuthority(str(tmp_path))
+        ca.init()
+        res = ca.issue("node-a", pub)
+        leaf = tmp_path / "node.crt"
+        leaf.write_text(res["cert_pem"])
+        key = tmp_path / "node.key"
+        key.write_text(shomescale_ca.pkcs8_ed25519_key_pem(node_seed))
+        srv = _ssl.SSLContext(_ssl.PROTOCOL_TLS_SERVER)
+        srv.load_cert_chain(str(leaf), str(key))
+        cli = _ssl.SSLContext(_ssl.PROTOCOL_TLS_CLIENT)
+        cli.load_verify_locations(cafile=ca.cert_file)
+        # Threaded server: wrap_socket on a plain socketpair in one thread
+        # deadlocks (blocking handshake needs the peer to answer).
+        acc = socket.socket()
+        acc.bind(("127.0.0.1", 0))
+        acc.listen(1)
+        port = acc.getsockname()[1]
+        served = {}
+
+        def _serve():
+            try:
+                raw, _ = acc.accept()
+                t = srv.wrap_socket(raw, server_side=True)
+                served["data"] = t.recv(8)
+                t.sendall(b"pong")
+                t.close()
+            except Exception as exc:            # pragma: no cover
+                served["error"] = repr(exc)
+        th = threading.Thread(target=_serve, daemon=True)
+        th.start()
+        try:
+            conn = socket.create_connection(("127.0.0.1", port), timeout=10)
+            c_tls = cli.wrap_socket(conn,
+                                    server_hostname="node-a.shomescale")
+            assert c_tls.getpeercert()["subject"]  # verified + parsed
+            c_tls.sendall(b"ping")
+            assert c_tls.recv(4) == b"pong"
+            c_tls.close()
+            th.join(10)
+            assert served.get("data") == b"ping", served
+        finally:
+            acc.close()
 
     def test_parse_validity_roundtrip(self, tmp_path):
         ca = CertAuthority(str(tmp_path))

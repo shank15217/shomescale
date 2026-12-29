@@ -62,6 +62,7 @@ _OID_SAN = (2, 5, 29, 17)
 _OID_BC = (2, 5, 29, 19)
 _OID_KU = (2, 5, 29, 15)
 _OID_SKI = (2, 5, 29, 14)
+_OID_AKI = (2, 5, 29, 35)
 
 
 # ---------------------------------------------------------------------------
@@ -176,7 +177,16 @@ def _build_cert(ca_seed_b64: str, subject_cn: str, pub32: bytes,
                 serial: int, ca: bool, sans_dns=()) -> bytes:
     validity = der_seq(der_time(not_before), der_time(not_after))
     ski = der_octet(hashlib.sha1(der_bitstring(pub32)).digest())
-    exts = [_ext(_OID_SKI, False, ski)]
+    # authorityKeyIdentifier (RFC 5280 4.2.1.1): keyIdentifier = SHA-1 of the
+    # CA public-key BIT STRING — identical in shape to the SKI computation
+    # above. OpenSSL 3.2+ REJECTS a cert chain where an issued cert lacks AKI
+    # and the issuer has a SKI ("Missing Authority Key Identifier"), so every
+    # cert we issue carries it; the self-signed CA cert carries it too (its
+    # keyIdentifier is its own SKI, consistent per RFC 5280 4.2.1.1 note).
+    ca_pub32 = ed25519_pub_from_seed(base64.b64decode(ca_seed_b64))
+    key_id = hashlib.sha1(der_bitstring(ca_pub32)).digest()
+    aki = der_seq(der_ctx(0, key_id, constructed=False))
+    exts = [_ext(_OID_SKI, False, ski), _ext(_OID_AKI, False, aki)]
     if ca:
         # basicConstraints: CA:true, no pathLen constraint on purpose:
         # OpenSSL treats pathLen:0 + any intermediate as invalid; we never
