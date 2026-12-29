@@ -294,12 +294,19 @@ class Binding:
 
 
 class _DestQueue:
-    """Bounded per-destination out-queue, drop-OLDEST on overflow."""
+    """Bounded per-destination out-queue, drop-OLDEST on overflow.
+
+    Owns its OWN wakeup condition: a producer notifying this queue must
+    wake *this destination's* writer.  A shared Condition + notify() lets
+    another destination's writer consume the wakeup and park the packet
+    until the 0.5 s poll timeout (the ~1-in-600k tail in the s5b report).
+    """
 
     def __init__(self, bound: int):
         self.bound = bound
         self.q: Deque[Tuple[Optional[Tuple], Optional[bytes]]] = \
             collections.deque()
+        self.cv = threading.Condition()
 
     def push(self, dest_tuple: Tuple, frame: bytes) -> bool:
         dropped = False
@@ -363,7 +370,6 @@ class RelayBServer:
         self._bindings: Dict[Tuple[int, bytes], Binding] = {}
         self._buckets: Dict[str, TokenBucket] = {}
         self._queues: Dict[Tuple[int, bytes], _DestQueue] = {}
-        self._qcv = threading.Condition()
         self._lock = threading.RLock()
 
         self._counters: collections.Counter[str] = collections.Counter()
@@ -392,10 +398,12 @@ class RelayBServer:
     def stop(self) -> None:
         self._running = False
         self._stopping = True
-        with self._qcv:
-            for dq in self._queues.values():
-                dq.q.append((None, None))  # sentinel
-            self._qcv.notify_all()
+        with self._lock:
+            dqs = list(self._queues.values())
+        for dq in dqs:
+            dq.q.append((None, None))  # sentinel
+            with dq.cv:
+                dq.cv.notify()
         if self._sock is not None:
             try:
                 self._sock.close()
@@ -645,18 +653,19 @@ class RelayBServer:
             self._counters["queue_drops"] += 1
         else:
             self._counters["enqueued"] += 1
-        with self._qcv:
-            self._qcv.notify()
+        with dq.cv:
+            dq.cv.notify()
 
     def _writer(self, key: Tuple[int, bytes]) -> None:
+        dq = self._queues.get(key)
+        if dq is None:
+            return  # defensive: queue vanished before we started
         while self._running:
-            with self._qcv:
-                dq = self._queues.get(key)
-                while dq is not None and not dq.q:
-                    self._qcv.wait(timeout=0.5)
-                    dq = self._queues.get(key)
-                if dq is None:
-                    return
+            with dq.cv:
+                while not dq.q and self._running:
+                    dq.cv.wait(timeout=0.5)
+                if not dq.q:
+                    continue  # _running flipped; outer loop exits
                 item = dq.q.popleft()
             dest_tuple, frame = item
             if frame is None or dest_tuple is None:
