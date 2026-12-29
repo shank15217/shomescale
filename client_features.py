@@ -116,6 +116,13 @@ def effective_feature_set(features, safe_mode=False):
                          ("on" if pm.get("enabled") else "off"))
             parts.append("port_mapping_upnp=%s" %
                          ("on" if pm.get("upnp") else "off"))
+        elif key == "port_spray":
+            # comma-safe flattening (D8b, same contract as port_mapping):
+            # the nested dict must never reach the %r branch — its repr
+            # carries commas and breaks the split(",")-sorted invariant.
+            ps = value or {}
+            parts.append("port_spray=%s" %
+                         ("on" if ps.get("enabled") else "off"))
         elif isinstance(value, bool):
             parts.append("%s=%s" % (key, "on" if value else "off"))
         else:
