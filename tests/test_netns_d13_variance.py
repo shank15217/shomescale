@@ -217,6 +217,11 @@ class Lab:
             except (OSError, ValueError):
                 pass
             proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=2)
         self.models = {}
 
     def _assert_variance(self):

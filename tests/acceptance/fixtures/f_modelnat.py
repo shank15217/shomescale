@@ -205,7 +205,10 @@ class ModelNat(threading.Thread):
             self.stats["drop"] += 1
             return
         payload = udp[8:]
-        if self.priv.contains_address(ipaddress.ip_address(src)):
+        # NOTE: IPv4Network.contains_address() is newer than the venv's
+        # 3.12 — `in` is the version-portable membership test (this crash
+        # silently killed the policy thread and starved every D8b run).
+        if ipaddress.ip_address(src) in self.priv:
             # egress of the protected peer toward the public surface
             key = (src, sport, dst, dport)
             ext = self.flows.get(key)
@@ -257,9 +260,12 @@ class ModelNat(threading.Thread):
                     continue
                 try:
                     self.handle(pkt)
-                except OSError as e:
+                except Exception as e:
+                    # a malformed packet must never take the policy engine
+                    # down with it (a dead model silently reads as variance
+                    # passing and punch packets "never landing")
                     if self.log:
-                        self.log("model handle failed: %s" % e)
+                        self.log("model handle failed: %r" % (e,))
                     self.stats["drop"] += 1
 
     def stop(self):
