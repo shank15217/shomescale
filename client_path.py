@@ -537,6 +537,19 @@ class PathManager:
 
         healthy = (hs is not None and age is not None
                    and age <= self.handshake_max_age)
+        # R6.2c: an upward probe is confirmed only by traffic that
+        # actually ARRIVED ON THE AIMED LEG. The kernel's endpoint for a
+        # peer follows any authenticated packet (roaming), so a live lower
+        # relay leg keeps latest-handshakes fresh and transfer climbing
+        # while a higher probe is in flight — handshake-freshness alone
+        # would false-confirm the rung over relay-forwarded packets. An
+        # unknown observed endpoint is evidence-free (old `wg` backends,
+        # unit-test stubs): fall back to the classic rule.
+        if healthy and tr.aim != tr.state:
+            _obs = endpoints.get(pk)
+            _aim_ep = tr.endpoint()
+            if _obs is not None and _aim_ep is not None and _obs != _aim_ep:
+                healthy = False
         evidence = {"tier": tr.state, "assumed": tr.assumed,
                     "last_handshake_age": None if age is None else round(age, 1),
                     "rx_bytes": rx, "endpoint": endpoints.get(pk),

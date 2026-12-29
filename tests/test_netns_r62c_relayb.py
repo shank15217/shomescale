@@ -45,6 +45,7 @@ SKIP-guarded: root + ip/nft/wg + SHOMESCALE_NETNS_TESTS=1 (same gate as
 the S4b L2 tests). NAT-04-style environment caveats apply unchanged.
 """
 
+import base64
 import json
 import os
 import shutil
@@ -109,7 +110,7 @@ SPLICE = (
 # nodes capable and allocate the pair's vni, published to a file the
 # harness reads as "the directory".
 CONTROL = """
-import json, socket, sys, threading
+import json, socket, sys, threading, time
 sys.path.insert(0, sys.argv[1])
 import shomescale_relayb_cp as cpmod
 cfg = json.load(open(sys.argv[2]))
@@ -126,7 +127,12 @@ acc = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
 acc.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
 acc.bind(("0.0.0.0", %d))
 acc.listen(8)
-print("READY", flush=True)
+print("READY", file=sys.stderr, flush=True)
+def _stats():
+    while True:
+        print("STATS", relay.stats(), file=sys.stderr, flush=True)
+        time.sleep(1)
+threading.Thread(target=_stats, daemon=True).start()
 def serve(c, addr):
     try:
         line = c.makefile("r").readline()
@@ -162,6 +168,7 @@ own = bytes.fromhex(sys.argv[2]); peer = bytes.fromhex(sys.argv[3])
 vni = int(sys.argv[4]); relay = (sys.argv[5], int(sys.argv[6]))
 broker = (sys.argv[7], int(sys.argv[8])); token = sys.argv[9]
 out, wg_port = sys.argv[10], int(sys.argv[11])
+ERRS = []
 def fetch(vni_, my, peer_):
     try:
         s = socket.create_connection(broker, timeout=4)
@@ -170,17 +177,28 @@ def fetch(vni_, my, peer_):
                    + "\\n").encode())
         resp = json.loads(s.makefile("r").readline() or "{}")
         s.close()
+        if "challenge" not in resp:
+            ERRS.append("broker resp: %r" % (resp,))
+            return None
         return bytes.fromhex(resp["challenge"])
-    except Exception:
+    except Exception as exc:
+        ERRS.append("broker exc: %r" % (exc,))
         return None
-shim = rb.ShimB(relay, own, fetch, local_wg_port=wg_port)
+shim = rb.ShimB(relay, own, fetch, local_wg_port=wg_port,
+                bind_host="0.0.0.0")
 port = shim.add_peer(peer, vni)
 bound = False
+err = None
 try:
     bound = shim.bind_peer(peer, timeout=6.0)
-except Exception:
-    pass
-json.dump({"bound": bound, "inject_port": port}, open(out, "w"))
+except Exception as exc:
+    err = "bind: %r" % (exc,)
+if not bound and err is None:
+    err = "bind refused (challenge fetch %s)" % (
+        "FAILED" if fetch(vni, own, peer) is None else "ok, relay refused")
+if not bound and ERRS:
+    err += " | " + " ; ".join(ERRS)
+json.dump({"bound": bound, "inject_port": port, "err": err}, open(out, "w"))
 while True:
     time.sleep(1)
 """
@@ -208,7 +226,8 @@ class Topology:
     def __init__(self, tmp):
         self.tmp = tmp
         self.procs = []
-        self.pub = {}
+        self.pub = {}         # hex (the relay + control-plane currency)
+        self.pub_b64 = {}     # base64 (the WireGuard currency)
         self.peer = {}
         self.last_aim = {}
         self.events = []
@@ -251,13 +270,15 @@ class Topology:
     def start_shim(self, node):
         node_l, peer_l = (A, B) if node == A else (B, A)
         out = os.path.join(self.tmp, "shim-%s.json" % node)
+        err = open(os.path.join(self.tmp, "shim-%s.err" % node), "w")
+        self.addCleanup(err.close) if hasattr(self, "addCleanup") else None
         p = subprocess.Popen(
             ["ip", "netns", "exec", node, sys.executable, "-",
              REPO, self.pub[node_l], self.pub[peer_l], str(self.vni),
              UNDERLAY[R], str(RELAYB_PORT), UNDERLAY[R], str(BROKER_PORT),
              self.tokens[node], out, str(WG_PORT)],
             stdin=open(os.path.join(self.tmp, "runner.py")),
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL, stderr=err,
             start_new_session=True)
         self.procs.append(p)
         deadline = time.monotonic() + 15
@@ -265,9 +286,23 @@ class Topology:
             if os.path.exists(out):
                 rec = json.load(open(out))
                 self.inject[node] = rec["inject_port"]
+                if not rec["bound"]:
+                    sys.stderr.write("shim %s refused: %s\n"
+                                     % (node, rec.get("err")))
+                    try:
+                        with open(os.path.join(self.tmp,
+                                               "control.err")) as cf:
+                            sys.stderr.write("control tail: %s\n"
+                                             % cf.read()[-1500:])
+                    except OSError:
+                        pass
                 return rec["bound"]
             if p.poll() is not None:
-                raise RuntimeError("shim runner in %s died" % node)
+                err.flush()
+                detail = open(os.path.join(self.tmp,
+                                           "shim-%s.err" % node)).read()
+                raise RuntimeError("shim runner in %s died:\n%s"
+                                   % (node, detail[-3000:]))
             time.sleep(0.1)
         raise RuntimeError("shim in %s never reported" % node)
 
@@ -364,7 +399,8 @@ def topo():
             pub = subprocess.run(["wg", "pubkey"], input=priv.encode(),
                                  capture_output=True,
                                  check=True).stdout.decode().strip()
-            t.pub[node] = pub
+            t.pub_b64[node] = pub
+            t.pub[node] = base64.b64decode(pub).hex()
             host(["ip", "netns", "exec", node, "ip", "link", "add", "wg0",
                   "type", "wireguard"])
             rc, out = host(["ip", "netns", "exec", node, "bash", "-c",
@@ -376,7 +412,7 @@ def topo():
                        "wg0"])
             run(node, ["ip", "link", "set", "wg0", "up"])
         for node, other in ((A, B), (B, A)):
-            t.peer[node] = t.pub[other]
+            t.peer[node] = t.pub_b64[other]
             run(node, ["wg", "set", "wg0", "peer", t.peer[node],
                        "allowed-ips", "%s/32" % MESH[other],
                        "endpoint", TLS_EP,
@@ -405,7 +441,8 @@ def topo():
         ctrl = subprocess.Popen(
             ["ip", "netns", "exec", R, sys.executable,
              os.path.join(tmp, "control.py"), REPO, cfg_path, vni_path],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=open(os.path.join(tmp, "control.err"), "w"),
             start_new_session=True)
         t.procs.append(ctrl)
         # bind wait (s4b lesson): never race the relay/broker into a
@@ -452,7 +489,7 @@ def make_pm(t, udp=True):
     the shim injection port (the aim==WG-endpoint contract from R6.2c)."""
     pm = PathManager(interface="wg0", runner=lambda argv: run(A, argv),
                      **FAST)
-    ctx = {"name": "b", "pubkey": t.pub[B], LAN_DIRECT: None,
+    ctx = {"name": "b", "pubkey": t.pub_b64[B], LAN_DIRECT: None,
            OBSERVED_DIRECT: WAN_EP, PEER_RELAY: None,
            RELAY_UDP: t.ep_for_tier(A, RELAY_UDP) if udp else None,
            RELAY_TLS: TLS_EP}
@@ -502,7 +539,17 @@ def test_direct_drop_flows_over_relayb_udp(topo):
     run_until(t, pm, lambda ev: pm.state_snapshot()["b"]["state"]
               == RELAY_UDP, timeout=25)
     up_at = run_until(t, pm, lambda ev: t.ping(A, B), timeout=15)
-    assert pm.aims()["b"] == "127.0.0.1:%d" % t.inject[A]
+    # The ladder keeps probing the direct rung (that is by design); the
+    # row requires the probe NEVER CONFIRMS over the still-live relay leg:
+    # wait for the upward attempt to collapse, then the aim must be back
+    # on the injection port.
+    run_until(t, pm, lambda ev: any(e["kind"] == "retry_failed"
+                                    for e in t.events), timeout=20)
+    assert pm.aims()["b"] == "127.0.0.1:%d" % t.inject[A], \
+        "events=%r" % [(e["from"], e["to"], e["kind"],
+                        e["evidence"].get("endpoint"),
+                        e["evidence"].get("consecutive_failures"))
+                       for e in t.events]
     assert t.handshake_age(A) is not None
     demotes = [e for e in t.events if e["kind"] == "demote"]
     assert not [e for e in demotes if e["to"] == RELAY_TLS], \
@@ -547,7 +594,7 @@ def test_relay_kill_demotes_to_tls_within_window(topo):
     # lab stand-in for the bridge recheck: after the relay dies the next
     # bind refresh fails, so the daemon drops the RELAY_UDP candidate
     # from the context set (client_relayb semantics). Re-sync without it.
-    ctx = {"name": "b", "pubkey": t.pub[B], LAN_DIRECT: None,
+    ctx = {"name": "b", "pubkey": t.pub_b64[B], LAN_DIRECT: None,
            OBSERVED_DIRECT: WAN_EP, PEER_RELAY: None, RELAY_UDP: None,
            RELAY_TLS: TLS_EP}
     demoted_at = None
