@@ -202,6 +202,22 @@ class TestFailureIsolation(unittest.TestCase):
         self.assertIsNone(attach_telemetry(req, Boom()))
         self.assertNotIn("telemetry", req)
 
+    def test_attach_swallows_truthiness_raise(self):
+        # FINDING-R7-A probe-1 vector: snapshot() returns a dict subclass
+        # whose __bool__ raises — the truthiness test must live inside the
+        # guard so the hello is NEVER gated by telemetry internals.
+        class EvilDict(dict):
+            def __bool__(self):
+                raise RuntimeError("nope")
+
+        class WeirdTele(ClientTelemetry):
+            def snapshot(self, **kw):
+                return EvilDict({})
+
+        req = {"action": "hello"}
+        self.assertIsNone(attach_telemetry(req, WeirdTele()))
+        self.assertNotIn("telemetry", req)
+
     def test_attach_adds_payload_when_available(self):
         tel = _builder()
         req = {"action": "hello"}

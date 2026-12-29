@@ -418,3 +418,32 @@ class DaemonWiringTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class NonFiniteDiagnosticsFileTests(unittest.TestCase):
+    """FINDING-R7-A reader leg: a tampered/poisoned diagnostics.json may
+    carry bare NaN/Infinity literals (json.loads accepts them). The
+    shared parser must drop non-finite counter values and error ts —
+    the same rule as the wire gate."""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+
+    def _load(self, payload):
+        import client_daemon as cd
+        path = os.path.join(self.dir, "snap.json")
+        with open(path, "w") as f:
+            json.dump(payload, f)  # allow_nan default: emits bare literals
+        return cd.load_diagnostics(path)
+
+    def test_non_finite_counters_and_ts_dropped(self):
+        nan, inf, ninf = float("nan"), float("inf"), float("-inf")
+        for bad in (nan, inf, ninf):
+            snap = self._load({
+                "counters": {"ok": 1, "bad": bad},
+                "last_errors": [{"code": "c", "ts": bad},
+                                {"code": "d", "count": bad, "ts": 5.0}]})
+            self.assertEqual(snap["counters"], {"ok": 1}, repr(bad))
+            by_code = {e["code"]: e for e in snap["last_errors"]}
+            self.assertEqual(by_code["c"], {"code": "c"})  # ts dropped
+            self.assertEqual(by_code["d"], {"code": "d", "ts": 5.0})

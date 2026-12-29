@@ -53,12 +53,48 @@ def _store(tmp):
     return PeersStore(os.path.join(tmp, "peers.json"), None)
 
 
+def _reject_constant(const):
+    """Mimic browser JSON.parse: bare NaN/Infinity are syntax errors."""
+    raise ValueError("strict-JSON violation: %s" % const)
+
+
 class TestSchemaSanitizer(unittest.TestCase):
     """Pure-function gate: exact round-trip of well-formed v1, drops of
     everything adversarial, None for 'nothing recordable'."""
 
     def test_good_payload_round_trips_exactly(self):
         self.assertEqual(shared.telemetry_sanitize(dict(GOOD)), dict(GOOD))
+
+    def test_non_finite_floats_rejected_at_every_numeric_field(self):
+        # FINDING-R7-A: json.loads accepts the bare NaN/Infinity literals
+        # on the wire, and NaN compares False against BOTH range bounds —
+        # a range-only gate never rejects it. Pin every numeric field.
+        nan, inf, ninf = float("nan"), float("inf"), float("-inf")
+        for bad in (nan, inf, ninf):
+            r = shared.telemetry_sanitize({"version": 1, "uptime_s": bad})
+            self.assertTrue(r is None or "uptime_s" not in r, repr(bad))
+            r = shared.telemetry_sanitize({"version": 1,
+                                           "counters": {"a": bad, "ok": 1}})
+            self.assertEqual((r or {}).get("counters"), {"ok": 1}, repr(bad))
+            r = shared.telemetry_sanitize(
+                {"version": 1,
+                 "last_errors": [{"code": "c", "count": bad, "ts": bad}]})
+            errs = (r or {}).get("last_errors") or [{}]
+            self.assertTrue(all("count" not in e and "ts" not in e
+                                for e in errs), repr(bad))
+            r = shared.telemetry_sanitize({
+                "version": 1, "last_control_ok_ts": bad,
+                "applied_netmap_seq": bad, "policy_epoch": bad,
+                "reconnect_count": bad})
+            self.assertTrue(
+                r is None or not ({"last_control_ok_ts", "applied_netmap_seq",
+                                   "policy_epoch", "reconnect_count"} & set(r)),
+                repr(bad))
+        # finite floats still pass (no over-rejection)
+        r = shared.telemetry_sanitize({"version": 1, "uptime_s": 1.5,
+                                       "last_control_ok_ts": 1730000000.5})
+        self.assertEqual(r["uptime_s"], 1.5)
+        self.assertEqual(r["last_control_ok_ts"], 1730000000.5)
 
     def test_absent_or_malformed_envelope_is_none(self):
         for bad in (None, "telemetry", 42, [], {},
@@ -328,6 +364,26 @@ class TestHelloWire(unittest.TestCase):
         self.assertNotIn("reconnect_count", blob)
         self.assertNotIn("telemetry", blob)
 
+    def test_nan_on_wire_never_reaches_the_store_file(self):
+        # FINDING-R7-A end-to-end pin: send_json dumps float('nan') as the
+        # bare NaN literal, the server's recv_json/json.loads parses it
+        # back — the gate must drop it, and the store file must stay
+        # strict-JSON (a browser JSON.parse on peers.json must succeed).
+        nan = float("nan")
+        resp = self._hello(telemetry={
+            "version": 1, "platform": "linux", "uptime_s": nan,
+            "counters": {"ok": 5, "bad": nan},
+            "last_errors": [{"code": "c", "ts": nan}]})
+        self.assertEqual(resp["status"], "ok")
+        stored = self._telemetry()["telemetry"]
+        self.assertNotIn("uptime_s", stored)
+        self.assertEqual(stored["counters"], {"ok": 5})
+        self.assertTrue(all("ts" not in e for e in stored["last_errors"]))
+        with open(self.srv.store.peers_file, "rb") as f:
+            raw = f.read()
+        self.assertNotIn(b"NaN", raw)
+        json.loads(raw.decode(), parse_constant=_reject_constant)
+
 
 class TestApiConsole(unittest.TestCase):
     """API consumers (/api/v1/devices + /devices/{id}) expose the hello
@@ -370,6 +426,36 @@ class TestApiConsole(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertNotIn("privkey", body)
         self.assertNotIn("pubkey", body)  # no devices:keys scope
+
+    def test_poisoned_store_responses_are_strict_json(self):
+        # FINDING-R7-A read-boundary pin: the JSON backend stores path
+        # payloads verbatim (S4), so a store written by an OLD build may
+        # already contain bare NaN. Every API surface must still emit
+        # strict JSON (browser JSON.parse must not throw).
+        nan, inf = float("nan"), float("inf")
+        self.h.store.record_path(self.uid, {"peer-a": {
+            "state": "PEER_RELAY", "fails": nan, "cooldown": inf,
+            "last_transition": nan,
+            "evidence": {"x": nan, "consecutive_failures": nan,
+                         "endpoint": "1.2.3.4:5"}}})
+        for path in ("/api/v1/devices",
+                     f"/api/v1/devices/{self.uid}",
+                     f"/api/v1/devices/{self.uid}/diagnostics",
+                     "/api/v1/diagnostics"):
+            code, _, body = self.h.req("GET", path, cookie=self.h.cookie,
+                                       console_header=True)
+            self.assertEqual(code, 200, path)
+            self.assertNotIn("NaN", body, path)
+            self.assertNotIn("Infinity", body, path)
+            json.loads(body, parse_constant=_reject_constant)
+        # The legacy /api/status route is retired (P6): data-free 404.
+        # Pin it strict-JSON too — a poisoned store must not resurrect it.
+        code, _, body = self.h.req("GET", "/api/status",
+                                   cookie=self.h.cookie,
+                                   console_header=True)
+        self.assertEqual(code, 404)
+        self.assertNotIn("NaN", body)
+        json.loads(body, parse_constant=_reject_constant)
 
 
 if __name__ == "__main__":

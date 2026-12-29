@@ -38,6 +38,7 @@ import hmac
 import ipaddress
 import json
 import logging
+import math
 import os
 import re
 import secrets
@@ -866,6 +867,39 @@ def _store_or_503(ctx: ApiContext):
     return store
 
 
+def _finite_view(value, _depth: int = 0):
+    """Strip non-finite floats (NaN/±Infinity) from a semi-trusted stored
+    structure at the READ boundary. A JSON-backend peers.json written by an
+    older build — or hand-edited — may already contain bare NaN literals
+    (json.loads accepts them); emitting them would make the response
+    unparseable for a browser JSON.parse (FINDING-R7-A). Finite values
+    round-trip unchanged; depth is capped so a hostile store file cannot
+    drive unbounded recursion (real telemetry nests <=4 deep)."""
+    if isinstance(value, float):
+        return None if not math.isfinite(value) else value
+    if isinstance(value, dict):
+        if _depth >= 6:
+            return {}
+        out = {}
+        for key, val in value.items():
+            cleaned = _finite_view(val, _depth + 1)
+            if cleaned is None and isinstance(val, float):
+                continue  # drop the non-finite entry entirely
+            out[key] = cleaned
+        return out
+    if isinstance(value, list):
+        if _depth >= 6:
+            return []
+        items = []
+        for val in value:
+            cleaned = _finite_view(val, _depth + 1)
+            if cleaned is None and isinstance(val, float):
+                continue
+            items.append(cleaned)
+        return items
+    return value
+
+
 def _device_public(uid: str, info: dict, store,
                    include_keys: bool = False) -> dict:
     """Device view. PRIVATE key material is never part of it (G1); the
@@ -893,15 +927,16 @@ def _device_public(uid: str, info: dict, store,
         "last_seen": info.get("last_hello", 0),
         # R7-T1 telemetry: client self-reports (sanitized at write time
         # by record_path / record_netcheck). Diagnostics only — never
-        # part of the netmap or peer distribution.
-        "paths": info.get("paths") or {},
-        "paths_updated": info.get("paths_updated", 0),
-        "netcheck": info.get("netcheck"),
-        "netcheck_updated": info.get("netcheck_updated", 0),
+        # part of the netmap or peer distribution. _finite_view is the
+        # read boundary for stores already poisoned before the gate fix.
+        "paths": _finite_view(info.get("paths") or {}),
+        "paths_updated": _finite_view(info.get("paths_updated", 0)),
+        "netcheck": _finite_view(info.get("netcheck")),
+        "netcheck_updated": _finite_view(info.get("netcheck_updated", 0)),
         # R7-T4 telemetry: bounded v1 hello self-report (sanitized at the
         # server gate by shared.telemetry_sanitize). Diagnostics only.
-        "telemetry": info.get("telemetry"),
-        "telemetry_updated": info.get("telemetry_updated", 0),
+        "telemetry": _finite_view(info.get("telemetry")),
+        "telemetry_updated": _finite_view(info.get("telemetry_updated", 0)),
         "observed_endpoint": info.get("observed_endpoint"),
         "observed_last_seen": info.get("observed_last_seen", 0),
     }
@@ -1012,8 +1047,13 @@ _NAT_STR_KEYS = ("ipv4", "ipv6", "port_mapping", "nat_type",
 
 
 def _diag_num(value):
-    """Numeric telemetry value or None (bool is an int subclass — reject)."""
+    """Finite numeric telemetry value or None (bool is an int subclass —
+    reject). Non-finite floats are rejected here because a JSON-backend
+    store file may already contain a bare NaN literal (json.loads accepts
+    it); this is the read boundary that keeps it out of API responses."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if not math.isfinite(value):
         return None
     return value
 
@@ -1042,7 +1082,8 @@ def _diag_scalars(value, max_keys=16):
         if isinstance(val, bool) or val is None:
             out[key] = val
         elif isinstance(val, (int, float)):
-            out[key] = val
+            if math.isfinite(val):
+                out[key] = val
         else:
             text = _diag_str(val)
             if text is not None:

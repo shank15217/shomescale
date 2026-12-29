@@ -4,6 +4,7 @@ Used by both server and client modules.
 """
 
 import ipaddress as _ipaddress
+import math
 import os
 import re as _re
 
@@ -266,8 +267,13 @@ def telemetry_sanitize_str(value, max_len: int = TELEMETRY_STR_MAX):
 
 def _telemetry_num(value, *, min_val: int = 0,
                    max_val: float = TELEMETRY_TS_MAX):
-    """Non-negative number (bool excluded — it is an int subclass), or None."""
+    """Finite non-negative number (bool excluded — it is an int subclass),
+    or None. NaN must be rejected explicitly: json.loads accepts the bare
+    NaN/Infinity literals on the wire, and NaN compares False against BOTH
+    range bounds, so the range check alone never rejects it."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if not math.isfinite(value):
         return None
     if value < min_val or value > max_val:
         return None

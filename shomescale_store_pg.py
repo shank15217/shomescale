@@ -30,6 +30,7 @@ never requires a driver; connecting does.
 import collections
 import json
 import logging
+import math
 import os
 import socket
 import threading
@@ -1672,6 +1673,12 @@ class PgStore:
                 value = entry[key]
                 if isinstance(value, bool):
                     continue  # bool is an int subclass; not a number here
+                if isinstance(value, float) and not math.isfinite(value):
+                    # PG jsonb rejects NaN/Infinity literals at write time;
+                    # drop them here so the driver never sees them (an
+                    # InvalidTextRepresentation escaping the write would
+                    # gate the control path on a hostile telemetry value).
+                    continue
                 if value is None or isinstance(value, (int, float)):
                     out[key] = value
             ladder = entry.get("ladder")
@@ -1702,6 +1709,8 @@ class PgStore:
             k = cls._clean_bounded_str(k)
             if k is None:
                 continue
+            if isinstance(v, float) and not math.isfinite(v):
+                continue  # jsonb rejects NaN/Infinity; drop before dumps
             if v is None or isinstance(v, (bool, int, float)):
                 ev[k] = v
             else:

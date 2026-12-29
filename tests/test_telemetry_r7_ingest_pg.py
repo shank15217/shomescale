@@ -22,6 +22,8 @@ already-clean payloads — the sanitizer itself is suite-gated in
 tests/test_telemetry_r7_ingest.py.
 """
 
+import json
+
 import pytest
 
 from shomescale_ha import StoreUnavailable
@@ -156,3 +158,76 @@ def test_json_pg_parity_same_telemetry(tmp_path, clean_pg_dsn):
         for key in ("telemetry", "telemetry_updated"):
             assert key in peer
         assert peer["telemetry_updated"] > 0
+
+
+# --------------------------------------------------------------------------
+# FINDING-R7-A: non-finite floats must never reach the psycopg/jsonb layer.
+# PG jsonb rejects the NaN/Infinity literals json.dumps emits with
+# InvalidTextRepresentation, an InterfaceError that is NOT an
+# OperationalError — it escapes _record_peer_meta's mapping into the
+# dispatch catch-all, and the victim's hello/report_path gets NO response:
+# a telemetry value GATING the control path (never-invariant).
+# --------------------------------------------------------------------------
+
+def test_cleaners_drop_non_finite_before_json_dumps():
+    """Unit leg (no DB): the PG cleaners alone make every stored payload
+    jsonb-safe — no NaN/Infinity literal may survive into the dumps."""
+    nan, inf, ninf = float("nan"), float("inf"), float("-inf")
+    for bad in (nan, inf, ninf):
+        clean = PgStore._clean_path_report({
+            "bob": {"state": "relay", "fails": bad, "cooldown": bad,
+                    "last_transition": bad,
+                    "evidence": {"x": bad, "y": 1, "s": "ok"},
+                    "netcheck": {"mtu": bad, "ok": True}}})
+        blob = json.dumps(clean)
+        assert "NaN" not in blob and "Infinity" not in blob, repr(bad)
+        entry = clean["bob"]
+        for key in ("fails", "cooldown", "last_transition"):
+            assert key not in entry, (key, repr(bad))
+        # finite/other values are still kept (no over-rejection)
+        assert entry["state"] == "relay"
+        assert entry["evidence"] == {"y": 1, "s": "ok"}
+        assert entry["netcheck"] == {"ok": True}
+    scalar = PgStore._clean_scalar_dict({"a": nan, "b": inf, "c": 1,
+                                         "d": None, "e": "s"})
+    assert json.dumps(scalar) and scalar == {"c": 1, "d": None, "e": "s"}
+
+
+def test_gate_shaped_nan_payload_never_raises_driver_error(clean_pg_dsn):
+    """The gate-shaped hostile payload (what server.py hands the store
+    when a client sends NaN on report_path) must never surface a raw
+    driver error — the cleaner drops it before the write."""
+    store = _writer(clean_pg_dsn)
+    uid = _register(store, "alice")
+    seq0 = store.current_seq()
+    nan, inf = float("nan"), float("inf")
+    # record_path: cleaner must drop the non-finite fields and land the
+    # rest — a StoreUnavailable or raw driver error both fail the test.
+    store.record_path(uid, {"bob": {"state": "relay", "fails": nan,
+                                    "cooldown": inf,
+                                    "evidence": {"x": nan}}})
+    paths = store.get_status()["peers"][0]["paths"]
+    assert "fails" not in paths["bob"] and "cooldown" not in paths["bob"]
+    assert paths["bob"]["state"] == "relay"
+    # Connection contamination check: the SAME handle serves the next
+    # legitimate call (this is what the daemon heartbeat loop hits).
+    assert store.record_path(uid, {"bob": {"state": "direct"}})
+    assert store.get_status()["peers"][0]["paths"]["bob"]["state"] == "direct"
+    assert store.current_seq() == seq0  # metadata-only, no seq bump
+
+
+def test_sanitized_hello_telemetry_is_jsonb_safe(clean_pg_dsn):
+    """After shared.telemetry_sanitize the store can no longer be handed
+    a NaN — record_telemetry of gate output for a hostile wire payload
+    round-trips and never touches the driver with a NaN literal."""
+    import shared
+    store = _writer(clean_pg_dsn)
+    uid = _register(store, "alice")
+    gate_out = shared.telemetry_sanitize({
+        "version": 1, "platform": "linux", "uptime_s": float("nan"),
+        "counters": {"ok": 5, "bad": float("nan")},
+        "last_errors": [{"code": "c", "ts": float("nan")}]})
+    assert "uptime_s" not in gate_out
+    assert store.record_telemetry(uid, gate_out) is True
+    peer = _peer(store.get_status(), "alice")
+    assert peer["telemetry"]["counters"] == {"ok": 5}

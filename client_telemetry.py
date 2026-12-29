@@ -216,6 +216,8 @@ def diagnostics_from_payload(payload: Any) -> Optional[Dict[str, Any]]:
                 continue
             if isinstance(value, bool) or not isinstance(value, (int, float)):
                 continue
+            if not math.isfinite(value):
+                continue  # a hand-edited/store file may carry bare NaN
             if value < 0 or value > shared.TELEMETRY_TS_MAX:
                 continue
             out["counters"][name] = value
@@ -234,6 +236,7 @@ def diagnostics_from_payload(payload: Any) -> Optional[Dict[str, Any]]:
                 entry["msg"] = msg
             ts = item.get("ts")
             if (isinstance(ts, (int, float)) and not isinstance(ts, bool)
+                    and math.isfinite(ts)
                     and 0 <= ts <= shared.TELEMETRY_TS_MAX):
                 entry["ts"] = ts
             if entry:
@@ -475,8 +478,12 @@ def attach_telemetry(req: Dict[str, Any],
     try:
         if telemetry is not None:
             payload = telemetry.snapshot(now=now, coordinator=coordinator)
+        # Truthiness evaluated INSIDE the guard: a snapshot() returning an
+        # object whose __bool__ raises must still never reach the hello
+        # (telemetry never gates the control path — FINDING-R7-A probe 1).
+        if payload:
+            req["telemetry"] = payload
+            return payload
     except Exception:
-        payload = None
-    if payload:
-        req["telemetry"] = payload
-    return payload
+        req.pop("telemetry", None)
+    return None
