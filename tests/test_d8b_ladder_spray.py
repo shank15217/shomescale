@@ -16,7 +16,6 @@ import time
 
 import client_path
 import client_punch
-import shomescale_protocol as protocol
 from shomescale_auth import x25519_pub
 from tests.test_nat_path import PUB, REL_EP, WAN_EP, Clock, FakeWG, ctx
 

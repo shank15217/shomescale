@@ -35,7 +35,7 @@ import time
 import pytest
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
-_REPO = os.path.abspath(os.path.join(_HERE, os.pardir, os.pardir))
+_REPO = os.path.abspath(os.path.join(_HERE, os.pardir))
 for _p in (_REPO, os.path.join(_REPO, "tests")):
     if _p not in sys.path:
         sys.path.insert(0, _p)
@@ -126,6 +126,9 @@ class Lab:
                       fm.INFRA["stun_s"]):
             fm.run("ip", "addr", "add", extra + "/32", "dev", "d13h0")
         fm.run("ip", "link", "set", "d13h0", "up")
+        # the model control ports live on the lab PUBLIC surface net; without
+        # this the ctrl probes would leave via the real default route
+        fm.run("ip", "route", "add", fm.PUB_NET, "dev", "d13h0", check=False)
         # NAT namespaces: public + infra addresses, priv gateway, model
         for key, side in (("n1", "c"), ("n2", "s")):
             ns = fm.NS_N1 if key == "n1" else fm.NS_N2
@@ -184,12 +187,14 @@ class Lab:
                  "d13n2t", fm.MAC["n2"], "d13n2p", fm.MAC["s"])):
             pidfile = os.path.join(self.tmp, "model-%s.pid" % name)
             log = os.path.join(self.tmp, "model-%s.log" % name)
+            errf = open(log + ".err", "w")
             proc = subprocess.Popen(
                 ["ip", "netns", "exec", ns, sys.executable, FIXTURE,
                  "--role", "nat", "--pub", pub, "--peer-pub", peer,
                  "--priv-net", priv_net, "--transit-dev", tdev,
                  "--transit-mac", tmac, "--priv-dev", pdev,
-                 "--host-mac", hmac, "--log", log, "--pidfile", pidfile])
+                 "--host-mac", hmac, "--log", log, "--pidfile", pidfile],
+                stdout=subprocess.DEVNULL, stderr=errf)
             self.models[name] = (proc, pidfile)
         deadline = time.monotonic() + 15
         while time.monotonic() < deadline:
@@ -198,11 +203,14 @@ class Lab:
             time.sleep(0.25)
         else:
             raise RuntimeError("model NATs never became ready: %s" % (
-                {k: open(os.path.join(self.tmp, "model-%s.log" % k)
-                         ).read()[-400:] for k in self.models},))
+                {k: (open(os.path.join(self.tmp, "model-%s.log" % k)).read()
+                     [-300:]
+                     + " STDERR:" + open(os.path.join(
+                         self.tmp, "model-%s.log.err" % k)).read()[-500:])
+                 for k in self.models},))
 
     def stop_models(self):
-        for name, (proc, pidfile) in self.models.items():
+        for _name, (proc, pidfile) in self.models.items():
             try:
                 with open(pidfile) as f:
                     os.kill(int(f.read().strip()), 15)
@@ -215,11 +223,20 @@ class Lab:
         """The lab must genuinely VARY the mapping, else AC1 proves nothing."""
         for ns, stun in ((fm.NS_C, fm.INFRA["stun_c"]),
                          (fm.NS_S, fm.INFRA["stun_s"])):
-            ports = {fm.stun_probe(ns, stun).rsplit(":", 1)[1]
-                     for _ in range(5)}
-            assert len(ports) >= 3, (
-                "variance-NAT lab is NOT varying (ports=%s): the model or "
-                "masquerade broke" % sorted(ports))
+            probes = [fm.stun_probe(ns, stun) for _ in range(5)]
+            ports = {p.rsplit(":", 1)[1] for p in probes}
+            if len(ports) < 3:
+                nsn = fm.NS_N1 if ns == fm.NS_C else fm.NS_N2
+                raise AssertionError(
+                    "variance-NAT lab is NOT varying (probes=%s): the model "
+                    "or masquerade broke\nNAT nft: %s\nconntrack: %s\n"
+                    "n1 ip route: %s" % (
+                        probes,
+                        fm.ns_exec(nsn, "nft", "list", "table", "ip",
+                                   "d13nat", check=False).stdout,
+                        fm.ns_exec(nsn, "conntrack", "-L", check=False).stdout
+                        [:1200],
+                        fm.ns_exec(ns, "ip", "route", check=False).stdout))
 
     # -------------------------------------------------------- per attempt
     def reset_attempt(self):
@@ -231,9 +248,9 @@ class Lab:
         self._restart_splice()
         self.start_models()
         keys = {}
-        for side, ns, mesh, peer_mesh in (
-                ("c", fm.NS_C, fm.MESH["c"], fm.MESH["s"]),
-                ("s", fm.NS_S, fm.MESH["s"], fm.MESH["c"])):
+        for side, ns, mesh in (
+                ("c", fm.NS_C, fm.MESH["c"]),
+                ("s", fm.NS_S, fm.MESH["s"])):
             priv, pub = client_wireguard.generate_keys()
             fm.ns_exec(ns, "ip", "link", "add", "wg0", "type", "wireguard")
             fm.ns_exec(ns, "wg", "set", "wg0", "private-key", priv,

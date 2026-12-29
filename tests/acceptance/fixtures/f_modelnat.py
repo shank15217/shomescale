@@ -397,6 +397,9 @@ import socket
 import struct
 req = struct.pack("!HHI", 0x0001, 0, f_stun.MAGIC_COOKIE) + b"d13vprobe12345"
 s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+# a FRESH source port per probe: same-5-tuple probes reuse one conntrack
+# mapping and would hide the mapping variance the lab exists to measure
+s.bind(("0.0.0.0", %d))
 s.settimeout(%.1f)
 s.sendto(req, (%r, 3478))
 d, _ = s.recvfrom(2048)
@@ -418,9 +421,14 @@ sys.stdout.write("%%s:%%d" %% (".".join(map(str, ip)), port))
 
 
 def stun_probe(ns, server_ip, timeout=2.0):
-    """STUN Binding from a namespace; returns the announced 'ip:port'."""
+    """STUN Binding from a namespace; returns the announced 'ip:port'.
+
+    A fresh random source port per call forces a fresh NAT flow, which is
+    exactly what exercises the variance-NAT premise."""
+    import random
+    sport = random.randint(20000, 60999)
     r = ns_exec(ns, sys.executable, "-c",
-                _STUN_PROBE % (REPO_ROOT, timeout, server_ip))
+                _STUN_PROBE % (REPO_ROOT, sport, timeout, server_ip))
     if r.returncode != 0:
         raise RuntimeError("stun probe in %s failed: %s" % (ns, r.stderr))
     return r.stdout.strip()
