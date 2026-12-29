@@ -1821,6 +1821,23 @@ class PeersStore(RoutesStoreMixin, DnsPolicyStoreMixin):
                     "registered_at": info.get("registered_at", 0),
                     "bytes_rx": info.get("bytes_rx", 0),
                     "bytes_tx": info.get("bytes_tx", 0),
+                    # R7-T1 telemetry: the client self-reports stored by
+                    # record_path / record_netcheck (already sanitized at
+                    # write time; netcheck is DIAGNOSIS ONLY). This is the
+                    # status/dashboard serializer only — get_peers() and
+                    # the netmap are untouched, so these fields never
+                    # steer path selection or peer distribution.
+                    "paths": info.get("paths") or {},
+                    "paths_updated": info.get("paths_updated", 0),
+                    "netcheck": info.get("netcheck"),
+                    "netcheck_updated": info.get("netcheck_updated", 0),
+                    # Last-seen diagnostics: same security class as the
+                    # already-exposed "endpoint" (client-observed wire
+                    # address), kept for console/metrics consumers.
+                    "last_seen": (info.get("last_seen")
+                                  or info.get("last_hello", 0)),
+                    "observed_endpoint": info.get("observed_endpoint"),
+                    "observed_last_seen": info.get("observed_last_seen", 0),
                 })
             peers.sort(key=lambda p: (not p["online"], p["name"]))
             online_count = sum(1 for p in peers if p["online"])

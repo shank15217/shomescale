@@ -891,6 +891,15 @@ def _device_public(uid: str, info: dict, store,
         "tags": rec.get("tags", []),
         "registered_at": info.get("registered_at", 0),
         "last_seen": info.get("last_hello", 0),
+        # R7-T1 telemetry: client self-reports (sanitized at write time
+        # by record_path / record_netcheck). Diagnostics only — never
+        # part of the netmap or peer distribution.
+        "paths": info.get("paths") or {},
+        "paths_updated": info.get("paths_updated", 0),
+        "netcheck": info.get("netcheck"),
+        "netcheck_updated": info.get("netcheck_updated", 0),
+        "observed_endpoint": info.get("observed_endpoint"),
+        "observed_last_seen": info.get("observed_last_seen", 0),
     }
     if include_keys:
         view["pubkey"] = info.get("pubkey")
