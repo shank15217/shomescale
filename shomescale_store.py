@@ -2187,32 +2187,38 @@ class PeersStore(RoutesStoreMixin, DnsPolicyStoreMixin):
 
     def append_audit_event(self, event, **details):
         """Append one JSONL audit record. R2.7 upgrades this to the hash chain;
-        the event names (policy_applied / policy_rejected) are the contract."""
+        the event names (policy_applied / policy_rejected) are the contract.
+
+        Review-D1 (D-4): the file write and the anchor-seq assignment share
+        _policy_anchor_lock, so a line and its seq can never interleave
+        under a future caller that does not hold store.lock (same shape
+        as the lifecycle AuditLog.emit, which writes+anchors under its
+        own lock). The sink itself runs OUTSIDE the lock."""
         record = {"ts": time.time(), "event": event}
         record.update(details)
         line = json.dumps(record, sort_keys=True) + "\n"
         anchored = False
         seq = 0
-        try:
-            # Created 0600 (shared with the R2.5 lifecycle AuditLog,
-            # which enforces the same mode): plain open() here would
-            # win the creation race at 0644 and fail the perms sweep.
-            exists = os.path.exists(self.audit_file)
-            fd = os.open(self.audit_file,
-                         os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
-            with os.fdopen(fd, "a", encoding="utf-8") as f:
-                f.write(line)
-            if not exists:
-                os.chmod(self.audit_file, 0o600)
-        except OSError:
-            logger.exception("audit append failed for %s", event)
-        else:
-            sink = self._policy_anchor_sink
-            if sink is not None:
-                with self._policy_anchor_lock:
+        with self._policy_anchor_lock:
+            try:
+                # Created 0600 (shared with the R2.5 lifecycle AuditLog,
+                # which enforces the same mode): plain open() here would
+                # win the creation race at 0644 and fail the perms sweep.
+                exists = os.path.exists(self.audit_file)
+                fd = os.open(self.audit_file,
+                             os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+                with os.fdopen(fd, "a", encoding="utf-8") as f:
+                    f.write(line)
+                if not exists:
+                    os.chmod(self.audit_file, 0o600)
+            except OSError:
+                logger.exception("audit append failed for %s", event)
+            else:
+                sink = self._policy_anchor_sink
+                if sink is not None:
                     self._policy_anchor_seq += 1
                     seq = self._policy_anchor_seq
-                anchored = True
+                    anchored = True
         if anchored:
             # Anchor failure must never break the serving path; the raw
             # sidecar line is already durably written.

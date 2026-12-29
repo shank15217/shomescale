@@ -1156,6 +1156,11 @@ class PgStore:
         proven rotation IS the re-authentication for an expired key.
         Audits node_key_rotated (path=rotate).
 
+        R2.5 t_a93247e9 parity (Review-D1 D-3): the revoked flag is NEVER
+        cleared here — rotate_keys deliberately skips revoked peers, and
+        while a revoked peer cannot produce the possession proof this
+        path needs today, nothing here should undo a revoke either.
+
         Returns (privkey, pubkey, new_generation). Bumps generation.
         """
         ref = self._require_writer("rekey_peer")
@@ -1185,7 +1190,7 @@ class PgStore:
                     cur.execute(
                         "UPDATE keys SET privkey=%s, pubkey=%s, "
                         "key_generation = key_generation + 1, "
-                        "last_rotated_at=%s, revoked=FALSE, prev_pubkey=%s, "
+                        "last_rotated_at=%s, prev_pubkey=%s, "
                         "grace_until=%s, expires_at=%s, key_expired=FALSE "
                         "WHERE peer_uuid=%s RETURNING key_generation",
                         (privkey, pubkey, now, old_pub,

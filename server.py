@@ -1432,6 +1432,14 @@ def _dispatch_peer(action, req, ident, addr, store, audit=None):
             resp = {"status": "error", "code": "not_supported",
                     "msg": "tailnet lock relay unsupported by this "
                            "store backend"}
+            if action == "lock_aum_since":
+                # Review-D1 (D-1): the READ has no ROUTE_TABLE audit name
+                # (None is CONFIG-only territory); falling into the emit
+                # below made AuditLog.append raise AuditError and log a
+                # CRITICAL + traceback per request on every relay-less
+                # (PgStore HA) backend. A not_supported READ answers
+                # here and never touches the chain.
+                return resp
         elif action == "lock_aum_publish":
             resp = store.lock_publish_aum(str(req.get("aum", "")))
         elif action == "lock_aum_since":
@@ -1448,7 +1456,9 @@ def _dispatch_peer(action, req, ident, addr, store, audit=None):
         # (AUM log / sig store) even though the coordinator stays opaque
         # — exactly one chain event per publish call (accepted, duplicate
         # or refused), actor = verified uuid, event name from ROUTE_TABLE.
-        # lock_aum_since is a READ (returned above): it never emits.
+        # lock_aum_since is a READ (returned above on BOTH paths — chain
+        # replay when a relay exists, not_supported when it doesn't):
+        # it never emits.
         ok = resp.get("status") == "ok"
         details = {"ok": ok}
         if ok:

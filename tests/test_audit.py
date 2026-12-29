@@ -658,6 +658,38 @@ def test_read_and_telemetry_endpoints_emit_nothing(harness):
     assert h.audit.verify().ok
 
 
+def test_lock_aum_since_relayless_backend_emits_nothing(tmp_path, caplog):
+    """Review-D1 (D-1) regression. PgStore HA fronts carry no `lock_relay`,
+    so every peer polling `lock_aum_since` takes the not_supported branch.
+    That branch used to fall into the publish emit block with
+    ROUTE_TABLE["lock_aum_since"]["audit"] == None: AuditLog.append
+    raised AuditError and _emit_audit logged a CRITICAL + traceback on
+    EVERY request (authenticated log amplification + pollution of the
+    audit-integrity alarm channel). Pin: a not_supported READ emits ZERO
+    chain events and logs nothing on the CRITICAL audit channel."""
+    import logging
+
+    import server as server_mod
+
+    audit = audit_mod.AuditLog(str(tmp_path / "audit.jsonl"))
+
+    class NoRelay:  # the PgStore-HA shape: no lock_relay attribute
+        pass
+
+    with caplog.at_level(logging.CRITICAL):
+        resp = server_mod._dispatch_peer(
+            "lock_aum_since", {}, {"uuid": "n1"}, ("1.2.3.4", 9),
+            NoRelay(), audit)
+    assert resp["status"] == "error"
+    assert resp["code"] == "not_supported"
+    assert audit.iter_events() == [], \
+        "not_supported READ must not touch the audit chain"
+    assert audit.verify().ok
+    bad = [r for r in caplog.records if "AUDIT APPEND FAILED" in r.getMessage()]
+    assert not bad, \
+        f"not_supported READ must stay silent on the audit alarm channel: {bad}"
+
+
 # ---------------------------------------------------------------------------
 # 5c. Sidecar anchoring (t_52940d6f): lifecycle-events.jsonl and
 #     policy-events.jsonl are RAW trails that must never share
