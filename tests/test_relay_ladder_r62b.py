@@ -445,8 +445,10 @@ class TestExit0Interplay:
         assert plan["mtu"] == 1342 and plan["relayed"] is True
         assert "RELAY_UDP" in plan["label"] and "relayed" in plan["label"]
         assert "1420-70-8" in plan["label"]
+        assert plan["mss_clamp"] == 1342 - 40   # nft TCPMSS value for relayed exit
         direct = cp.exit0_plan_for_tier(cp.OBSERVED_DIRECT)
         assert direct["relayed"] is False and "1420-8" in direct["label"]
+        assert direct["mss_clamp"] == 1412 - 40
 
     def test_budget_framed_relayed_datagram_fits_the_underlay(self, bpair):
         inner = os.urandom(cp.EXIT0_MTU_RELAYED)

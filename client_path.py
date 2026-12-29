@@ -221,6 +221,11 @@ def exit0_plan_for_tier(tier):
     return {
         "iface": EXIT0_INTERFACE,
         "mtu": mtu,
+        # Defense-in-depth for TCP: what an nft TCPMSS clamp-line rule on
+        # this interface should clamp to (mtu - IP 20 - TCP 20). The MTU
+        # budget itself is already the clamp (see policy note above); this
+        # keeps bulk TCP from probing PMTU paths above the budget.
+        "mss_clamp": mtu - 40,
         "relayed": relayed,
         "via": tier,
         "label": "exit-via-%s%s mtu=%d (%s)"

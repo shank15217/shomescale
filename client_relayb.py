@@ -122,7 +122,8 @@ class RelayBBridge:
         try:
             own_pub = base64.b64decode(config["pubkey"], validate=True)
         except (KeyError, binascii.Error, ValueError) as e:
-            raise ValueError("cannot decode own pubkey for relay_b: %s" % e)
+            raise ValueError(
+                "cannot decode own pubkey for relay_b: %s" % e) from e
         if len(own_pub) != 32:
             raise ValueError("relay_b needs a 32-byte node pubkey")
         listen_port = int(config.get("listen_port") or 0)

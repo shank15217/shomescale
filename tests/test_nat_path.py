@@ -148,7 +148,7 @@ class TestNat02Contract:
     def test_ladder_states_and_order(self):
         names = [s.name if hasattr(s, "name") else str(s) for s in PATH_ORDER]
         assert names == ["LAN_DIRECT", "OBSERVED_DIRECT", "PEER_RELAY",
-                         "RELAY_TLS", "BLOCKED"], names
+                         "RELAY_UDP", "RELAY_TLS", "BLOCKED"], names
 
     def test_no_aspirational_ladder_docstrings(self):
         repo_root = os.path.join(os.path.dirname(__file__), "..")
@@ -672,8 +672,10 @@ class TestFullMatrix:
             "illegal ladder jumps observed: %s" % sorted(seen & set(DENIED_PAIRS))
 
     def test_denied_matrix_is_complete(self):
-        # sanity: the two halves really partition all 25 pairs
-        assert len(ALLOWED_PAIRS) + len(DENIED_PAIRS) == len(all_pairs()) == 25
+        # sanity: the two halves really partition all 36 pairs (6-rung ladder;
+        # these scenarios never surface a RELAY_UDP rung, so all RELAY_UDP
+        # pairs fall on the denied side of the partition by construction)
+        assert len(ALLOWED_PAIRS) + len(DENIED_PAIRS) == len(all_pairs()) == 36
 
 
 # ---------------------------------------------------------------------------
