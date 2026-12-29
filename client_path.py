@@ -890,17 +890,24 @@ class _LabTransport:
         raise RuntimeError("lab splice never bound :51821 in %s (%.0fs)"
                            % (_QAH[1], timeout))
 
-    def _prewarm_relay(self):
+    def _prewarm_relay(self, budget=30.0):
         """Handshake the WG session over the relay before any PathManager
         exists, so the first probe tick sees fresh evidence instead of a
         cold interface (see t_38500a03: cold-start backoff > bench demote
-        window false-exhausts the assumed bring-up rung on a busy host)."""
-        for _ in range(40):
+        window false-exhausts the assumed bring-up rung on a busy host).
+
+        MEASURED budget (t_8fc6c2f7 D-3): the old 40x0.2 s sleep-loop was
+        an ~8 s *sleep* budget, not 8 s of wall-clock tolerance — on a
+        loaded shared host a fresh WG handshake routinely needs longer
+        than that and the loop false-exhausted (NAT-03 failed suite-only,
+        passed standalone). Poll fast, give the handshake real time."""
+        deadline = time.monotonic() + budget
+        while time.monotonic() < deadline:
             if self.ping():
                 return
-            time.sleep(0.2)
+            time.sleep(0.1)
         raise RuntimeError("lab relay pre-warm failed: mesh ping never "
-                           "flowed through the splice")
+                           "flowed through the splice within %.0fs" % budget)
 
     def endpoints(self, which):
         if which == self.RELAY:
