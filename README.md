@@ -200,6 +200,27 @@ Key semantics:
   `engine.may_offer_exit(name)` reads the admin-approved offering set
   (`autoApprovers.exitNode` selectors or `nodeAttrs` `exit-node`; empty =
   nobody may offer). Datapath wiring (`wg-exit0`) is S3-B.
+* **Exit-node approval + server config (S3-B).** Serving an exit requires
+  the conjunction of four gates: a live request from the node
+  (`advertise_exit` on register/heartbeat — telemetry, never
+  self-approving), the node online, an **admin approval** bound to the
+  node UUID and epoch-stamped like route approvals
+  (`approve_exit` / `revoke_exit` / `list_exits` on the admin-hmac and
+  `devices:write` REST surfaces: `POST /devices/{id}/exit/approve|revoke`,
+  `GET /exits`), and the policy OFFERING set from S3-A — an admin cannot
+  smuggle a node the operator's policy does not name, and vice versa.
+  The **directory server is never an exit node by default**; approval
+  refuses it (`directory_server_exit`, 403) unless the operator passes
+  `--allow-directory-server-exit`. Exit SELECTION (`exit_node` on
+  heartbeat / `config.json`) is refused for unapproved targets, and
+  `get_peers` carries the per-node exit view: `exit_self` (state plus the
+  server-rendered `dataplane` contract while serving: wg-exit0 peer
+  expectations, forwarding sysctls, nft antispoof — only tailnet sources
+  enter, else drop — masquerade NAT toward the egress, TCP MSS clamped in
+  both directions), `exit_available` (offered exits, visible only to
+  policy-authorized clients) and `exit_selected`. features.json `exit`
+  block stays default-off (safe-mode forces off). The client applies
+  nothing yet: `wg-exit0` bring-up and the kill switch are S3-C.
 * **Visibility is bidirectional** (P2-6): a one-direction grant shows no
   peer, because the WireGuard tunnel could not carry return traffic.
 * **Legacy migration:** `compile_policy("acls.json", device_names=[...])`

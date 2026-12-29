@@ -105,6 +105,12 @@ ADMIN_ACTIONS = {
     # S2b (R1 D10): tailnet-wide route-selection policy (stored, explicit).
     "get_route_policy": SCOPE_ROUTES_ADMIN,
     "set_route_policy": SCOPE_ROUTES_ADMIN,
+    # S3-B exit node: exit serving is route-class infrastructure, so the
+    # approval trio rides the SAME routes:admin gate as route approvals
+    # (least surprise for credential holders; S3-A pinned the ACL plane).
+    "approve_exit": SCOPE_ROUTES_ADMIN,
+    "revoke_exit": SCOPE_ROUTES_ADMIN,
+    "list_exits": SCOPE_ROUTES_ADMIN,
     # R2.4 enrollment plane (auth keys + device approval). Kept in ONE
     # scope: minting an enrollment credential and approving its devices
     # are the same authority (tagOwners further gates WHAT a key may

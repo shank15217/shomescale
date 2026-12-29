@@ -156,12 +156,25 @@ def _fixture_tables(h):
         {"type": "console", "id": "fixture", "name": "fixture"},
         "fixture-baseline")
     revert_version = h.ctx.policy_versions.list(1, 0)[0][0]["id"]
+    # S3-B: the exit approval routes must be AUTHORIZED in the G8 sweep
+    # (a 4xx refusal writes no audit record), so make node-a a live
+    # advertiser. The policy OFFERING gate is stubbed here — the fixture
+    # carries the legacy acls flavor with no autoApprovers block; the real
+    # gate is covered end-to-end in tests/test_exit_server_s3b.py.
+    ok_ad, _ad = store.advertise_exit(h.uid_a, True)
+    assert ok_ad, _ad
+    with store.lock:
+        store.peers[h.uid_a]["online"] = True
+        store._save_unlocked()
+    store._policy_may_offer_exit = lambda name: True
     ids = {
         ("GET", "/devices/{id}"): h.uid_a,
         ("PATCH", "/devices/{id}"): h.uid_a,
         ("DELETE", "/devices/{id}"): h.uid_del,
         ("PUT", "/devices/{id}/dns"): h.uid_a,
         ("POST", "/devices/{id}/approve"): h.uid_a,
+        ("POST", "/devices/{id}/exit/approve"): h.uid_a,
+        ("POST", "/devices/{id}/exit/revoke"): h.uid_a,
         ("POST", "/tokens/{id}/revoke"): tok_id,
         ("POST", "/tokens/{id}/rotate"): rot_id,
         ("POST", "/oauth/clients/{id}/revoke"): cli_id,
@@ -184,6 +197,10 @@ def _fixture_tables(h):
         ("POST", "/tokens/{id}/revoke"): {},
         ("POST", "/tokens/{id}/rotate"): {},
         ("POST", "/devices/{id}/approve"): {},
+        # S3-B exit approvals: authorized via the advertiser pre-provision
+        # above; empty body suffices (target identity comes from the path).
+        ("POST", "/devices/{id}/exit/approve"): {},
+        ("POST", "/devices/{id}/exit/revoke"): {},
         ("POST", "/policy/revert"): {"version": revert_version},
         ("POST", "/oauth/clients/{id}/revoke"): {},
     }

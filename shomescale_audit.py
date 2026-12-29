@@ -102,6 +102,9 @@ ACTION_CATALOG: frozenset = frozenset({
     # routes (S2 approvals are configuration changes)
     "route_approved",
     "route_revoked",
+    # exit nodes (S3-B approvals are configuration changes, same family)
+    "exit_node_approved",
+    "exit_node_revoked",
     # Tailnet Lock analogue (R2.6). The design fixed the family prefix
     # (``lock_*``); concrete names below are what R2.6 is expected to
     # emit — extend as the AUM set grows.

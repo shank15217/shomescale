@@ -1092,6 +1092,47 @@ def h_devices_approve(req, ctx, p, principal):
                  "approved_routes": approved, "refused_routes": refused}
 
 
+# ---------------------------------------------------------------------------
+# S3-B exit nodes (console/API surface; same store gates as the admin-hmac
+# trio — approval validation, directory-server refusal and the policy
+# offering gate all live in shomescale_exit, this is a thin transport).
+# ---------------------------------------------------------------------------
+
+@route("GET", "/exits", "devices:read", False)
+def h_exits_list(req, ctx, p, principal):
+    store = _store_or_503(ctx)
+    if not hasattr(store, "list_exits"):
+        raise ApiError(409, {"error": "exit_nodes_unsupported",
+                             "detail": "JSON store backend required"})
+    return 200, {"exits": store.list_exits(), "epoch": store.epoch}
+
+
+@route("POST", "/devices/{id}/exit/approve", "devices:write", True)
+def h_devices_exit_approve(req, ctx, p, principal):
+    store = _store_or_503(ctx)
+    uid = _find_uid(store, p["id"])
+    ok, resp = store.approve_exit(uid)
+    if not ok:
+        resp = resp or {}
+        raise ApiError(int(resp.get("http_status") or 409),
+                       {"error": resp.get("code", "approval_refused"),
+                        "detail": resp})
+    return 200, resp
+
+
+@route("POST", "/devices/{id}/exit/revoke", "devices:write", True)
+def h_devices_exit_revoke(req, ctx, p, principal):
+    store = _store_or_503(ctx)
+    uid = _find_uid(store, p["id"])
+    ok, resp = store.revoke_exit(uid)
+    if not ok:
+        resp = resp or {}
+        raise ApiError(int(resp.get("http_status") or 409),
+                       {"error": resp.get("code", "revocation_refused"),
+                        "detail": resp})
+    return 200, resp
+
+
 @route("GET", "/dns", "dns:read", False)
 def h_dns_get(req, ctx, p, principal):
     _store_or_503(ctx)

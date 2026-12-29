@@ -38,6 +38,7 @@ from shomescale_rotation import KeyEngine, PROV_ESCROW
 import shomescale_keys
 import shomescale_lock
 from shomescale_routes import RoutesStoreMixin
+from shomescale_exit import ExitStoreMixin
 from shomescale_store_dns import DnsPolicyStoreMixin
 import client_nat
 
@@ -69,7 +70,7 @@ def _standby_refusal(action):
     }
 
 
-class PeersStore(RoutesStoreMixin, DnsPolicyStoreMixin):
+class PeersStore(RoutesStoreMixin, ExitStoreMixin, DnsPolicyStoreMixin):
     """Thread-safe peers registry backed by a JSON file.
 
     v2 identity (R2.2): the durable subject is the DEVICE. A v2 peer is
