@@ -36,6 +36,7 @@ run_update, uninstall_dns), merged in from feat/packaging-t_afa9df49.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import threading
 import shutil
@@ -46,6 +47,8 @@ from typing import Callable, Optional
 import uuid as uuid_mod
 
 import shomescale_state
+
+logger = logging.getLogger(__name__)
 
 # ==========================================================================
 # PART 1 — R2.5 key lifecycle (expiry policy + lifecycle audit trail)
@@ -67,12 +70,16 @@ EXTEND_DEFAULT_MINUTES = 30
 # cut off mid-rotation.
 CLOCK_SKEW_TOLERANCE_SECONDS = 300
 
-# MERGE-GAP (R2.5 lifecycle x R2.7 chain): the lifecycle trail is a RAW
-# event stream (no seq/hash) and must NOT share a file with the R2.7
-# hash-chain audit log — AuditLog.head() would read non-chain tail lines
-# and refuse appends. The chain owns audit.jsonl; lifecycle lives in its
-# own sidecar (same rule as the PolicyManager's policy-events.jsonl).
-# Routing these events INTO the chain is the integrator follow-up.
+# MERGE-GAP (R2.5 lifecycle x R2.7 chain) — CLOSED by t_52940d6f:
+# the lifecycle trail is a RAW event stream (no seq/hash) and must NOT
+# share a file with the R2.7 hash-chain audit log — AuditLog.head() would
+# read non-chain tail lines and refuse appends. The chain owns
+# audit.jsonl; lifecycle lives in its own sidecar (same rule as the
+# PolicyManager's policy-events.jsonl). Chain coverage is provided by
+# ANCHORING, not by moving the raw trail: attach_anchor_sink() binds this
+# writer to the chain so every appended line also lands as exactly one
+# ``sidecar_anchored`` chain event carrying the sha256 of the exact bytes
+# written (server.wire_sidecar_anchors does the wiring at startup).
 AUDIT_FILE = "lifecycle-events.jsonl"
 
 # Required lifecycle events (card t_2e23ad0f item 5).
@@ -158,6 +165,13 @@ class AuditLog:
         self._clock = clock or time.time
         self.lock = threading.Lock()
         self.buffer: deque[dict] = deque(maxlen=buffer_size)
+        # t_52940d6f chain anchor (see AUDIT_FILE note above): when a
+        # sink is attached, every SUCCESSFUL line append also calls
+        # sink(line, seq) exactly once, where ``line`` is the exact JSON
+        # written and ``seq`` is the 1-based line number in this file.
+        # Unwired (default) = zero behaviour change for store-level use.
+        self.on_anchor: Optional[Callable[[str, int], None]] = None
+        self._anchor_seq = 0
         if os.path.exists(path):
             try:
                 with open(path) as f:
@@ -169,9 +183,26 @@ class AuditLog:
             except OSError:
                 pass
 
+    def attach_anchor_sink(self, sink: Optional[Callable[[str, int], None]],
+                           start_seq: int = 0) -> None:
+        """Bind (or unbind with sink=None) the chain anchor for new lines.
+
+        ``start_seq`` is the number of lines already in the file, so the
+        first anchored append carries the correct line number; the whole
+        pre-existing history is expected to be covered by a whole-file
+        baseline anchor emitted by the wiring side
+        (server.wire_sidecar_anchors).
+        """
+        with self.lock:
+            self.on_anchor = sink
+            self._anchor_seq = max(0, int(start_seq))
+
     def emit(self, event: str, **fields):
         record = {"ts": self._clock(), "event": event}
         record.update(fields)
+        line = json.dumps(record, sort_keys=True) + "\n"
+        anchored = False
+        seq = 0
         with self.lock:
             self.buffer.append(record)
             try:
@@ -179,11 +210,25 @@ class AuditLog:
                 flags = os.O_WRONLY | os.O_CREAT | (0 if exists else os.O_EXCL)
                 fd = os.open(self.path, flags, 0o600)
                 with os.fdopen(fd, "a") as f:
-                    f.write(json.dumps(record, sort_keys=True) + "\n")
+                    f.write(line)
                 if not exists:
                     os.chmod(self.path, 0o600)
             except OSError:
                 pass  # audit must never break the serving path
+            else:
+                if self.on_anchor is not None:
+                    self._anchor_seq += 1
+                    seq = self._anchor_seq
+                    anchored = True
+        if anchored:
+            # Outside the writer lock: the sink appends to the audit
+            # CHAIN (different lock); an anchor failure must never break
+            # the serving path or lose the raw sidecar line.
+            try:
+                self.on_anchor(line, seq)  # type: ignore[misc]
+            except Exception:
+                logger.exception("sidecar anchor failed for %s seq %d",
+                                 self.path, seq)
         return record
 
     def events(self, event: Optional[str] = None):

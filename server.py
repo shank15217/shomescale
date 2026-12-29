@@ -165,8 +165,9 @@ ROUTE_TABLE = {
     # R2.6 lock relay: publish = state change, since-read = public chain
     # material like get_ca.
     "lock_aum_publish": {"class": CONFIG, "audit": "lock_aum_published"},
-    # P2 DNS policy stack (train-side classification; DNS audit rides
-    # the policy-events sidecar, the chain records policy changes).
+    # P2 DNS policy stack (train-side classification; DNS/device-pref
+    # changes are audited CONFIG events here, and the raw dns/policy
+    # event sidecars ride the chain via sidecar_anchored — t_52940d6f).
     "set_device_prefs": {"class": CONFIG, "audit": "device_prefs_updated"},
     "set_dns_policy": {"class": CONFIG, "audit": "dns_policy_updated"},
     "get_dns_policy": {"class": READ, "audit": None},
@@ -258,6 +259,100 @@ def _emit_audit(audit, action, actor, target=None, diff=None, details=None,
             "the audit log before trusting it.",
             action, getattr(actor, "type", "?"), getattr(actor, "id", "?"),
             exc_info=True)
+
+
+# ---------------------------------------------------------------------------
+# Sidecar anchoring (t_52940d6f)
+# ---------------------------------------------------------------------------
+# lifecycle-events.jsonl (R2.5) and policy-events.jsonl (R2.3) are RAW
+# (no seq / no hash) event trails and must never share a file with the
+# hash chain — AuditLog.head() would read non-chain lines and refuse to
+# append. Chain coverage therefore comes from ANCHORING, not from moving
+# the raw trail: every sidecar line appended while wired lands as exactly
+# one ``sidecar_anchored`` chain event carrying the sidecar name, the
+# 1-based line number, the sidecar event name and the sha256 of the exact
+# record bytes (line without the trailing newline). Lines that already
+# existed when the sink was attached are covered once by a whole-file
+# baseline anchor (digest + line count). The sidecars stay the
+# authoritative raw trail; the chain is the tamper-evident evidence and
+# replay/verify cover the anchors like any other event.
+
+def _sidecar_line_count(path: str) -> int:
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return sum(1 for ln in f if ln.strip())
+    except OSError:
+        return 0
+
+
+def _sidecar_file_digest(path: str) -> str:
+    h = hashlib.sha256()
+    try:
+        with open(path, "rb") as f:
+            for chunk in iter(lambda: f.read(65536), b""):
+                h.update(chunk)
+    except OSError:
+        return ""
+    return h.hexdigest()
+
+
+def _sidecar_anchor_sink(audit, sidecar_name: str):
+    """Build the sink(line, seq) -> chain event closure. ``line`` is the
+    exact JSON written (including its trailing newline); the anchor
+    digest covers the record bytes WITHOUT that newline.
+
+    Deliberately NO ``store=`` context on the emit: the sink fires from
+    inside store mutation paths and must not re-enter the store. The
+    audit failure path is _emit_audit's CRITICAL log (loud, never
+    silent); the raw sidecar line stays durably written regardless.
+    """
+    def sink(line: str, seq: int) -> None:
+        body = line.rstrip("\n")
+        try:
+            event_name = str(json.loads(body).get("event", "?"))[:64]
+        except ValueError:
+            event_name = "?"
+        _emit_audit(audit, "sidecar_anchored",
+                    audit_mod.Actor.server("sidecar-anchor"),
+                    target={"type": "sidecar", "id": sidecar_name},
+                    details={"sidecar": sidecar_name, "seq": int(seq),
+                             "event": event_name,
+                             "sha256": hashlib.sha256(
+                                 body.encode("utf-8")).hexdigest()})
+    return sink
+
+
+def wire_sidecar_anchors(store, audit) -> None:
+    """Attach the audit chain to this store's raw sidecar writers.
+
+    Idempotent per store (re-wiring replaces the sink and re-baselines).
+    Backends without a given sidecar writer are skipped: the Postgres HA
+    store keeps lifecycle/policy state in its own tables, not sidecars.
+    """
+    if audit is None or store is None:
+        return
+
+    def wire(path: str, attach, name: str) -> None:
+        n = _sidecar_line_count(path)
+        if n:
+            digest = _sidecar_file_digest(path)
+            if digest:
+                _emit_audit(audit, "sidecar_anchored",
+                            audit_mod.Actor.server("sidecar-anchor"),
+                            target={"type": "sidecar", "id": name},
+                            details={"sidecar": name, "scope": "file",
+                                     "lines": n, "sha256": digest})
+        attach(_sidecar_anchor_sink(audit, name), n)
+
+    lifecycle_writer = getattr(store, "audit", None)
+    attach = getattr(lifecycle_writer, "attach_anchor_sink", None)
+    if callable(attach):
+        path = str(getattr(lifecycle_writer, "path", "") or "")
+        wire(path, attach, os.path.basename(path) or "lifecycle-events.jsonl")
+    attach_policy = getattr(store, "attach_policy_anchor", None)
+    if callable(attach_policy):
+        path = str(getattr(store, "audit_file", "") or "")
+        wire(path, attach_policy, os.path.basename(path) or "policy-events.jsonl")
 
 
 def _audit_admin_action(audit, action, req, store, admin_rec, response,
@@ -1304,9 +1399,25 @@ def _dispatch_peer(action, req, ident, addr, store, audit=None):
         # R2.4 (S6): an EPHEMERAL node removes itself from the tailnet
         # immediately; a persistent node merely goes offline.
         if not hasattr(store, "logout"):
-            return {"status": "error",
+            resp = {"status": "error",
                     "msg": "logout unsupported by this store backend"}
-        return store.logout(uid)
+        else:
+            resp = store.logout(uid)
+        # G8 (t_52940d6f): exactly one device_logged_out per logout call,
+        # success or refusal (a backend without a logout verb still
+        # leaves evidence of the attempt). Actor is the AUTHENTICATED
+        # uuid — owning-path pattern as rotate/ca_issue, never a claimed
+        # id; the call never emits twice.
+        ok = resp.get("status") == "ok"
+        _emit_audit(audit, "device_logged_out",
+                    audit_mod.Actor.peer(uid),
+                    target={"type": "device", "id": str(uid)},
+                    details=({"ok": True,
+                              "removed": bool(resp.get("removed"))}
+                             if ok else
+                             {"ok": False,
+                              "error": resp.get("msg", "failed")}))
+        return resp
     # ------------------------------------------------------------------
     # R2.6 tailnet lock: the coordinator is an OPAQUE carrier. It stores
     # and forwards AUMs / node-key signatures exactly as received (for a
@@ -1318,20 +1429,42 @@ def _dispatch_peer(action, req, ident, addr, store, audit=None):
     if action in ("lock_aum_publish", "lock_aum_since",
                   "nodekey_sig_publish"):
         if getattr(store, "lock_relay", None) is None:
-            return {"status": "error", "code": "not_supported",
+            resp = {"status": "error", "code": "not_supported",
                     "msg": "tailnet lock relay unsupported by this "
                            "store backend"}
-        if action == "lock_aum_publish":
-            return store.lock_publish_aum(str(req.get("aum", "")))
-        if action == "lock_aum_since":
+        elif action == "lock_aum_publish":
+            resp = store.lock_publish_aum(str(req.get("aum", "")))
+        elif action == "lock_aum_since":
             # `head` is accepted for forward compatibility; an opaque
             # carrier cannot compute "since", so it replays EVERYTHING
             # (bounded by MAX_CHANGELOG) and the node's replay is
             # idempotent over AUMs it already holds.
             return store.lock_chain()
-        return store.lock_publish_sig(str(req.get("node_pub", "")),
-                                      str(req.get("tlpub", "")),
-                                      str(req.get("sig", "")))
+        else:
+            resp = store.lock_publish_sig(str(req.get("node_pub", "")),
+                                          str(req.get("tlpub", "")),
+                                          str(req.get("sig", "")))
+        # G8 (t_52940d6f): PUBLISHING mutates the relayed lock state
+        # (AUM log / sig store) even though the coordinator stays opaque
+        # — exactly one chain event per publish call (accepted, duplicate
+        # or refused), actor = verified uuid, event name from ROUTE_TABLE.
+        # lock_aum_since is a READ (returned above): it never emits.
+        ok = resp.get("status") == "ok"
+        details = {"ok": ok}
+        if ok:
+            if action == "lock_aum_publish":
+                details["h"] = str(resp.get("h", ""))[:96]
+                if resp.get("duplicate"):
+                    details["duplicate"] = True
+            else:
+                details["node_pub"] = str(req.get("node_pub", ""))[:16]
+        else:
+            details["error"] = resp.get("code", resp.get("msg", "failed"))
+        _emit_audit(audit, ROUTE_TABLE[action]["audit"],
+                    audit_mod.Actor.peer(uid),
+                    target={"type": "device", "id": str(uid)},
+                    details=details)
+        return resp
     if action == "get_relay_map":
         # S5a AC5: the map + THIS node's stored home region (the one it
         # last reported, not the map's own default). No map configured is
@@ -2147,6 +2280,14 @@ def start_server(host, port, bg, log_file, pid_file, peers_file, web_port, dns_p
                     audit.retention_days)
     threading.Thread(target=run_audit_retention, args=(audit,),
                      daemon=True).start()
+
+    # t_52940d6f: bind the RAW event sidecars (R2.5
+    # lifecycle-events.jsonl, R2.3 policy-events.jsonl) into the chain.
+    # They cannot share audit.jsonl, so every line appended from now on
+    # is anchored as one `sidecar_anchored` chain event and the
+    # pre-existing history gets one whole-file digest anchor. A backend
+    # without sidecar writers (PgStore HA) is a no-op here.
+    wire_sidecar_anchors(api.store, audit)
 
     # DNS on port 53 requires setcap or root
     if dns_port > 0 and dns_port < 1024 and os.geteuid() != 0:

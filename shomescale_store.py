@@ -126,13 +126,20 @@ class PeersStore(RoutesStoreMixin, DnsPolicyStoreMixin):
         self.netmap_seq = 0
         self.start_time = time.time()
         self.clock = time.time          # injectable via set_clock (F6)
-        # MERGE-GAP (R2.3 PolicyManager x R2.7 chain, t_33bdc3c7): the
-        # PolicyManager's policy_applied/policy_rejected sink must NOT
-        # share a file with the R2.7 hash chain (two writers corrupt it —
-        # AuditLog.head() would read non-chain lines). Raw legacy events
-        # live in a sidecar; routing them INTO the chain is the R2.7
-        # integrator follow-up already flagged as a residual risk.
+        # MERGE-GAP (R2.3 PolicyManager x R2.7 chain, t_33bdc3c7) —
+        # CLOSED by t_52940d6f: the PolicyManager's policy_applied/
+        # policy_rejected sink must NOT share a file with the R2.7 hash
+        # chain (two writers corrupt it — AuditLog.head() would read
+        # non-chain lines). Raw legacy events live in this sidecar; the
+        # chain covers them by ANCHORING every appended line as one
+        # ``sidecar_anchored`` chain event (attach_policy_anchor; wired at
+        # startup by server.wire_sidecar_anchors).
         self.audit_file = os.path.join(base_dir, "policy-events.jsonl")
+        # t_52940d6f: sidecar anchor state (own lock — append_audit_event
+        # is called from under self.lock by the mutation paths).
+        self._policy_anchor_sink = None
+        self._policy_anchor_seq = 0
+        self._policy_anchor_lock = threading.Lock()
         self.policy_manager = None
         # Monotonic applied-policy counter (v3 has no engine-side counter;
         # AclEngine keeps its own .version). Used for audit policy_version.
@@ -2167,11 +2174,25 @@ class PeersStore(RoutesStoreMixin, DnsPolicyStoreMixin):
         with self.lock:
             return [dict(info) for info in self.peers.values()]
 
+    def attach_policy_anchor(self, sink, start_seq: int = 0) -> None:
+        """t_52940d6f: bind policy-events.jsonl to the audit chain.
+
+        ``sink(line, seq)`` is called exactly once per successfully
+        appended sidecar line (``seq`` = 1-based line number); the wiring
+        side covers pre-existing lines with a whole-file baseline anchor.
+        """
+        with self._policy_anchor_lock:
+            self._policy_anchor_sink = sink
+            self._policy_anchor_seq = max(0, int(start_seq))
+
     def append_audit_event(self, event, **details):
         """Append one JSONL audit record. R2.7 upgrades this to the hash chain;
         the event names (policy_applied / policy_rejected) are the contract."""
         record = {"ts": time.time(), "event": event}
         record.update(details)
+        line = json.dumps(record, sort_keys=True) + "\n"
+        anchored = False
+        seq = 0
         try:
             # Created 0600 (shared with the R2.5 lifecycle AuditLog,
             # which enforces the same mode): plain open() here would
@@ -2180,11 +2201,26 @@ class PeersStore(RoutesStoreMixin, DnsPolicyStoreMixin):
             fd = os.open(self.audit_file,
                          os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
             with os.fdopen(fd, "a", encoding="utf-8") as f:
-                f.write(json.dumps(record, sort_keys=True) + "\n")
+                f.write(line)
             if not exists:
                 os.chmod(self.audit_file, 0o600)
         except OSError:
             logger.exception("audit append failed for %s", event)
+        else:
+            sink = self._policy_anchor_sink
+            if sink is not None:
+                with self._policy_anchor_lock:
+                    self._policy_anchor_seq += 1
+                    seq = self._policy_anchor_seq
+                anchored = True
+        if anchored:
+            # Anchor failure must never break the serving path; the raw
+            # sidecar line is already durably written.
+            try:
+                sink(line, seq)
+            except Exception:
+                logger.exception("sidecar anchor failed for %s seq %d",
+                                 self.audit_file, seq)
 
     def _audit_event(self, event, details):
         self.append_audit_event(event, **(details or {}))

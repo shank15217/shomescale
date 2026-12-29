@@ -16,6 +16,7 @@ traffic counters, not two.
 | `audit-archive.jsonl` | retention archive (90-day default); events are **archived, never silently dropped** |
 | `audit.anchor.json` | where the live chain resumes after an archival pass |
 | `audit.checkpoints.jsonl` + `audit.key` | keyed-BLAKE2b checkpoint chain: detects tail truncation, which the hash chain alone cannot |
+| `lifecycle-events.jsonl` / `policy-events.jsonl` | RAW (no seq/hash) event trails — they must **never** share `audit.jsonl`; covered by the chain via **sidecar anchoring** (below) |
 
 ## Guarantees
 
@@ -59,6 +60,34 @@ Read-only view: `GET /api/audit` (filters `action`, `since`, `until`,
 event bytes are served verbatim and escaped client-side like every other
 field (same XSS discipline as the t_06a69027 dashboard hardening).
 
+## Sidecar anchoring (t_52940d6f)
+
+`lifecycle-events.jsonl` (R2.5 key lifecycle) and `policy-events.jsonl`
+(R2.3 PolicyManager legacy sink) are raw event streams without seq or
+hash. Writing them into `audit.jsonl` would corrupt the chain (its
+`head()` reads the tail line and refuses non-chain records), so the raw
+trails keep their own files and the chain covers them by **anchoring**:
+
+- At startup `server.wire_sidecar_anchors(store, audit)` attaches to both
+  writers. Existing lines are covered once, whole-file: a
+  `sidecar_anchored` chain event carries `scope:"file"`, the line count
+  and the sha256 of the file bytes.
+- Every sidecar line appended afterwards lands as **exactly one**
+  `sidecar_anchored` event carrying `sidecar`, the 1-based line number
+  `seq`, the sidecar `event` name and the sha256 of the exact record
+  bytes (line without the trailing newline).
+- Offline verification can then prove tampering: a rewritten sidecar line
+  no longer matches its anchored digest, while the chain itself verifies
+  unchanged. Anchors are ordinary chain events — replay, `verify`,
+  checkpoints and export cover them like any other event.
+- Anchor failure never breaks the serving path and never loses the raw
+  line (the `_emit_audit` CRITICAL log fires); unwired store-level use
+  (unit tests, embedded use) behaves exactly as before, with zero chain
+  events.
+
+The `dns_audit.jsonl` trail (P2) is the same shape and can be wired the
+same way; it is NOT yet anchored (stated honestly).
+
 ## Known limitations (stated honestly)
 
 - **Off-box checkpoint shipping is an operational follow-up.** Tail
@@ -74,7 +103,14 @@ field (same XSS discipline as the t_06a69027 dashboard hardening).
 - **Single-writer scope.** The chain is bound to one server directory; HA
   replicas read the primary's state, and multi-writer chains are out of scope
   here.
-- **Action catalogue completeness follows the designs**: the `ssh_*`,
-  `funnel_*`, `acme_*` and `lock_*` families are pre-registered per the R5
-  §7.7 table (verbatim names) and the R2.6 lock family; R5 explicitly
-  declines session-level audit (issuance-time is the accountable gate).
+- **Action catalogue completeness is now test-pinned**: every CONFIG-class
+  `ROUTE_TABLE` audit name must exist in `ACTION_CATALOG`
+  (`test_config_audit_names_are_in_the_action_catalog`); the train once
+  shipped 14 names whose events `AuditLog.append` silently refused
+  (logged CRITICAL, evidence missing — fixed t_52940d6f). The `ssh_*`,
+  `funnel_*`, `acme_*` and `lock_*` families remain pre-registered per
+  the R5 §7.7 table (verbatim names) and the R2.6 lock family; R5
+  explicitly declines session-level audit (issuance-time is the
+  accountable gate). The P5 API credential plane is audited on its own
+  chain (`api_audit.jsonl`) by design and is excluded from the main-chain
+  pin.
