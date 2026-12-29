@@ -219,8 +219,46 @@ Key semantics:
   enter, else drop — masquerade NAT toward the egress, TCP MSS clamped in
   both directions), `exit_available` (offered exits, visible only to
   policy-authorized clients) and `exit_selected`. features.json `exit`
-  block stays default-off (safe-mode forces off). The client applies
-  nothing yet: `wg-exit0` bring-up and the kill switch are S3-C.
+  block stays default-off (safe-mode forces off). The client-side
+  application of that contract is S3-C (next bullet).
+* **Exit-node client data plane (S3-C).** `shomescale exit enable [NAME]` /
+  `disable` / `status` applies the server-rendered contract on a **dedicated
+  `wg-exit0`** interface with `Table = auto`: the default route lives in the
+  auto table and never on wg0 or in the main table, so the mesh keeps talking
+  to peers directly while internet egress rides the tunnel. Enable is
+  refuse-before-touch: it installs the control-path **bypass** (main-table
+  route + `ip rule` pref 100 for the directory-server `/32`, and pref 101
+  for a remote DNS `/32` when DNS is not materialised locally), then
+  **preflights** — bypass rules/routes verified and a TCP probe to the
+  control plane must succeed, and on a host where AppArmor confines
+  `wg-quick` (enforce) a conf dir outside `/etc/wireguard` is refused
+  up-front (the confined binary could not read it) — any refusal removes the
+  bypass and changes nothing else. The **kill switch** is on by default: an
+  nft `inet` output-hook chain drops every non-local egress that is neither
+  fwmarked onto the tunnel nor exempt (server, LAN, remote-DNS CIDRs), and
+  its PostUp ends in `test -n "$m"` on the WG fwmark — if the mark is
+  missing, `wg-quick up` *fails* rather than leaking traffic. Sysctls follow
+  design §6.5 (`ip_forward`, `src_valid_mark=1`, `rp_filter` all=2 +
+  `wg-exit0`=0 — max(all, iface) semantics); the netns rows pin the
+  **observed** rp_filter contract on kernel 7.0.0-44: strict `all=1` was
+  measured *not* to break the reverse path because wg-quick's pref-99
+  inverted-fwmark policy rule is consulted by the rp lookup (documented in
+  `tests/test_netns_exit_s3c.py` rather than silently asserted). After
+  `wg-quick up`, four post-up verifications must all pass — default egress
+  resolves via `wg-exit0` (`ip route get`, not `route show`, because of
+  `Table = auto`), the control-plane route is not swallowed by the tunnel,
+  the control-plane TCP probe still succeeds with the tunnel up, and the
+  kill-switch chain really holds a drop rule — any failure runs the full
+  disable path and returns `rolled_back: true`; enable never leaves a
+  half-enabled state. `disable` measures teardown (the netns row gates
+  `wg-quick down` + bypass removal + route restore at **< 1 s**, kill switch
+  flushed by PreDown). `status` is local-only (config + `wg show`; it
+  parses the machine-format transfer counters and the `flags` token because
+  a live `wg-exit0` prints `state UNKNOWN`). Enable additionally requires
+  the feature grant (`features.json: exit.enabled`), root, and interactive
+  confirmation (`--yes` to script it). Exit **DNS/IPv6 policy hardening and
+  armed-revert safety remain S3-D** — the `::/0` AllowedIPs entry is
+  rendered but no IPv6 route is managed yet.
 * **Visibility is bidirectional** (P2-6): a one-direction grant shows no
   peer, because the WireGuard tunnel could not carry return traffic.
 * **Legacy migration:** `compile_policy("acls.json", device_names=[...])`
