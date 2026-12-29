@@ -1617,6 +1617,181 @@ class PgStore:
         # canonical name, never the raw identifier (F-1).
         return self.acls.filter_peers(viewer_name, candidates)
 
+    # -- S4 telemetry: path states + netcheck self-report (R7-T2) ----------
+    #
+    # JSON parity of PeersStore.record_path / record_netcheck: dashboard
+    # metadata ONLY. These writes never bump netmap_seq and emit no netmap
+    # change (path telemetry is invisible to peers; netcheck is DIAGNOSIS
+    # ONLY and must never steer path selection). Unlike the JSON backend
+    # (whose record_netcheck predates the lease guard), BOTH writes here
+    # require the writer lease: a PG standby never performs a write, and
+    # fails cleanly with StoreUnavailable (the API maps it to 503).
+    # Storage rides the EXISTING peers.meta JSONB — no schema change, so
+    # pre-R7 databases stay boot/migration compatible untouched.
+
+    PATH_MAX_ENTRIES = 512   # one entry per tracked peer, hard cap
+    PATH_STR_MAX = 64        # same bounds as the netcheck string rule
+    _PATH_STR_FIELDS = ("state", "aim", "aim_endpoint")
+    _PATH_NUM_FIELDS = ("fails", "cooldown", "last_transition")
+
+    @classmethod
+    def _clean_bounded_str(cls, value):
+        """Netcheck-class string rule (R1 D6): <=64 chars, no CR/LF —
+        untrusted client text must never become a log-injection or
+        store-growth channel. Returns None when the value fails."""
+        if isinstance(value, str) and len(value) <= cls.PATH_STR_MAX \
+                and "\n" not in value and "\r" not in value:
+            return value
+        return None
+
+    @classmethod
+    def _clean_path_report(cls, paths):
+        """Whitelist-sanitize a report_path payload (client-controlled).
+
+        Shape is client_path.state_snapshot(): peer-name -> {state, aim,
+        aim_endpoint, ladder, fails, cooldown, evidence, last_transition,
+        netcheck}. Anything outside that whitelist is DROPPED, containers
+        are size-bounded — well-formed reports round-trip unchanged (JSON
+        parity), adversarial ones cannot bloat the shared database.
+        """
+        clean = {}
+        if not isinstance(paths, dict):
+            return clean
+        for name, entry in list(paths.items())[:cls.PATH_MAX_ENTRIES]:
+            name = cls._clean_bounded_str(name)
+            if name is None or not isinstance(entry, dict):
+                continue
+            out = {}
+            for key in cls._PATH_STR_FIELDS:
+                value = cls._clean_bounded_str(entry.get(key))
+                if value is not None:
+                    out[key] = value
+            for key in cls._PATH_NUM_FIELDS:
+                if key not in entry:
+                    continue  # only fields the client actually sent
+                value = entry[key]
+                if isinstance(value, bool):
+                    continue  # bool is an int subclass; not a number here
+                if value is None or isinstance(value, (int, float)):
+                    out[key] = value
+            ladder = entry.get("ladder")
+            if isinstance(ladder, list):
+                out["ladder"] = [s for s in (
+                    cls._clean_bounded_str(x) for x in ladder[:16])
+                    if s is not None]
+            evidence = entry.get("evidence")
+            if isinstance(evidence, dict):
+                out["evidence"] = cls._clean_scalar_dict(evidence)
+            if "netcheck" in entry:
+                # Per-path netcheck fragment: bounded scalars, kept as
+                # GIVEN (the JSON backend stores path payloads verbatim;
+                # expanding into the full netcheck shape would break the
+                # round-trip parity — only size/type rules apply here).
+                nested = entry.get("netcheck")
+                out["netcheck"] = (cls._clean_scalar_dict(nested)
+                                   if isinstance(nested, dict) else None)
+            clean[name] = out
+        return clean
+
+    @classmethod
+    def _clean_scalar_dict(cls, data):
+        """Dict of scalar values only: keys and str values follow the
+        bounded-string rule, nested containers are dropped, <=16 keys."""
+        ev = {}
+        for k, v in list(data.items())[:16]:
+            k = cls._clean_bounded_str(k)
+            if k is None:
+                continue
+            if v is None or isinstance(v, (bool, int, float)):
+                ev[k] = v
+            else:
+                v = cls._clean_bounded_str(v)
+                if v is not None:
+                    ev[k] = v
+        return ev
+
+    @staticmethod
+    def _clean_netcheck(report):
+        """The JSON store's netcheck whitelist EXACTLY (S4c, R1 D6):
+        NETCHECK_FIELDS booleans, NETCHECK_STRINGS bounded strings,
+        everything else dropped. The constants are imported lazily from
+        PeersStore so they stay the single source of truth without the
+        PG backend pulling the JSON store's import graph at module
+        import time."""
+        from shomescale_store import PeersStore
+        clean = {}
+        for key in PeersStore.NETCHECK_FIELDS:
+            value = report.get(key)
+            if isinstance(value, bool) or value is None:
+                clean[key] = value
+        for key in PeersStore.NETCHECK_STRINGS:
+            value = report.get(key)
+            if value is None:
+                clean[key] = None
+            elif isinstance(value, str) and len(value) <= 64 and \
+                    "\n" not in value and "\r" not in value:
+                clean[key] = value
+        return clean
+
+    def _record_peer_meta(self, action, name_or_uuid, payload):
+        """One JSONB merge into peers.meta, writer-lease guarded.
+
+        Returns False for an unknown node (wire contract: the server
+        answers 'Unknown node', JSON parity). Performs NO
+        netmap_seq/policy_epoch bump — telemetry never enters the
+        distributed netmap. A standby raises StoreUnavailable.
+        """
+        self._require_writer(action)
+        with self.lock:
+            conn = self._connect()
+            try:
+                cur = conn.cursor()
+                try:
+                    row = self._resolve_peer(cur, name_or_uuid)
+                    if row is None:
+                        conn.commit()  # close the read txn; nothing to write
+                        return False
+                    cur.execute(
+                        "UPDATE peers SET meta = meta || %s::jsonb "
+                        "WHERE peer_uuid = %s",
+                        (json.dumps(payload), row[0]))
+                finally:
+                    cur.close()
+                conn.commit()
+            except self._drv.errors.OperationalError as e:
+                self._reset_conn()
+                raise StoreUnavailable(f"store unreachable: {e}") from e
+        return True
+
+    def record_path(self, name_or_uuid, paths):
+        """Store per-peer path states reported by a node (report_path).
+
+        ``paths`` maps peer name -> {state, evidence, ...}; kept for the
+        dashboard ("why is this pair relayed?"). Dashboard metadata only
+        — NOT part of the distributed netmap, so no seq bump; a standby
+        must not perform the write (StoreUnavailable, 503).
+        Returns False for unknown nodes; True when stored.
+        """
+        return self._record_peer_meta(
+            "record_path", name_or_uuid,
+            {"paths": self._clean_path_report(paths),
+             "paths_updated": time.time()})
+
+    def record_netcheck(self, name_or_uuid, report):
+        """Store the sanitized netcheck-equivalent self-report (S4c).
+
+        DIAGNOSIS ONLY: path selection reads handshake state
+        (record_path), never this field — a client may claim anything
+        about its NAT. Same whitelist/bounds contract as the JSON
+        backend. Returns False for unknown nodes; True when stored.
+        """
+        if not isinstance(report, dict):
+            report = {}
+        return self._record_peer_meta(
+            "record_netcheck", name_or_uuid,
+            {"netcheck": self._clean_netcheck(report),
+             "netcheck_updated": time.time()})
+
     def get_status(self):
         with self.lock:
             self._connect()
@@ -1645,6 +1820,20 @@ class PgStore:
                 "registered_at": registered_at or 0,
                 "bytes_rx": (meta or {}).get("bytes_rx", 0),
                 "bytes_tx": (meta or {}).get("bytes_tx", 0),
+                # R7-T2 telemetry (PeersStore.get_status parity): the
+                # sanitized client reports kept in peers.meta by
+                # record_path / record_netcheck, plus the last-seen
+                # diagnostics. observed_* is observer sidecar on the
+                # JSON backend (PG persists no observer data), so it
+                # stays default until a migration carries it across.
+                "paths": (meta or {}).get("paths") or {},
+                "paths_updated": (meta or {}).get("paths_updated", 0),
+                "netcheck": (meta or {}).get("netcheck"),
+                "netcheck_updated": (meta or {}).get("netcheck_updated", 0),
+                "last_seen": last_hello or 0,
+                "observed_endpoint": (meta or {}).get("observed_endpoint"),
+                "observed_last_seen": (meta or {}).get("observed_last_seen",
+                                                        0),
             })
         peers.sort(key=lambda p: (not p["online"], p["name"]))
         online_count = sum(1 for p in peers if p["online"])
