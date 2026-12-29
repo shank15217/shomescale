@@ -35,6 +35,10 @@ FEATURE, not a harness gap: the instrument (this file) is ready, the
 subject does not exist. The xfail below is the red-first acceptance
 marker for the data-plane card; it XPASSes (fails the strict gate) when
 a candidate-port seam lands.
+
+STATUS (D8a, t_4a2f3c2a): the seam LANDED — candidate_ports /
+observed_candidates / client_punch exist; per card AC3 the marker was
+rewritten as a positive pin of the seam's behaviour.
 """
 
 import json
@@ -183,15 +187,18 @@ def test_report_json_written_when_requested():
     assert len(back["rows"]) == len(SCENARIOS)
 
 
-# ------------------------------------------------------------------ D8 gap
+# ------------------------------------------------------------------ D8 seam
+#
+# Was a red-first strict-xfail marker (t_5d85302f: "XPASS = seam landed").
+# The seam landed in D8a (t_4a2f3c2a): candidate_ports + observed_candidates
+# exist, so per the card's AC3 the marker is rewritten as a positive pin.
 
-@pytest.mark.xfail(strict=True,
-                   reason="D8 birthday spraying: no candidate-port seam on "
-                          "any branch @369be6a (grep birthday|spray|valid "
-                          "ports = 0 hits). Missing DATA-PLANE feature, not "
-                          "a harness gap — hole-punch aims exactly one "
-                          "observed_endpoint (client_path._probe/_retry_"
-                          "failed); nothing to spray. Red-first marker for "
-                          "the data-plane card; XPASS = seam landed.")
 def test_d8_candidate_port_seam_exists():
+    """Positive pin (AC3): the D8 birthday-spray seam exists and behaves."""
     assert hasattr(client_path, "candidate_ports")
+    ports = client_path.candidate_ports("198.51.100.9:51820",
+                                        budget=16, rng_seed=7)
+    assert ports[0] == 51820                    # observed port pinned first
+    assert len(ports) == 16 and len(set(ports)) == 16   # bounded, distinct
+    assert ports == client_path.candidate_ports("198.51.100.9:51820",
+                                                budget=16, rng_seed=7)

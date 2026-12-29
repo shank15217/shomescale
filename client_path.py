@@ -65,7 +65,9 @@ conservative by design.
 """
 
 import logging
+import math
 import os
+import random
 import signal
 import subprocess
 import sys
@@ -74,6 +76,107 @@ import time
 import weakref
 
 logger = logging.getLogger("shomescale-path")
+
+# ---------------------------------------------------------------------------
+# D8 — birthday-attack port spraying: candidate-port seam (pure, seedable)
+# ---------------------------------------------------------------------------
+#
+# When both peers sit behind EIM NATs whose mapped port *varies* (an
+# EIM-with-variance allocator), aiming a hole-punch at exactly ONE observed
+# endpoint succeeds only if the mapping has not moved. Tailscale's answer is
+# the birthday spray: each side probes a bounded candidate set of ports and
+# the collision probability of two independent k-subsamples of an n-port
+# space is 1 - prod(1 - k/(n - i)) ~= 1 - exp(-k^2/n) — the sqrt-law that
+# makes a few hundred probes enough to cover a 16384-port space.
+#
+# ``candidate_ports`` is the pure decision half of that seam: given the one
+# endpoint the control plane observed, it returns a deterministic, seeded,
+# capped candidate PORT set. The sender half is ``client_punch.Puncher``;
+# ladder wiring (when to spray) is D8b.
+
+#: Ephemeral/allocated range the spray samples: 49152..65535 inclusive.
+SPRAY_PORT_BASE = 49152
+SPRAY_PORT_SPACE = 2 ** 16 - SPRAY_PORT_BASE      # 16384
+
+#: Hard per-attempt packet cap (AC2: spray budget is BOUNDED).
+SPRAY_PACKET_CAP = 512
+
+#: Default birthday target hit probability for the per-side budget.
+SPRAY_TARGET = 0.9
+
+
+def birthday_budget(space, target):
+    """Per-side probe count so two independent sprays collide w.p. >= target.
+
+    Birthday collision of two k-subsets of an n-space: P ~= 1 - exp(-k^2/n),
+    so k >= sqrt(n * -ln(1 - target)).  ``target`` is a probability in
+    [0, 1); 0 asks for zero probes. Monotone in both arguments; sqrt-law,
+    not linear — covering half the space costs ~sqrt(n/2), not n/2 probes.
+    """
+    space = int(space)
+    if space < 1:
+        raise ValueError("port space must be >= 1")
+    if not 0.0 <= float(target) < 1.0:
+        raise ValueError("target must be a probability in [0, 1)")
+    if target == 0.0:
+        return 0
+    return int(math.ceil(math.sqrt(space * -math.log1p(-float(target)))))
+
+
+def _observed_port(observed):
+    """Extract the port from an int, ``host:port`` or ``[v6]:port`` value."""
+    if isinstance(observed, bool):
+        raise ValueError("observed port must be an int or host:port string")
+    if isinstance(observed, int):
+        port = observed
+    elif isinstance(observed, str):
+        tail = observed.rsplit(":", 1)[-1]
+        try:
+            port = int(tail)
+        except ValueError:
+            raise ValueError("observed endpoint has no port: %r" % observed) from None
+    else:
+        raise ValueError("observed endpoint must be int or str, got %s"
+                         % type(observed).__name__)
+    if not 1 <= port <= 65535:
+        raise ValueError("observed port out of range: %r" % observed)
+    return port
+
+
+def candidate_ports(observed, *, space=SPRAY_PORT_SPACE, budget, rng_seed,
+                    cap=SPRAY_PACKET_CAP, base=SPRAY_PORT_BASE):
+    """Deterministic birthday-spray candidate PORTS for one observed port.
+
+    Returns a list of ports to probe: ``observed`` first (wire-compat — with
+    no variance the list degrades to exactly what hole-punch aims at today),
+    then a seeded uniform sample without replacement from the ``space``-port
+    allocation range ``[base, base + space - 1]``.
+
+    ``budget`` is either a float probability in (0, 1) — the birthday hit
+    target, converted via :func:`birthday_budget` — or an explicit probe
+    count >= 1. The resolved count is capped by ``cap`` (AC2) and by the
+    sampleable population, so the result is always bounded and distinct.
+
+    Same ``rng_seed`` (CPython's seeded MT19937) yields the same list on
+    every run and every platform: the spray is reproducible for tests and
+    diagnostics.
+    """
+    port = _observed_port(observed)
+    space = int(space)
+    if space < 1 or base < 1 or base + space - 1 > 65535:
+        raise ValueError("invalid spray space %d..%d" % (base, base + space - 1))
+    if isinstance(budget, float):
+        if budget < 0.0:
+            raise ValueError("budget probability must be > 0")
+        count = birthday_budget(space, budget) if budget < 1.0 else int(budget)
+    else:
+        count = int(budget)
+    if count < 1:
+        raise ValueError("spray budget must yield at least one probe")
+    population = [p for p in range(base, base + space) if p != port]
+    count = min(count, cap, len(population) + 1)     # observed pins one slot
+    rng = random.Random(rng_seed)
+    return [port] + rng.sample(population, count - 1)
 
 # ---------------------------------------------------------------------------
 # Ladder states (R1 D1). Values are the state names themselves: they are
@@ -316,10 +419,19 @@ class PathManager:
             relay = None
             if peer_relay and p.get("peer_relay_endpoint"):
                 relay = p["peer_relay_endpoint"]
+            # D8a spray seam: the control plane MAY publish a candidate
+            # endpoint set (sized by the mapping-variance observation of
+            # the S4c diagnostics module). When the field is absent
+            # (older control plane, stable mapping) the set degrades to
+            # exactly [observed_endpoint] — wire-compat.
+            cands = p.get("observed_candidates") or None
+            if cands is None and p.get("observed_endpoint"):
+                cands = [p["observed_endpoint"]]
             ctx = {
                 "name": p.get("name"), "pubkey": p.get("pubkey"),
                 DIRECT_LAN: lan, DIRECT_WAN: wan,
                 PEER_RELAY: relay, DERP_RELAY: p.get("endpoint"),
+                "observed_candidates": cands,
             }
             ctxs.append(ctx)
         return ctxs
@@ -541,6 +653,22 @@ class PathManager:
             ep = tr.endpoint()
             if ep:
                 out[tr.ctx.get("name")] = ep
+        return out
+
+    def observed_candidates(self):
+        """{peer_name: [endpoint, ...]} spray candidates per peer (D8a seam).
+
+        Reads the ``observed_candidates`` ctx key; falls back to
+        ``[observed_endpoint]`` when the control plane predates the field
+        (wire-compat: the candidate set of a stable mapping is exactly the
+        one endpoint hole-punch already aims at). Ladder wiring that DECIDES
+        when to spray is D8b; this accessor only exposes the seam.
+        """
+        out = {}
+        for tr in self._tracks.values():
+            cands = tr.ctx.get("observed_candidates")
+            if cands:
+                out[tr.ctx.get("name")] = list(cands)
         return out
 
     def state_snapshot(self):
