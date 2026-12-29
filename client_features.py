@@ -29,6 +29,17 @@ DEFAULT_FEATURES = {
     "nat_traversal": False,
     "relay": False,
     "ha_epochs": False,
+    # D8b (R1 parity audit row D8): birthday-attack port spraying for peers
+    # whose mapping VARIES. OFF by default; every knob is a bound, clamped
+    # hard in client_path.spray_config() (budget <= 512 packets/attempt,
+    # pacing <= 20 pps, concurrency <= 16 peers) — a features.json typo
+    # cannot turn the node into a port scanner.
+    "port_spray": {
+        "enabled": False,
+        "budget": 128,
+        "rate_pps": 10,
+        "max_peers": 8,
+    },
     # S4c (R1 D7): router port mapping for the WireGuard listen port.
     # OFF by default on purpose — enabling NAT-PMP/UPnP on the router
     # "can allow in and forward all traffic". upnp is a second gate

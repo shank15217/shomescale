@@ -163,3 +163,115 @@ class Puncher:
                 self._sock.close()
             except OSError:
                 pass
+
+
+class SprayRunner(threading.Thread):
+    """D8b ladder driver: claims ``PathManager`` spray requests and runs
+    one bounded :class:`Puncher` per peer until hit, budget, or deadline.
+
+    The ladder (PathManager) only ever DECIDES that a DIRECT_WAN attempt
+    wants a spray (``spray_requests()``); this thread is the sole sender:
+    claim -> spray at the request's own rate -> reflect inbound PINGs while
+    waiting for a PONG -> report ``punch_hit(peer, endpoint)`` (the PONG's
+    source address — exactly where the WG aim should move) or
+    ``spray_finished(peer, packets)`` on exhaustion. A peer is never sprayed
+    by two threads at once, at most ``max_peers`` peers run concurrently,
+    and every packet is inside the request's bounded budget.
+
+    ``pm`` is duck-typed (spray_requests/claim_spray/punch_hit/
+    spray_finished) so tests drive it with a fake and no import cycle
+    between client_path and client_punch exists.
+    """
+
+    def __init__(self, pm, my_privkey_b64, my_pubkey_b64, peer_pubkey_fn,
+                 *, puncher_factory=None, poll=0.5, log=None):
+        super().__init__(daemon=True, name="shr-spray")
+        self._pm = pm
+        self._priv = my_privkey_b64
+        self._pub = my_pubkey_b64
+        self._peer_pub = peer_pubkey_fn
+        self._factory = puncher_factory or Puncher
+        self._poll = poll
+        self._log = log or logger
+        self._stop = threading.Event()
+        self._active = set()
+        self._lock = threading.Lock()
+        self.stats = {"sprays": 0, "hits": 0, "exhausted": 0}
+
+    def stop(self):
+        self._stop.set()
+
+    def run(self):
+        while not self._stop.wait(self._poll):
+            try:
+                self._pump()
+            except Exception:                      # never kill the thread
+                self._log.exception("spray pump failed")
+
+    def _pump(self):
+        requests = self._pm.spray_requests()
+        if not requests:
+            return
+        max_peers = getattr(self._pm, "spray", None) or {}
+        cap = max_peers.get("max_peers", 8) if isinstance(max_peers, dict) else 8
+        with self._lock:
+            free = max(0, cap - len(self._active))
+        for name in list(requests)[:free]:
+            req = self._pm.claim_spray(name)      # due -> running
+            if req is None:
+                continue
+            peer_pub = self._peer_pub(name)
+            if not peer_pub:
+                self._pm.spray_finished(name, 0)
+                continue
+            with self._lock:
+                if name in self._active or len(self._active) >= cap:
+                    self._pm.spray_finished(name, 0)
+                    continue
+                self._active.add(name)
+            t = threading.Thread(target=self._spray_peer, args=(name, req,
+                                     peer_pub), daemon=True,
+                                 name="shr-spray-%s" % name)
+            t.start()
+
+    def _spray_peer(self, name, req, peer_pub):
+        hit = None
+        sent = 0
+        puncher = None
+        try:
+            budget = int(req["budget"])
+            rate = float(req.get("rate") or SPRAY_RATE_PPS)
+            puncher = self._factory(self._priv, self._pub, peer_pub,
+                                    req["host"], budget=budget, rate=rate)
+            with self._lock:
+                self.stats["sprays"] += 1
+            deadline = time.monotonic() + budget / rate + 2.0
+            queue = list(req["ports"])
+            while not self._stop.is_set() and time.monotonic() < deadline:
+                if queue:
+                    chunk, queue = queue[:16], queue[16:]
+                    sent += puncher.spray(chunk)
+                puncher.listen_once(timeout=0.2)
+                if puncher.hits:
+                    hit = max(puncher.hits)      # newest confirmed source
+                    break
+            if hit and self._pm.punch_hit(name, "%s:%d" % hit):
+                with self._lock:
+                    self.stats["hits"] += 1
+                self._log.info("spray %s: punched through %s:%d after %d "
+                               "probes", name, hit[0], hit[1], sent)
+                return
+            self._pm.spray_finished(name, sent)
+            with self._lock:
+                self.stats["exhausted"] += 1
+        except Exception:
+            self._log.exception("spray for %s failed", name)
+            try:
+                self._pm.spray_finished(name, sent)
+            except Exception:
+                pass
+        finally:
+            if puncher is not None:
+                puncher.close()
+            with self._lock:
+                self._active.discard(name)

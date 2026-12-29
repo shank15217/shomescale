@@ -178,6 +178,37 @@ def candidate_ports(observed, *, space=SPRAY_PORT_SPACE, budget, rng_seed,
     rng = random.Random(rng_seed)
     return [port] + rng.sample(population, count - 1)
 
+
+#: D8b defaults for the operator-facing ``port_spray`` feature block.
+SPRAY_DEFAULT_BUDGET = 128
+SPRAY_DEFAULT_RATE = 10.0
+#: Hard clamps: the ladder-owned spray config is BOUNDED no matter what the
+#: features.json says (AC2 — a typo cannot turn the node into a port scanner).
+SPRAY_RATE_MIN, SPRAY_RATE_MAX = 0.5, 20.0
+SPRAY_PEERS_MIN, SPRAY_PEERS_MAX = 1, 16
+
+
+def spray_config(raw):
+    """Clamp a ``port_spray`` feature block to bounded values, or None.
+
+    Accepts the raw features dict; returns None unless the block is present
+    AND ``enabled`` is true. Everything else is a bound, not a preference:
+    budget is hard-capped at :data:`SPRAY_PACKET_CAP`, pacing at
+    :data:`SPRAY_RATE_MAX` packets/s, and concurrency at
+    :data:`SPRAY_PEERS_MAX` peers.
+    """
+    if not isinstance(raw, dict) or not raw.get("enabled"):
+        return None
+    try:
+        budget = int(raw.get("budget", SPRAY_DEFAULT_BUDGET))
+        rate = float(raw.get("rate_pps", SPRAY_DEFAULT_RATE))
+        peers = int(raw.get("max_peers", 8))
+    except (TypeError, ValueError):
+        budget, rate, peers = SPRAY_DEFAULT_BUDGET, SPRAY_DEFAULT_RATE, 8
+    return {"budget": max(1, min(budget, SPRAY_PACKET_CAP)),
+            "rate": max(SPRAY_RATE_MIN, min(rate, SPRAY_RATE_MAX)),
+            "max_peers": max(SPRAY_PEERS_MIN, min(peers, SPRAY_PEERS_MAX))}
+
 # ---------------------------------------------------------------------------
 # Ladder states (R1 D1). Values are the state names themselves: they are
 # what ``report_path`` and ``shomescale diag`` show, and what the QA
@@ -330,8 +361,18 @@ class _PeerTrack:
         self.last_evidence = {"tier": self.state, "assumed": self.assumed}
         self.last_transition = None
         self.transitions = []
+        # D8b spray state (pure bookkeeping; the sender lives in
+        # client_punch). None | "due" | "running" | "done"; punch_endpoint
+        # is the PONG-confirmed endpoint the DIRECT_WAN aim retargets to.
+        # It is ONLY an aim — a handshake on it is still the sole promotion
+        # evidence, so a spray can never fake a direct claim.
+        self.spray_state = None
+        self.punch_endpoint = None
+        self.spray_packets = None
 
     def endpoint(self):
+        if self.aim == DIRECT_WAN and self.punch_endpoint:
+            return self.punch_endpoint
         return self.ctx.get(self.aim) if self.aim in self.ladder else None
 
 
@@ -367,7 +408,7 @@ class PathManager:
                  wall=time.time, probe_interval=PROBE_INTERVAL,
                  demote_after=DEMOTE_AFTER, promote_hold=PROMOTE_HOLD,
                  handshake_max_age=HANDSHAKE_MAX_AGE, cooldown=COOLDOWN,
-                 cooldown_cap=COOLDOWN_CAP):
+                 cooldown_cap=COOLDOWN_CAP, spray=None):
         self.iface = interface
         self.runner = runner or default_runner
         self.clock = clock
@@ -378,6 +419,18 @@ class PathManager:
         self.handshake_max_age = handshake_max_age
         self.cooldown0 = cooldown
         self.cooldown_cap = cooldown_cap
+        # D8b: bounded birthday-spray config (spray_config() output) or None.
+        # None = feature off => the ladder behaves exactly as pre-D8b. An
+        # already-clamped config (has "budget") is taken as-is; anything
+        # else goes through spray_config() so the bounds are enforced once,
+        # at the single point the ladder reads them.
+        if spray is None or spray is False:
+            self.spray = None
+        elif isinstance(spray, dict) and "enabled" not in spray \
+                and "budget" in spray:
+            self.spray = spray          # already clamped by spray_config()
+        else:
+            self.spray = spray_config(spray)
         self._tracks = {}
         self._last_tick = None
 
@@ -483,6 +536,12 @@ class PathManager:
             worse = _rung_below(ladder, tr.aim)
             tr.aim = worse if worse else ladder[-1]
             tr.was_upward = False
+        if tr.aim != DIRECT_WAN or DIRECT_WAN not in ladder:
+            # D8b: a punch override belongs to exactly one DIRECT_WAN
+            # attempt; a ladder-shape change invalidates it immediately.
+            tr.punch_endpoint = None
+            if tr.aim != DIRECT_WAN:
+                tr.spray_state = None
         if tr.state not in ladder:
             worse = _rung_below(ladder, tr.state)
             frm = tr.state
@@ -579,6 +638,10 @@ class PathManager:
                 tr.cooldown = min(tr.cooldown * 2, self.cooldown_cap)
                 tr.aim = tr.state
                 tr.next_attempt = now + tr.cooldown
+                # D8b: the punch attempt collapsed — drop its aim override
+                # and let the NEXT promotion attempt re-spray fresh.
+                tr.punch_endpoint = None
+                tr.spray_state = None
                 out.append(self._retry_failed(tr, evidence))
                 return out
             worse = _rung_below(tr.ladder, tr.state)
@@ -586,6 +649,8 @@ class PathManager:
                 frm = tr.state
                 tr.state = tr.aim = worse
                 tr.next_attempt = now + tr.cooldown
+                tr.punch_endpoint = None
+                tr.spray_state = None
                 out.append(self._emit(tr, frm, worse, "demote", evidence))
                 logger.info("path %s: %s -> %s (%s)",
                             tr.ctx.get("name"), frm, worse, evidence)
@@ -595,6 +660,8 @@ class PathManager:
                 frm = tr.state
                 tr.state = BLOCKED
                 tr.next_attempt = now + tr.cooldown
+                tr.punch_endpoint = None
+                tr.spray_state = None
                 out.append(self._emit(tr, frm, BLOCKED, "exhausted", evidence))
                 logger.info("path %s: %s -> BLOCKED (%s)",
                             tr.ctx.get("name"), frm, evidence)
@@ -626,6 +693,15 @@ class PathManager:
                 tr.was_upward = True
                 tr.promote_clock = None    # hold accumulates only on new aim
                 tr.next_attempt = now + 3 * self.probe_interval
+                # D8b: the DIRECT_WAN attempt is exactly where a single
+                # aimed hole-punch misses under a varying mapping — mark it
+                # spray-due. The sender (client_punch.SprayRunner) claims
+                # the request, bounds its own budget, and reports back
+                # through punch_hit()/spray_finished(); the ladder only ever
+                # promotes on WireGuard handshake evidence.
+                if above == DIRECT_WAN and self.spray and \
+                        tr.ctx.get("observed_candidates"):
+                    tr.spray_state = "due"
                 logger.info("path %s: promotion attempt %s -> %s "
                             "(cooldown %ds)", tr.ctx.get("name"), tr.state,
                             above, int(tr.cooldown))
@@ -671,6 +747,87 @@ class PathManager:
                 out[tr.ctx.get("name")] = list(cands)
         return out
 
+    # ------------------------------------------------------------ D8b spray
+    def _spray_request(self, tr):
+        """Build the bounded spray request for one peer, or None."""
+        cands = tr.ctx.get("observed_candidates") or []
+        host = None
+        ports = []
+        for ep in cands:
+            try:
+                h, _, p = str(ep).rpartition(":")
+                port = int(p)
+            except ValueError:
+                continue
+            if not h:
+                continue
+            host = host or h
+            if h == host and port not in ports:
+                ports.append(port)
+        if host is None or not ports or not self.spray:
+            return None
+        return {"host": host, "ports": ports[:self.spray["budget"]],
+                "budget": min(len(ports), self.spray["budget"]),
+                "rate": self.spray["rate"]}
+
+    def _by_name(self, peer_name):
+        for tr in self._tracks.values():
+            if tr.ctx.get("name") == peer_name:
+                return tr
+        return None
+
+    def spray_requests(self):
+        """{peer_name: request} for peers whose DIRECT_WAN attempt wants a
+        spray. Pure read — nothing is consumed until :meth:`claim_spray`."""
+        out = {}
+        for tr in self._tracks.values():
+            if tr.spray_state != "due" or not self.spray:
+                continue
+            req = self._spray_request(tr)
+            if req is not None:
+                out[tr.ctx.get("name")] = req
+        return out
+
+    def claim_spray(self, peer_name):
+        """due -> running; returns the request or None (nothing claimable)."""
+        tr = self._by_name(peer_name)
+        if tr is None or tr.spray_state != "due" or not self.spray:
+            return None
+        req = self._spray_request(tr)
+        if req is None:
+            return None
+        tr.spray_state = "running"
+        return req
+
+    def punch_hit(self, peer_name, endpoint):
+        """Sender reports an authenticated PONG from ``endpoint``.
+
+        The only effect is an AIM override of the in-flight DIRECT_WAN
+        attempt (plus snapshot/diag visibility). Promotion still happens in
+        _probe() solely on WireGuard handshake + hold evidence, so a punch
+        hit against a peer that can never answer (e.g. a misclassified
+        symmetric NAT) leaves the pair on its relay rung — a spray can never
+        fake a direct claim.
+        """
+        tr = self._by_name(peer_name)
+        if (tr is None or tr.spray_state != "running"
+                or tr.aim != DIRECT_WAN or not endpoint
+                or ":" not in str(endpoint)):
+            return False
+        tr.punch_endpoint = str(endpoint)
+        tr.spray_state = "done"
+        return True
+
+    def spray_finished(self, peer_name, packets=None):
+        """Sender reports exhaustion without a hit: close the attempt so a
+        later promotion can spray again."""
+        tr = self._by_name(peer_name)
+        if tr is None or tr.spray_state != "running":
+            return False
+        tr.spray_state = "done"
+        tr.spray_packets = packets
+        return True
+
     def state_snapshot(self):
         """Per-peer tier + evidence for report_path / ``shomescale diag``.
 
@@ -692,6 +849,10 @@ class PathManager:
                 "evidence": dict(tr.last_evidence),
                 "last_transition": tr.last_transition,
                 "netcheck": None,   # S4c fills (mapping_varies_by_dest, ...)
+                "spray": (None if self.spray is None else
+                          {"state": tr.spray_state,
+                           "punch_endpoint": tr.punch_endpoint,
+                           "packets": tr.spray_packets}),
             }
         return snap
 
