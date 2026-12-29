@@ -134,6 +134,14 @@ class Lab:
             ns = fm.NS_N1 if key == "n1" else fm.NS_N2
             fm.ns_exec(ns, "sysctl", "-w", "net.ipv4.ip_forward=1")
             fm.ns_exec(ns, "sysctl", "-w", "net.ipv4.conf.all.rp_filter=0")
+            # the local route over the whole public surface makes peer-NAT
+            # SOURCES martian: without accept_local the kernel silently
+            # drops ingress punches before the model's raw socket ever sees
+            # them (egress, with a private source, is unaffected — exactly
+            # the egress-counted-but-nothing-lands signature).
+            fm.ns_exec(ns, "sysctl", "-w", "net.ipv4.conf.all.accept_local=1")
+            fm.ns_exec(ns, "sysctl", "-w",
+                       "net.ipv4.conf.%s.accept_local=1" % ("d13%st" % key))
             fm.ns_exec(ns, "ip", "addr", "add", fm.PUB[key] + "/24",
                        "dev", "d13%st" % key)
             fm.ns_exec(ns, "ip", "addr", "add", fm.INFRA[key] + "/24",
