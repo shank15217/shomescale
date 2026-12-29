@@ -45,9 +45,14 @@ PEER_ONLY = ("hello", "get_peers", "get_keys", "report_path", "logout",
 # R5.1: sshcert/get_krl are likewise peer-gated with extra payload/context
 # needs (CA + policy + signed sshcert message), so they join the denial
 # sweeps + enumeration only.
+# R6.2c: relayb_challenge is peer-gated (wg-keyproof envelope) and needs a
+# payload beyond a bare uuid (int vni + 64-hex pubs), and the relayless
+# harness answers relayb_disabled, so it rides the denial sweeps + gate
+# enumeration but NOT the bare-payload positive control.
 PEER_GATED = PEER_ONLY + ("rotate", "lock_aum_publish", "lock_aum_since",
                           "nodekey_sig_publish", "get_ca", "get_policy",
-                          "ca_issue", "sshcert", "get_krl")
+                          "ca_issue", "sshcert", "get_krl",
+                          "relayb_challenge")
 ADMIN_ONLY = ("rotate_keys", "reload_acls", "get_status", "revoke", "unrevoke",
               "approve_route", "revoke_route", "list_routes",
               # S2b (R1 D10): route-selection policy pair, same routes:admin
