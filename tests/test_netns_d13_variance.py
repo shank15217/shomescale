@@ -252,9 +252,13 @@ class Lab:
                 ("c", fm.NS_C, fm.MESH["c"]),
                 ("s", fm.NS_S, fm.MESH["s"])):
             priv, pub = client_wireguard.generate_keys()
+            # wireguard-tools >= 20250521 will not fopen key files (AppArmor
+            # profile denies it): feed the key via bash process substitution,
+            # exactly like the S4b/S2 L2 harnesses do.
             fm.ns_exec(ns, "ip", "link", "add", "wg0", "type", "wireguard")
-            fm.ns_exec(ns, "wg", "set", "wg0", "private-key", priv,
-                       "listen-port", str(fm.WG_PORT))
+            fm.ns_exec(ns, "bash", "-c",
+                       "wg set wg0 private-key <(echo %s) listen-port %d"
+                       % (priv, fm.WG_PORT))
             fm.ns_exec(ns, "ip", "addr", "add", mesh + "/32", "dev", "wg0")
             fm.ns_exec(ns, "ip", "link", "set", "wg0", "up")
             keys[side] = (priv, pub)
@@ -274,7 +278,8 @@ class Lab:
 
     def runner(self, ns):
         def run(argv):
-            return fm.ns_exec(ns, *argv, check=False)
+            r = fm.ns_exec(ns, *argv, check=False)
+            return r.returncode, r.stdout
         return run
 
     @staticmethod
@@ -337,7 +342,7 @@ def run_attempt(lab, spray_on, idx):
                                         "rate_pps": 20.0}
                                  if spray_on else None)
     payload = {"name": "a", "pubkey": pub_s, "nat_type": "eim",
-               "peer_relay": None}
+               "endpoint": fm.RELAY_EP, "peer_relay": None}
     # bring-up tier is the relay; the DIRECT_WAN rung only appears once the
     # relay path is proven (same sequencing as the daemon's observe->sync)
     def ctx(with_wan):
@@ -386,12 +391,20 @@ def run_attempt(lab, spray_on, idx):
     t_ping = 0.0
     window = WINDOW_ON if spray_on else WINDOW_OFF
     deadline = time.monotonic() + window
+    # the harness drives wg exactly like the daemon's _apply_peers: the
+    # endpoint follows PathManager's AIM (without this the pair never even
+    # attempts the WAN rung and off-arm "successes" are relay artifacts)
+    last_aim = fm.RELAY_EP
     try:
         while time.monotonic() < deadline:
             s = pm.state_snapshot().get("a", {})
             if s.get("state") == client_path.DIRECT_WAN:
                 outcome = "direct_ipv4"
                 break
+            ep = s.get("aim_endpoint")
+            if ep and ep != last_aim:
+                lab.wg_set_endpoint(fm.NS_C, pub_s, ep)
+                last_aim = ep
             for name, req in pm.spray_requests().items():
                 budget_seen = max(budget_seen, req["budget"],
                                   len(req["ports"]))
@@ -417,13 +430,18 @@ def run_attempt(lab, spray_on, idx):
                 if js.get("sent") is not None:
                     sent_seen += js["sent"]
                 if js.get("hit"):
-                    ep = "%s:%d" % (js["hit"][0], js["hit"][1])
-                    hits.append(ep)
-                    if ep.rsplit(":", 1)[0] == host_s:
-                        pm.punch_hit("a", ep)
-                        lab.wg_set_endpoint(fm.NS_C, pub_s, ep)
+                    ep_hit = "%s:%d" % (js["hit"][0], js["hit"][1])
+                    hits.append(ep_hit)
+                    if ep_hit.rsplit(":", 1)[0] == host_s:
+                        pm.punch_hit("a", ep_hit)
+                        lab.wg_set_endpoint(fm.NS_C, pub_s, ep_hit)
+                        last_aim = ep_hit
                     else:
-                        lab.wg_set_endpoint(fm.NS_S, pub_c, ep)
+                        lab.wg_set_endpoint(fm.NS_S, pub_c, ep_hit)
+                elif not helpers:
+                    # every helper of this round finished without a hit:
+                    # close the attempt so a later promotion can re-spray
+                    pm.spray_finished("a", sent_seen)
             if time.monotonic() - t_ping > 0.7:
                 fm.ns_exec(fm.NS_C, "ping", "-c", "1", "-W", "0.5",
                            fm.MESH["s"], check=False)
@@ -509,6 +527,7 @@ def test_ac4_symmetric_pair_stays_relay(lab):
                                         "rate_pps": 20.0})
     pm.sync(pm.peer_contexts([{"name": "a", "pubkey": pub_s,
                                "nat_type": "symmetric",
+                               "endpoint": fm.RELAY_EP,
                                "observed_endpoint": "10.248.0.12:40001"}],
                              my_nat="symmetric"))
     pm.take_transitions()
