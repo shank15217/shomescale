@@ -214,8 +214,14 @@ class TestIssuance:
         # create_default_context default for PARTIAL_CHAIN: without them
         # OpenSSL skips the 'Missing Authority Key Identifier' check and
         # this test stays GREEN on an AKI-less CA (RED-when-reverted).
-        cli.verify_flags |= (_ssl.VERIFY_X509_PARTIAL_CHAIN
-                             | _ssl.VERIFY_X509_STRICT)
+        # getattr: VERIFY_X509_PARTIAL_CHAIN appears on Python 3.10+ only
+        # (py3.9 lacks the attribute) — on 3.9 this leg degrades to the
+        # plain-verify handshake; the AKI regression is still pinned by
+        # the 3.10–3.13 legs and test_leaf_and_ca_carry_matching_aki.
+        _strict = 0
+        for _f in ("VERIFY_X509_PARTIAL_CHAIN", "VERIFY_X509_STRICT"):
+            _strict |= getattr(_ssl, _f, 0)
+        cli.verify_flags |= _strict
         # Threaded server: wrap_socket on a plain socketpair in one thread
         # deadlocks (blocking handshake needs the peer to answer).
         acc = socket.socket()
