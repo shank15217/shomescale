@@ -11,6 +11,7 @@ Schema (all keys optional, unknown keys are kept and passed through)::
 
     {"route_manager": false, "subnet_routing": false, "nat_traversal": false,
      "relay": false, "ha_epochs": false,
+     "port_mapping": {"enabled": false, "upnp": false, "gateway": null},
      "exit": {"enabled": false, "allow_peers": [], "kill_switch": true,
               "require_ipv6_route": true}}
 """
@@ -28,6 +29,15 @@ DEFAULT_FEATURES = {
     "nat_traversal": False,
     "relay": False,
     "ha_epochs": False,
+    # S4c (R1 D7): router port mapping for the WireGuard listen port.
+    # OFF by default on purpose — enabling NAT-PMP/UPnP on the router
+    # "can allow in and forward all traffic". upnp is a second gate
+    # inside an already-enabled port_mapping block.
+    "port_mapping": {
+        "enabled": False,
+        "upnp": False,
+        "gateway": None,       # explicit "host[:port]"; None = default GW
+    },
     "exit": {
         "enabled": False,
         "allow_peers": [],
@@ -87,6 +97,14 @@ def effective_feature_set(features, safe_mode=False):
         value = effective[key]
         if key == "exit":
             parts.append("exit=%s" % ("on" if exit_cfg.get("enabled") else "off"))
+        elif key == "port_mapping":
+            # comma-safe flattening (S4c): the string is a comma-separated
+            # contract; the nested dict must never reach the %r branch.
+            pm = value or {}
+            parts.append("port_mapping=%s" %
+                         ("on" if pm.get("enabled") else "off"))
+            parts.append("port_mapping_upnp=%s" %
+                         ("on" if pm.get("upnp") else "off"))
         elif isinstance(value, bool):
             parts.append("%s=%s" % (key, "on" if value else "off"))
         else:

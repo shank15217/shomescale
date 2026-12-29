@@ -33,10 +33,71 @@ ALLOWLIST = {
     "test_netns_s2.py": "bind() appears inside a quoted python -c script "
         "string executed INSIDE an isolated netns testbed (never a host "
         "listener); added on network-train stage D merge of S2",
+    "test_serve.py": "R2.8 Serve: ONE deliberate wildcard-address listen "
+        "in test_check_backend_refuses_wildcard_listener — it EXISTS to "
+        "assert check_backend REFUSES wildcard backends; the ephemeral "
+        "listener is closed in the same test (fixture-scoped, no daemon)",
+    "test_serve_integration.py": "R2.8 L2: ONE deliberate wildcard listen "
+        "in test_add_refuses_wildcard_backend (same pattern as test_serve: "
+        "exists ONLY to assert the CLI refuses wildcard backends; closed "
+        "in the same test). All other binds here are 127.0.0.1/8 loopback "
+        "aliases standing in for tailnet IPs.",
+    "client_settings_ui.py": "P4 device-local settings UI: binds ONLY "
+        "127.0.0.1 plus the reserved Quad100 stub address while client_stub "
+        "has it placed /32 on loopback (bind_addresses() hard-filters every "
+        "other host; 100.64.0.100 is CGNAT device-local, never a routable "
+        "listener); landed on feat/quad100-stub-t_d5c2e80d",
+    "test_dns_wire_conformance.py": "G4 client-source enforcement probes: "
+        "bind((probe_ip, 0)) tests whether a candidate SOURCE address "
+        "exists on this host (ephemeral port, outbound conformance probes), "
+        "and send_udp(bind=...) sends the out-of-allow-list source that the "
+        "DNSServer must DROP — no listener is created on a non-loopback "
+        "address; landed with the P1 merge onto the network train",
+    "client_path.py": "bind('0.0.0.0', 51821) appears inside the _SPLICE "
+        "quoted python script executed by the QA-H lab harness via "
+        "'ip netns exec qah-mid' (mid-router UDP splice, S4b ladder tests); "
+        "never a host listener; added by S4b E2 (t_81f436ac)",
+    "test_netns_s4b_ladder.py": "bind() appears inside quoted python splice "
+        "scripts executed INSIDE the qah-* netns testbed (never a host "
+        "listener); added by S4b E2 (t_81f436ac), same pattern as "
+        "test_netns_s2.py",
+    "shomescale_portmap.py": "ephemeral UDP CLIENT sockets (bind port 0, "
+        "sendto-based, never listen()): PCP/NAT-PMP exchange with the "
+        "default gateway and SSDP M-SEARCH discovery; S4c t_1cbfe699",
+    "shomescale_netcheck.py": "bind((\"::\", 0)) is the IPv6-support PROBE "
+        "socket — ephemeral, closed immediately, never a listener; "
+        "S4c t_1cbfe699",
+    "test_netns_s4c_portmap.py": "PCP responder binds 0.0.0.0:5351 INSIDE "
+        "the isolated s4c_gw network namespace and is torn down with it "
+        "(never a host listener); same pattern as test_netns_s2.py; "
+        "S4c t_1cbfe699",
+    "shomescale_relay.py": "S5a relay dataplane (t_8cf58e0d): bind() takes "
+        "operator host:port — default is loopback (tests), deployment "
+        "binds the relay's routable address (one relay per IP, no load "
+        "balancer, per R1 D3); same operator-listener class as server.py",
+    "relay_a.py": "S5-0 ADR bench harness (t_429aca04, docs/adr-relay-"
+        "dataplane.md): developer-run A/B underlay benches; bind 0.0.0.0 "
+        "to measure cross-host relay options on the lab network. Not a "
+        "shipped code path (experiments/); added on S5a F1 t_2220767b",
+    "relay_b.py": "S5-0 ADR bench harness (t_429aca04): see relay_a.py",
+    "shim_b.py": "S5-0 ADR bench harness (t_429aca04): see relay_a.py",
+    "dbg_a4.py": "S5-0 ADR bench debug script (t_429aca04): see relay_a.py",
+    "dbg_a5.py": "S5-0 ADR bench debug script (t_429aca04): see relay_a.py",
 }
 
 LOOPBACK_TOKENS = ("127.0.0.1", "localhost", "LOOPBACK", "::1")
-BIND_RE = re.compile(r"\.bind\(")
+# Socket binds take an address TUPLE, a path STRING, or sit on an
+# obviously-socket receiver. Method calls named bind() that are not
+# sockets (e.g. R2.2 DeviceEngine.bind identity records) must not
+# false-positive on this gate; the gate's subject is host listeners.
+BIND_RE = re.compile(
+    r"\.bind\(\s*[\(\"']"
+    r"|\b(?:sock|socket|srv|server|listener|self\.srv|self\.server|"
+    r"self\.listener)\b\s*\.bind\(",
+    re.IGNORECASE)
+# Belt-and-braces: DeviceEngine bind records bind an IDENTITY RECORD
+# (R2.2 device key -> key), never a socket.
+SOCKET_EXCLUDE_RE = re.compile(r"devices\.bind\(|\.bind\(device_id")
 
 
 def _violations():
@@ -61,6 +122,10 @@ def _violations():
             for lineno, line in enumerate(text.splitlines(), 1):
                 if not BIND_RE.search(line):
                     continue
+                if SOCKET_EXCLUDE_RE.search(line):
+                    continue
+                if line.lstrip().startswith("#"):
+                    continue  # comment-only line: no live bind can hide here
                 if any(tok in line for tok in LOOPBACK_TOKENS):
                     continue
                 if "connect_ex" in line or "connect(" in line:

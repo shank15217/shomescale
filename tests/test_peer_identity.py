@@ -181,7 +181,10 @@ class TestPeerIsolation:
         """Static proof: the daemon's peer-list request carries identity."""
         import inspect
         import client_daemon
-        src = inspect.getsource(client_daemon.run)
+        # R2.1 wrapped run() to scope the TLS transport policy; the daemon
+        # loop itself (with the identity-bound get_peers call) now lives in
+        # _run_daemon. Invariant under test is unchanged.
+        src = inspect.getsource(client_daemon._run_daemon)
         idx = src.index('"get_peers"')
         window = src[idx - 200: idx + 400]
         assert "peer_auth" in window, \

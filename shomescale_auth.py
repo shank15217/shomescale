@@ -53,6 +53,7 @@ Security properties
       admins.json stores salted-strength random secrets as SHA-256 only.
 """
 
+import logging
 import base64
 import hashlib
 import hmac
@@ -76,8 +77,19 @@ SCOPE_KEYS_ROTATE = "keys:rotate"
 SCOPE_ACLS_RELOAD = "acls:reload"
 SCOPE_KEYS_REVOKE = "keys:revoke"
 SCOPE_ROUTES_ADMIN = "routes:admin"
+# R2.4 enrollment administration: auth keys, device approval, tag minting.
+SCOPE_ENROLL_MANAGE = "enroll:manage"
+# P2/P3 DNS policy plane: resolver policy, answers, query audit.
+SCOPE_DNS_ADMIN = "dns:admin"
+# P5: manage /api/v1 credentials (API keys, OAuth clients, webhooks) over
+# the admin-hmac channel. Deliberately NOT part of the API's own scope
+# vocabulary (devices|dns|policy|logs|metrics : read|write) — the admin
+# channel is the BOOTSTRAP authority that exists before any API token
+# does, so the first API key can be minted without a chicken-and-egg.
+SCOPE_API_ADMIN = "api:admin"
 ALL_SCOPES = (SCOPE_STATUS_READ, SCOPE_KEYS_ROTATE, SCOPE_ACLS_RELOAD,
-              SCOPE_KEYS_REVOKE, SCOPE_ROUTES_ADMIN)
+              SCOPE_KEYS_REVOKE, SCOPE_ROUTES_ADMIN, SCOPE_ENROLL_MANAGE,
+              SCOPE_DNS_ADMIN, SCOPE_API_ADMIN)
 
 # Action -> required admin scope. Anything here REQUIRES an authenticated
 # scoped admin credential.
@@ -90,11 +102,68 @@ ADMIN_ACTIONS = {
     "approve_route": SCOPE_ROUTES_ADMIN,
     "revoke_route": SCOPE_ROUTES_ADMIN,
     "list_routes": SCOPE_ROUTES_ADMIN,
+    # S2b (R1 D10): tailnet-wide route-selection policy (stored, explicit).
+    "get_route_policy": SCOPE_ROUTES_ADMIN,
+    "set_route_policy": SCOPE_ROUTES_ADMIN,
+    # R2.4 enrollment plane (auth keys + device approval). Kept in ONE
+    # scope: minting an enrollment credential and approving its devices
+    # are the same authority (tagOwners further gates WHAT a key may
+    # carry, independent of WHO may mint).
+    "keys_create": SCOPE_ENROLL_MANAGE,
+    "keys_list": SCOPE_ENROLL_MANAGE,
+    "keys_revoke": SCOPE_ENROLL_MANAGE,
+    "approve": SCOPE_ENROLL_MANAGE,
+    "unapprove": SCOPE_ENROLL_MANAGE,
+    "pending_list": SCOPE_ENROLL_MANAGE,
+    "set_approval": SCOPE_ENROLL_MANAGE,
+    # R2.5 key lifecycle: both are key-management operations, so they
+    # ride the keys:rotate scope (least privilege: an admin that can
+    # rotate keys wholesale can certainly nudge one device's expiry).
+    "extend_key": SCOPE_KEYS_ROTATE,
+    "set_expiry": SCOPE_KEYS_ROTATE,
+    # R5.1: SSH cert revocation is a key-revocation-class config change.
+    "ssh_revoke": SCOPE_KEYS_REVOKE,
+    # P2/P3 DNS policy plane (resolver policy, answers, query audit).
+    "get_dns_policy": SCOPE_DNS_ADMIN,
+    "set_dns_policy": SCOPE_DNS_ADMIN,
+    "get_dns_audit": SCOPE_DNS_ADMIN,
+    # P5 /api/v1 credential management (bootstrap authority; see
+    # SCOPE_API_ADMIN). Handlers live in server._dispatch_admin_api.
+    "api_token_create": SCOPE_API_ADMIN,
+    "api_token_list": SCOPE_API_ADMIN,
+    "api_token_revoke": SCOPE_API_ADMIN,
+    "oauth_client_create": SCOPE_API_ADMIN,
+    "oauth_client_list": SCOPE_API_ADMIN,
+    "oauth_client_revoke": SCOPE_API_ADMIN,
+    "webhook_add": SCOPE_API_ADMIN,
+    "webhook_list": SCOPE_API_ADMIN,
+    "webhook_remove": SCOPE_API_ADMIN,
 }
 
 # Actions that REQUIRES an authenticated peer identity.
-PEER_ACTIONS = frozenset({"hello", "get_peers", "get_keys",
-                          "report_path"})
+# `logout` (R2.4): an ephemeral node removes itself immediately (S6);
+# a persistent node is merely marked offline.
+PEER_ACTIONS = frozenset({"hello", "get_peers", "get_keys", "rotate",
+                          "report_path", "logout", "set_device_prefs",
+                          # R2.6 tailnet lock (opaque relay carrier):
+                          # any authenticated peer may publish/replicate
+                          # AUMs and node-key signatures; validation is
+                          # done exclusively by NODES, never here.
+                          "lock_aum_publish", "lock_aum_since",
+                          "nodekey_sig_publish",
+                          # R2.8 Serve: ca_issue/get_ca drive per-node TLS
+                          # material, get_policy feeds the edge ACL
+                          # re-check. R5.1 SSH: sshcert mints a short-lived
+                          # user cert (device-key signature inside the peer
+                          # envelope); get_krl is a least-privilege
+                          # public-material read like get_ca.
+                          "ca_issue", "get_ca", "get_policy",
+                          "sshcert", "get_krl",
+                          # S5a AC5: control-plane relay map distribution —
+                          # get_relay_map hands out the DERPMap-shaped relay
+                          # map, report_home_region stores the node's home
+                          # region for redistribution in get_peers.
+                          "get_relay_map", "report_home_region"})
 
 
 # Window during which a peer's PREVIOUS key may still authenticate, solely
@@ -461,14 +530,36 @@ def check_enroll_token(provided):
 # ---------------------------------------------------------------------------
 
 def authed_request(host, port, req, peer=None, admin=None,
-                   enroll_token=None, timeout=10, connect=None):
+                   enroll_token=None, timeout=10, connect=None,
+                   proof_fields=None, server_fingerprint=None,
+                   insecure_plaintext=False, tls=None):
     """Send `req`, transparently completing the auth challenge if asked.
 
     peer:  {"uuid": str, "privkey": b64}   (from client config.json)
     admin: {"admin_id": str, "secret": str}
+    proof_fields: extra top-level fields for the SECOND (post-challenge)
+        message — carries the v2 rotate payload (new_node_pub, device_sig…)
+        so it rides on the authenticated connection. May be a callable
+        taking the challenge's server_nonce (the v2 rotate signature is
+        bound to it, so the fields can only be built once known).
+
+    Transport (R2.1 TLS + pinned server identity):
+      tls=True  -> TLS 1.3, ALPN shomescale/2; server_fingerprint is the
+                   sha256 cert pin (hard reject on mismatch), None is
+                   trust-on-first-use (warned loudly).
+      insecure_plaintext=True -> explicit, loudly-logged plaintext
+                   (one-release migration hatch only).
+      tls=None + server_fingerprint -> TLS with that pin.
+      tls=None + no pin -> legacy plaintext WITHOUT warning: reserved for
+                   embedded test harnesses that drive handle_client over a
+                   local socket. PRODUCTION callers must pass tls=True or
+                   insecure_plaintext=True — never rely on the auto mode.
+    The auth-v1 challenge/response runs INSIDE the transport (defence in
+    depth). A custom `connect()` callable overrides everything.
     Returns the final response dict.
     """
     import socket as _socket
+    import shomescale_transport
 
     req = dict(req)
     auth = None
@@ -487,7 +578,23 @@ def authed_request(host, port, req, peer=None, admin=None,
 
     if connect is not None:
         sock = connect()
+    elif tls or (tls is None and server_fingerprint):
+        sock, _fp = shomescale_transport.connect(
+            host, port, timeout=timeout, pin=server_fingerprint)
+    elif insecure_plaintext:
+        _plog = logging.getLogger("shomescale-auth")
+        _plog.error(
+            "!! INSECURE PLAINTEXT admin/peer request to %s:%d "
+            "(insecure_plaintext explicitly set). DEPRECATED hatch.",
+            host, port)
+        sock = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
+        sock.settimeout(timeout)
+        sock.connect((host, port))
     else:
+        # Legacy embedded-harness path (tests speak plaintext to
+        # handle_client directly). Production code paths in client.py /
+        # client_daemon.py / server CLI always pass tls=True or an
+        # explicit pin, so a real node never lands here silently.
         sock = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
         sock.settimeout(timeout)
         sock.connect((host, port))
@@ -508,7 +615,13 @@ def authed_request(host, port, req, peer=None, admin=None,
                                 "server issued a challenge we cannot answer")
             auth["server_nonce"] = server_nonce
             auth["proof"] = proof
-            send_json(sock, req)
+            msg2 = req
+            if proof_fields:
+                fields = (proof_fields(server_nonce)
+                          if callable(proof_fields) else proof_fields)
+                msg2 = dict(req)
+                msg2.update(fields)
+            send_json(sock, msg2)
             resp = recv_json(sock)
         return resp
     finally:

@@ -1,0 +1,15 @@
+#!/bin/sh
+# P9 core contract: revert the resolver adapter FIRST, before any file is
+# removed, so the host never runs with resolv.conf pointing at a dnsmasq we
+# just deleted. clean_dns()/adapter rollback is preserve-rule aware and
+# idempotent: a foreign dnsmasq or a third-party resolv.conf is left
+# untouched (byte-identical), and we never signal foreign PIDs.
+if [ -x /usr/bin/shomescale ]; then
+    /usr/bin/shomescale uninstall-dns || echo "shomescale: uninstall-dns failed (continuing removal)" >&2
+fi
+# Best effort: stop the service before its binary disappears.
+if [ -d /run/systemd/system ]; then
+    systemctl --no-reload stop shomescaled.service || true
+    systemctl --no-reload stop shomescale-online.service || true
+fi
+exit 0

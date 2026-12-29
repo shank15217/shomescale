@@ -1,0 +1,1 @@
+{"version": 3, "grants": [{"src": ["*"], "dst": ["*"], "ip": ["tcp:22"]}], "ssh": [{"action": "accept", "src": ["tag:dev"], "dst": ["homehost"], "users": ["root", "autogroup:nonroot"], "maxTTL": "30m"}]}

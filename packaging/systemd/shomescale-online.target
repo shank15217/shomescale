@@ -1,0 +1,7 @@
+[Unit]
+Description=shomescale mesh online
+# Passive target (network-online.target pattern): pull it from services that
+# require mesh reachability (Wants=/After=shomescale-online.target). The
+# target reaches only after shomescale-online.service (i.e. `shomescale
+# wait`) has completed successfully.
+Wants=shomescale-online.service

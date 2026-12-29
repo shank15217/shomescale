@@ -1,0 +1,11 @@
+Package: shomescale
+Version: 0.1.0
+Section: net
+Priority: optional
+Architecture: all
+Depends: wireguard-tools, python3 (>= 3.9), iproute2
+Recommends: dnsmasq, tpm2-tools, openssl
+Maintainer: shank15217 <noreply@example.com>
+Description: shomescale mesh VPN client daemon
+ Self-hosted WireGuard mesh: directory-server client with DNS policy,
+ crash-proof state, systemd service and `shomescale-online.target`.

@@ -27,20 +27,68 @@ import shomescale_auth as auth
 import server as server_mod
 from tests.test_auth import ServerHarness, fake_generate_keypair
 
-PEER_ONLY = ("hello", "get_peers", "get_keys", "report_path")
+PEER_ONLY = ("hello", "get_peers", "get_keys", "report_path", "logout",
+             "set_device_prefs",
+             # S5a AC5 (t_8cf58e0d): control-plane relay map distribution;
+             # both ride the wg-keyproof peer gate (auth.PEER_ACTIONS).
+             "get_relay_map", "report_home_region")
+# R2.2: `rotate` is peer-gated but needs a signed payload beyond a bare
+# uuid, so it rides the DENIAL sweeps (all of them) and the gate
+# enumeration, while the bare-payload positive control keeps PEER_ONLY.
+# R2.6 lock relay actions are peer-gated like `rotate` (they carry a
+# payload beyond a bare uuid, and the relayless harness store answers
+# not_supported), so they ride the denial sweeps + gate enumeration but
+# NOT the bare-payload positive control.
+# R2.8: get_ca/get_policy/ca_issue are likewise peer-gated with extra
+# payload needs (CA/auth context), so they join the denial sweeps +
+# enumeration only.
+# R5.1: sshcert/get_krl are likewise peer-gated with extra payload/context
+# needs (CA + policy + signed sshcert message), so they join the denial
+# sweeps + enumeration only.
+PEER_GATED = PEER_ONLY + ("rotate", "lock_aum_publish", "lock_aum_since",
+                          "nodekey_sig_publish", "get_ca", "get_policy",
+                          "ca_issue", "sshcert", "get_krl")
 ADMIN_ONLY = ("rotate_keys", "reload_acls", "get_status", "revoke", "unrevoke",
-              "approve_route", "revoke_route", "list_routes")
-ALL_PRIVILEGED = PEER_ONLY + ADMIN_ONLY
+              "approve_route", "revoke_route", "list_routes",
+              # S2b (R1 D10): route-selection policy pair, same routes:admin
+              # gate as the other route-admin actions (auth.py ADMIN_ACTIONS).
+              "get_route_policy", "set_route_policy",
+              # R2.4 enrollment plane (all gated by enroll:manage)
+              "keys_create", "keys_list", "keys_revoke",
+              "approve", "unapprove", "pending_list", "set_approval",
+              # R2.5 lifecycle admin actions (both gated keys:rotate)
+              "extend_key", "set_expiry",
+              # R5.1 SSH cert revocation (gated keys:revoke)
+              "ssh_revoke",
+              # P2/P3 DNS policy plane (admin-gated)
+              "get_dns_policy", "set_dns_policy", "get_dns_audit",
+              # P5 (/api/v1 credential plane): nine ADMIN_ACTIONS gated on
+              # api:admin in shomescale_auth.ADMIN_ACTIONS. Declared here so
+              # the enumeration pin stays exact and every denial sweep
+              # below covers them too.
+              "api_token_create", "api_token_list", "api_token_revoke",
+              "oauth_client_create", "oauth_client_list",
+              "oauth_client_revoke",
+              "webhook_add", "webhook_list", "webhook_remove")
+ALL_PRIVILEGED = PEER_GATED + ADMIN_ONLY
 
 
 def _extra(action, uuid):
     """Minimal extra fields each action needs to reach its real logic."""
     if action == "hello":
         return {"port": 51820}
-    if action == "get_keys":
+    if action in ("get_keys", "rotate"):
         return {"uuid": uuid}
-    if action in ("revoke", "unrevoke"):
+    if action in ("revoke", "unrevoke", "extend_key", "set_expiry"):
         return {"peer": "someone"}
+    if action == "set_device_prefs":
+        return {"prefs": {"accept_dns": True}}
+    if action == "get_dns_audit":
+        return {"limit": 5}
+    if action == "report_home_region":
+        # S5a: 900 exists and is selectable in the default relay map the
+        # base installs (see setUp).
+        return {"region_id": 900}
     return {}
 
 
@@ -56,6 +104,12 @@ class SweepTestBase(unittest.TestCase):
         os.environ.pop(auth.ENROLL_TOKEN_ENV, None)
         self.srv = ServerHarness()
         self.addCleanup(self.srv.stop)
+        # S5a AC5: the relay-map peer actions need a map on the control
+        # plane for their positive controls (negative sweeps never reach
+        # dispatch anyway).
+        import shomescale_relaymap as relaymap
+        server_mod.set_relay_map(relaymap.default_relay_map())
+        self.addCleanup(server_mod.set_relay_map, None)
         # Full-scope admin: positive control only.
         self.ops_id, self.ops_secret = self.srv.admins.create(
             "ops", list(auth.ALL_SCOPES))
@@ -68,11 +122,12 @@ class SweepTestBase(unittest.TestCase):
 
 class TestActionEnumeration(SweepTestBase):
     def test_every_privileged_action_has_exactly_one_gate(self):
-        """PEER_ACTIONS ∪ ADMIN_ACTIONS covers exactly the 8 gated actions.
+        """PEER_ACTIONS ∪ ADMIN_ACTIONS covers exactly the gated actions.
 
         register is the ONLY unauthenticated action (bootstrap trust
         anchor, optional enroll token). Any new action must be added to
-        one of the two gates or this fails.
+        one of the two gates or this fails. (9 actions since R2.2 added
+        the peer-gated `rotate`.)
         """
         gated = set(auth.PEER_ACTIONS) | set(auth.ADMIN_ACTIONS)
         self.assertEqual(gated, set(ALL_PRIVILEGED))
@@ -85,10 +140,13 @@ class TestActionEnumeration(SweepTestBase):
         self.assertEqual(auth.ADMIN_ACTIONS["rotate_keys"], auth.SCOPE_KEYS_ROTATE)
         self.assertEqual(auth.ADMIN_ACTIONS["reload_acls"], auth.SCOPE_ACLS_RELOAD)
         self.assertEqual(auth.ADMIN_ACTIONS["get_status"], auth.SCOPE_STATUS_READ)
+        # R2.5 lifecycle actions ride the keys:rotate scope.
+        self.assertEqual(auth.ADMIN_ACTIONS["extend_key"], auth.SCOPE_KEYS_ROTATE)
+        self.assertEqual(auth.ADMIN_ACTIONS["set_expiry"], auth.SCOPE_KEYS_ROTATE)
 
 
 class TestAnonymousSweep(SweepTestBase):
-    def test_all_eight_actions_denied_anonymously(self):
+    def test_all_privileged_actions_denied_anonymously(self):
         for action in ALL_PRIVILEGED:
             resp = self.srv.raw({"action": action,
                                  **_extra(action, self.alice_uid)})
@@ -136,7 +194,7 @@ class TestWrongScopeAdminSweep(SweepTestBase):
 
     def test_admin_credential_denied_every_peer_action(self):
         """An admin-hmac credential (any scope) must not satisfy peer gates."""
-        for action in PEER_ONLY:
+        for action in PEER_GATED:
             for ident in ((self.viewer_id, self.viewer_secret),
                           (self.ops_id, self.ops_secret)):
                 resp = self.srv.admin({"action": action,
@@ -152,7 +210,9 @@ class TestWrongScopeAdminSweep(SweepTestBase):
         for action, extra in (("get_status", {}), ("rotate_keys", {}),
                               ("reload_acls", {}),
                               ("revoke", {"peer": "ghost"}),
-                              ("unrevoke", {"peer": "ghost"})):
+                              ("unrevoke", {"peer": "ghost"}),
+                              ("get_dns_policy", {}),
+                              ("get_dns_audit", {"limit": 5})):
             resp = self.srv.admin({"action": action, **extra},
                                   self.ops_id, self.ops_secret)
             # revoke/unrevoke of an unknown peer legitimately error as

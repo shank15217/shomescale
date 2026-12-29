@@ -4,8 +4,9 @@ Tests the local mesh feature: when two WireGuard nodes share a LAN subnet,
 they should connect directly via local endpoints instead of going through
 the directory server's observed (potentially NAT'd) endpoint.
 
-This mirrors Tailscale's policy: Direct > Peer Relay > DERP.
-In shomescale: same-subnet local_endpoint > public endpoint.
+Same-subnet local_endpoint feeds the DIRECT_LAN rung of the five-state
+connection ladder implemented in client_path.py (see its module
+docstring for the full tier model and the DERP-relay-first bring-up).
 """
 
 import sys

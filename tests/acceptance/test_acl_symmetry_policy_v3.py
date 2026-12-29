@@ -229,10 +229,10 @@ def test_acl02_anonymous_empty(tmp_store_dir):
 # ---------------------------------------------------------------- ACL-03
 
 @pytest.mark.acceptance(id="ACL-03")
-@pytest.mark.xfail(strict=True, reason=(
-    "ACL-03 (%s + no v3 compiler): deny-by-default violated by is_allowed "
-    "no-match True; v3 compiler must exist and never emit the verb 'deny' "
-    "— matrix 3.2 R2 §3.6/§8.1; gates R2.3" % MAIN_DEFECT))
+# FLIPPED (R2.3 t_4f29e7d0): shomescale_policy_v3.compile_policy landed on
+# this branch — deny-by-default is enforced by the v3 engine and the 'deny'
+# verb is rejected at validation (grants are allow-only, design §8.1).
+# Matrix 3.2 R2 §3.6/§8.1.
 def test_acl03_deny_by_default_and_no_deny_verb(tmp_store_dir):
     # (a) deny-by-default on the live engine
     engine = _engine(tmp_store_dir, "narrow")
@@ -249,11 +249,9 @@ def test_acl03_deny_by_default_and_no_deny_verb(tmp_store_dir):
 # ---------------------------------------------------------------- ACL-04
 
 @pytest.mark.acceptance(id="ACL-04")
-@pytest.mark.xfail(strict=True, reason=(
-    "ACL-04 migration equivalence (%s): no policy-v3 compiler exists; "
-    "legacy isolate-JSON vs compiled grants must yield byte-identical "
-    "per-node peer sets on F4 — matrix 3.2 R2 §8.4; R2.3 t_4f29e7d0 "
-    "MERGE GATE (matrix §5)" % MAIN_DEFECT))
+# FLIPPED (R2.3 t_4f29e7d0 MERGE GATE): policy-v3 compiler exists; legacy
+# isolate-JSON vs compiled v3 (compat 'acls' mirror and migrated grants)
+# yield byte-identical per-node peer sets on F4. Matrix 3.2 R2 §8.4.
 def test_acl04_migration_equivalence_byte_identical(tmp_store_dir):
     compile_policy = load_v3_compiler()
     legacy_path, _legacy = f_store.legacy_acl_mirror(str(tmp_store_dir))
@@ -276,11 +274,11 @@ def test_acl04_migration_equivalence_byte_identical(tmp_store_dir):
 # ---------------------------------------------------------------- ACL-05
 
 @pytest.mark.acceptance(id="ACL-05")
-@pytest.mark.xfail(strict=True, reason=(
-    "ACL-05 (%s): no v3 compiler/validation; failing `tests` block must "
-    "reject the whole file, keep prior policy serving, and emit "
-    "policy_rejected audit event naming the failing path — matrix 3.2 "
-    "R2 §3.6/§8.3; gates R2.3" % MAIN_DEFECT))
+# FLIPPED (R2.3 t_4f29e7d0): a failing `tests` block rejects the whole file
+# with the failing path named, compile_policy is pure so the serving engine
+# is untouched, and PeersStore now carries get_audit_events() for the
+# policy_rejected event (upgraded to the R2.7 hash chain; event names fixed).
+# Matrix 3.2 R2 §3.6/§8.3.
 def test_acl05_tests_assertion_rejection_keeps_prior_policy(tmp_store_dir):
     compile_policy = load_v3_compiler()
     good = {"version": 3, "groups": {"g1": ["pi-cluster01-wg"]},
@@ -316,10 +314,9 @@ def test_acl05_tests_assertion_rejection_keeps_prior_policy(tmp_store_dir):
 # ---------------------------------------------------------------- ACL-06
 
 @pytest.mark.acceptance(id="ACL-06")
-@pytest.mark.xfail(strict=True, reason=(
-    "ACL-06 (%s): no v3 referential validation; grant referencing a tag "
-    "absent from tagOwners must reject-on-save; groups cannot nest — "
-    "matrix 3.2 R2 §3.5/§3.6; gates R2.3" % MAIN_DEFECT))
+# FLIPPED (R2.3 t_4f29e7d0): referential validation rejects grants whose tag
+# is absent from tagOwners and groups that reference other groups (flat, S9).
+# Matrix 3.2 R2 §3.5/§3.6.
 def test_acl06_tagowners_referential_and_flat_groups(tmp_store_dir):
     compile_policy = load_v3_compiler()
 
@@ -341,10 +338,10 @@ def test_acl06_tagowners_referential_and_flat_groups(tmp_store_dir):
 # ------------------------------------------------------- ACL-07 (compile)
 
 @pytest.mark.acceptance(id="ACL-07")
-@pytest.mark.xfail(strict=True, reason=(
-    "ACL-07 compile (%s): no v3 compiler; tcp:22 grant must compile into "
-    "per-node netmap filters [{proto,dst_cidr,port_from,port_to}] — matrix "
-    "3.2 R2 §6.3; gates R2.3/S2 router-side ACL" % MAIN_DEFECT))
+# FLIPPED (R2.3 t_4f29e7d0): tcp:22 grants compile into per-node netmap
+# filters [{proto,dst_cidr,port_from,port_to}] via engine.netmap_filters().
+# The wire row below stays strict-xfail (needs S2 router-side enforcement
+# of compiled filters, tracked with matrix 3.2 R2 §6.3).
 def test_acl07_port_proto_compiles_to_netmap_filters(tmp_store_dir):
     compile_policy = load_v3_compiler()
     doc = {"version": 3, "groups": {"hosts": ["pi-cluster*"]},

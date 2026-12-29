@@ -133,16 +133,20 @@ class TestKeyPersistence:
             assert gen == old_gen
 
     def test_keystore_file_valid_json(self, tmp_path):
+        # R2.2: public key material lives in pubkeys.json; the legacy
+        # keystore.json bulk escrow is migrated away and deleted.
+        from shomescale_rotation import PUBKEYS_FILE
         with unittest.mock.patch("shomescale_rotation.generate_keypair", mock_generate_keypair):
             engine = KeyEngine(str(tmp_path))
             engine.create_keypair("peer-1")
 
-            with open(tmp_path / "keystore.json") as f:
+            with open(tmp_path / PUBKEYS_FILE) as f:
                 data = json.load(f)
 
             assert "peer-1" in data
             assert data["peer-1"]["key_generation"] == 1
             assert data["peer-1"].get("revoked") is False
+            assert "privkey" not in data["peer-1"]
 
 
 class TestRevocation:

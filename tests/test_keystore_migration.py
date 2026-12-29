@@ -38,8 +38,12 @@ def test_backfill_stores_pubkey_only(tmp_path):
     peers, uid = _legacy_peers_file(tmp_path)
     store = PeersStore(str(peers))
     entry = store.keys.keystore[uid]
-    assert entry["privkey"] is None, \
-        "F2 regression: pubkey must not occupy the privkey slot"
+    # R2.2: the server holds NO private slot at all for these peers
+    # (the F2 bug — pubkey squatting in the privkey slot — is closed by
+    # removing the slot entirely).
+    assert "privkey" not in entry, \
+        "F2/R2.2 regression: server must not carry a privkey slot"
+    assert store.keys.escrow.get(uid) is None
     assert entry["pubkey"] == json.loads(peers.read_text())[uid]["pubkey"]
     assert entry.get("needs_rotation") is True
     assert entry["key_generation"] == 1

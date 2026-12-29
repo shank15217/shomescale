@@ -1,0 +1,13 @@
+[Unit]
+Description=Wait until the shomescale mesh is online
+Wants=shomescaled.service
+After=shomescaled.service
+Before=shomescale-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/shomescale wait --timeout 300
+
+[Install]
+WantedBy=multi-user.target

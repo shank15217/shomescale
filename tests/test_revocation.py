@@ -88,6 +88,9 @@ class TestRevocationPersistence:
         register(store, "mallory")
         store.revoke_peer("mallory")
 
+        # Reload models a process restart: the old writer releases its
+        # S6b lease before the fresh store instance takes over.
+        store.release_writer_lease()
         store2 = PeersStore(str(tmp_path / "peers.json"))
         assert store2.is_revoked("mallory") is True
         status = store2.get_status()
@@ -164,7 +167,13 @@ class TestUnrevoke:
         ok, resp = store.unrevoke_peer("mallory")
         assert ok is True
         assert store.is_revoked(mallory) is False
-        assert store.get_peer_keys(mallory) is not None
+        # R2.2: revocation DELETES the quarantined private key for good
+        # (a revoked node's identity must never remain restorable from
+        # server disk). Unrevoking restores control-plane access — the
+        # registered PUBLIC key still authenticates possession proofs —
+        # but key handout never resumes: recovering a lost local key is
+        # re-enrollment or a client-driven rotation.
+        assert store.get_peer_keys(mallory) is None
         ok, resp = store.hello("mallory", "1.2.3.4:51820")
         assert ok is True
         assert "mallory" in {p["name"] for p in store.get_peers(source_name="alice")}
@@ -308,7 +317,8 @@ class TestRevokeTeardownE2E:
                 json.dump({"name": "victim", "privkey": "SECRETKEY"}, f)
             with open(wg, "w") as f:
                 f.write("[Interface]\nPrivateKey = SECRETKEY\n")
-            with unittest.mock.patch.object(client_daemon, "is_up", return_value=True), \
+            with unittest.mock.patch.object(client_daemon, "is_configured",
+                                            return_value=True), \
                  unittest.mock.patch.object(client_daemon, "wg_down") as m_down, \
                  unittest.mock.patch.object(client_daemon, "clean_dns"):
                 client_daemon.handle_revocation(cfg, wg_conf_file=wg)
@@ -337,7 +347,8 @@ class TestClientTeardown:
         config_file.write_text(json.dumps({"name": "m", "privkey": "SECRETKEY"}))
         wg_conf.write_text("[Interface]\nPrivateKey = SECRETKEY\n")
 
-        with unittest.mock.patch.object(client_daemon, "is_up", return_value=True), \
+        with unittest.mock.patch.object(client_daemon, "is_configured",
+                                        return_value=True), \
              unittest.mock.patch.object(client_daemon, "wg_down") as m_down, \
              unittest.mock.patch.object(client_daemon, "clean_dns"):
             client_daemon.handle_revocation(str(config_file), wg_conf_file=str(wg_conf))
@@ -388,7 +399,8 @@ class TestUnrevokeManualOnlyContract:
                   "internal_ip": "100.64.0.9", "listen_port": 51820}
         config_file = tmp_path / "config.json"
         config_file.write_text(json.dumps(config))
-        with unittest.mock.patch.object(client_daemon, "is_up", return_value=False), \
+        with unittest.mock.patch.object(client_daemon, "is_configured",
+                                        return_value=False), \
              unittest.mock.patch.object(client_daemon, "clean_dns"):
             client_daemon.handle_revocation(str(config_file))
         saved = json.loads(config_file.read_text())

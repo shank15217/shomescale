@@ -112,10 +112,15 @@ def json_payloads():
     """
     payloads = {
         "json-depth-bomb-100k": "[" * 100000 + "]" * 100000,
-        # Byte-identical to json.dumps(_nest(1000)) but built iteratively:
-        # recursive encoding of 1000 nesting levels exhausts sys.recursionlimit
+        # Byte-identical to json.dumps(_nest(1000)) ("["*d + '"leaf"' +
+        # "]"*d) but built iteratively without the C encoder: recursive
+        # encoding of 1000 nesting levels exhausts sys.recursionlimit
         # (1000) on Python <3.12, where the JSON encoder counts each level
-        # against it (3.12+ has a separate 5000-level C recursion budget).
+        # against it (3.12+ has a separate 5000-level C recursion budget),
+        # and the corpus must stay deterministic and hash-lockable across
+        # interpreter versions. This also fixes the F5 corpus gate drift on
+        # recent CPython 3.11.x patch releases (C recursion guard rejected
+        # json.dumps; failed F5 on every branch, S4b E2 t_81f436ac).
         # Do NOT switch back to json.dumps — it breaks the 3.9-3.11 CI legs.
         "json-depth-bomb-1k-list": "[" * 1000 + '"leaf"' + "]" * 1000,
         "json-key-huge": json.dumps({"k" * 100000: 1}),
@@ -138,6 +143,17 @@ def json_payloads():
         "proto-type-unknown": json.dumps({"v": 1, "type": "\0"*4}),
     }
     return list(payloads.items())
+
+
+def _nest(depth):
+    """Kept for provenance: the 1k depth vector is now built as a literal
+    string (recursion-safe on Python < 3.12). Do not json.dumps() the
+    result — the encoder overflows the stack at this depth."""
+    out = "leaf"
+    for _ in range(depth):
+        out = [out]
+    return out
+
 
 
 def manifest_lines():

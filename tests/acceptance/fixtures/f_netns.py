@@ -9,8 +9,11 @@ Partitioning = `nft` drop rules on the FORWARD hook inside qah-mid only.
 Never run this tier on the Pi fleet or the Hetzner host (matrix section 4).
 """
 
+import fcntl
+import os
 import shutil
 import subprocess
+import time
 
 CLIENT = "qah-client"
 MID = "qah-mid"
@@ -19,6 +22,63 @@ CLIENT_IP = "10.240.0.1"
 GW_C = "10.240.0.2"
 SRV_IP = "10.240.1.2"
 GW_S = "10.240.1.1"
+
+#: Host-wide mutex for the fixed-name F1 testbed (t_8fc6c2f7 / QA D-1).
+#: qah-* names, the :51821 splice port and the marker-based splice sweep
+#: are all host-global singletons: a second pytest run building the
+#: testbed concurrently calls cleanup() on the FIRST run's namespaces
+#: mid-row — the pair's relay path vanishes under a partition and NAT-04
+#: fails "no relay fallback" deterministically. flock is auto-released on
+#: process death, so a crashed run cannot wedge the host.
+TESTBED_LOCK_PATH = os.environ.get("SHOMESCALE_QAH_LOCK",
+                                   "/tmp/shomescale-qah-testbed.lock")
+TESTBED_LOCK_TIMEOUT = float(os.environ.get("SHOMESCALE_QAH_LOCK_TIMEOUT",
+                                            "1800"))
+_lock_fd = None
+_lock_depth = 0
+
+
+def acquire_testbed_lock(timeout=None):
+    """Take (or join, re-entrant within this process) the F1 host lock."""
+    global _lock_fd, _lock_depth
+    _lock_depth += 1
+    if _lock_fd is not None:
+        return
+    timeout = TESTBED_LOCK_TIMEOUT if timeout is None else timeout
+    fd = os.open(TESTBED_LOCK_PATH, os.O_CREAT | os.O_RDWR, 0o644)
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            break
+        except OSError:
+            if time.monotonic() >= deadline:
+                os.close(fd)
+                _lock_depth -= 1
+                raise NetnsError(
+                    "F1 testbed busy: another pytest run holds %s for "
+                    "more than %.0fs (netns tier serialised per host, "
+                    "t_8fc6c2f7)" % (TESTBED_LOCK_PATH, timeout)) from None
+            time.sleep(1.0)
+    try:
+        os.ftruncate(fd, 0)
+        os.write(fd, ("holder pid %d\n" % os.getpid()).encode())
+    except OSError:
+        pass
+    _lock_fd = fd
+
+
+def release_testbed_lock():
+    """Drop one nesting level; unlock when the outermost holder leaves."""
+    global _lock_fd, _lock_depth
+    _lock_depth = max(0, _lock_depth - 1)
+    if _lock_depth == 0 and _lock_fd is not None:
+        try:
+            fcntl.flock(_lock_fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        os.close(_lock_fd)
+        _lock_fd = None
 
 
 class NetnsError(RuntimeError):
@@ -69,9 +129,13 @@ class NetnsTestbed:
 
     # -- lifecycle ---------------------------------------------------------
     def create(self):
+        # Host-wide serialisation (t_8fc6c2f7): the qah-* names, :51821
+        # and the splice sweep are host-global; two concurrent runners
+        # pre-clean each other's namespaces mid-row. Held until cleanup().
+        acquire_testbed_lock()
         # pre-clean leftovers from crashed runs (namespaces AND host-side
         # interface names before they move in)
-        self.cleanup()
+        self._teardown_namespaces()
         for ifname in ("qahc0", "qahm0", "qahm1", "qahs1"):
             subprocess.run(["ip", "link", "del", ifname], capture_output=True)
         for ns in (CLIENT, MID, SRV):
@@ -114,9 +178,13 @@ class NetnsTestbed:
                         "net.ipv4.ip_forward=1",
                         "net.ipv4.conf.all.rp_filter=0"], check=True)
 
-    def cleanup(self):
+    def _teardown_namespaces(self):
         for ns in (CLIENT, MID, SRV):
             subprocess.run(["ip", "netns", "del", ns], capture_output=True)
+
+    def cleanup(self):
+        self._teardown_namespaces()
+        release_testbed_lock()
 
     def __enter__(self):
         self.create()

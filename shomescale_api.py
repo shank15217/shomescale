@@ -1,0 +1,1651 @@
+"""shomescale /api/v1: scoped, authenticated, audited control-plane API (P5).
+
+One listener, two route groups (R4 decision): this module is the HTTP
+route group of the SAME R2.1 TLS listener — a connection that negotiates
+ALPN ``shomescale-api/1`` is served here; ``shomescale/2`` keeps the
+coordination protocol. There is deliberately no second TLS listener and
+no plaintext API path: the API is only ever reachable over the TLS gate
+(acceptance G4).
+
+Credential model (two types — enrollment/auth keys from R2.4 are a
+THIRD type owned by that card; do not merge them):
+  * API key      ``ssk_<keyid>_<secret>``  1-90 days, revocable, listed
+                 while valid, SHA-256 at rest, revocation effective
+                 immediately (single-process store, no cache).
+  * OAuth token  ``sat1.<b64 payload>.<b64 sig>`` — client-credentials
+                 grant, 1 h lifetime, Ed25519-signed by the R2.2
+                 coordinator signing key (self-contained: stateless
+                 verify; revoking the CLIENT stops new tokens at once,
+                 in-flight tokens age out within <=1 h — documented).
+
+Scopes: ``devices|dns|policy|logs|metrics : read|write`` plus the P6
+``devices:keys`` scope — WITHOUT it no device view carries ``pubkey``
+("peer pubkey out of the default payload", R4 §6 W5). The browser console
+session holds every scope EXCEPT ``devices:keys``; operator API keys can
+be issued with it when WireGuard key material is legitimately needed.
+Decision (P5): token/webhook MANAGEMENT rides the ``policy`` scope
+(credentials & integration config), webhook EVENT READ rides ``logs``.
+
+Audit: every authorized mutating request writes EXACTLY ONE record into
+the hash chain (shomescale_audit), enumerated from ROUTES — never a
+hand-written list (G8). Webhook delivery carries X-Shomescale-Signature
+(HMAC-SHA256 over "<ts>.<event-id>.<body>") and X-Shomescale-Event-Id.
+"""
+
+import base64
+import hashlib
+import hmac
+import ipaddress
+import json
+import logging
+import os
+import re
+import secrets
+import socket
+import threading
+import time
+import urllib.request
+from urllib.parse import parse_qs, urlsplit
+from typing import Callable, Dict, List, Optional, Tuple
+
+import shomescale_audit
+from shomescale_identity import (SERVER_IDENTITY_FILE, ServerSigningKey,
+                                 canonical_bytes)
+
+logger = logging.getLogger("shomescale-api")
+
+API_PREFIX = "/api/v1"
+TOKENS_FILE = "api_tokens.json"
+OAUTH_FILE = "oauth_clients.json"
+WEBHOOKS_FILE = "webhooks.json"
+DNSDOC_FILE = "dns.json"
+
+API_KEY_PREFIX = "ssk_"
+API_TOKEN_PREFIX = "sat1."
+TOKEN_SIGNATURE_TYPE = "apitoken"
+OAUTH_TOKEN_TTL = 3600          # 1 h (card-fixed)
+API_KEY_MIN_DAYS, API_KEY_MAX_DAYS = 1, 90
+
+RESOURCES = ("devices", "dns", "policy", "logs", "metrics")
+MODES = ("read", "write")
+# P6: privileged extra scope for WireGuard public-key material. Deliberately
+# NOT part of the resource x mode product so "read"/"write" listings can
+# never grow into it by accident.
+KEYS_SCOPE = "devices:keys"
+ALL_SCOPES = frozenset(f"{r}:{m}" for r in RESOURCES for m in MODES) | {
+    KEYS_SCOPE}
+
+MAX_HEADER_BYTES = 16 * 1024
+MAX_BODY_BYTES = 1 * 1024 * 1024
+
+# G4: the API route group exists ONLY behind the TLS gate.
+TLS_REQUIRED = (403, {"error": "tls_required",
+                      "msg": "the API is only served over the TLS listener "
+                             "(ALPN shomescale-api/1)"})
+
+
+# ---------------------------------------------------------------------------
+# Errors
+# ---------------------------------------------------------------------------
+
+class ApiError(Exception):
+    def __init__(self, status: int, body: dict):
+        self.status = status
+        self.body = body
+        super().__init__(json.dumps(body, sort_keys=True))
+
+
+def _unauthorized(reason: str, msg: str) -> "ApiError":
+    return ApiError(401, {"error": "unauthorized", "reason": reason,
+                          "msg": msg})
+
+
+def _forbidden_scope(scope: str) -> "ApiError":
+    # The missing scope MUST be named (acceptance L1).
+    return ApiError(403, {"error": "insufficient_scope",
+                          "required_scope": scope,
+                          "msg": f"token lacks required scope '{scope}'"})
+
+
+def valid_scopes(scopes) -> bool:
+    return bool(isinstance(scopes, list) and scopes
+                and all(s in ALL_SCOPES for s in scopes))
+
+
+# ---------------------------------------------------------------------------
+# Credential stores (SHA-256 at rest, atomic 0600 write-through)
+# ---------------------------------------------------------------------------
+
+def _hash_secret(secret: str) -> str:
+    return hashlib.sha256(secret.encode("utf-8")).hexdigest()
+
+
+class _JsonStore:
+    """Small locked JSON file store with atomic writes (0600)."""
+
+    def __init__(self, path: str):
+        self.path = path
+        self.lock = threading.Lock()
+        self.data: dict = {"items": []}
+        self._load()
+
+    def _load(self):
+        if os.path.exists(self.path):
+            try:
+                with open(self.path, "r", encoding="utf-8") as f:
+                    d = json.load(f)
+                if isinstance(d, dict) and isinstance(d.get("items"), list):
+                    self.data = d
+            except (OSError, ValueError):
+                logger.exception("credential store unreadable: %s", self.path)
+
+    def _save_unlocked(self):
+        tmp = self.path + ".tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(self.data, f, indent=2, sort_keys=True)
+            os.replace(tmp, self.path)
+            os.chmod(self.path, 0o600)
+        except OSError:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+
+    def _find_unlocked(self, item_id: str) -> Optional[dict]:
+        for it in self.data["items"]:
+            if it.get("id") == item_id:
+                return it
+        return None
+
+
+class ApiKeyStore(_JsonStore):
+    """Long-lived API keys (1-90 d). Revocation is immediate: the check
+    path is an in-process dict hit, so a revoke takes effect on the very
+    next request (<< 1 s acceptance)."""
+
+    def create(self, name: str, scopes: List[str], days: int) -> Tuple[dict, str]:
+        if not name or not isinstance(name, str):
+            raise ApiError(400, {"error": "bad_request",
+                                 "msg": "name is required"})
+        if not valid_scopes(scopes):
+            raise ApiError(400, {"error": "bad_request",
+                                 "msg": f"scopes must be a non-empty subset "
+                                        f"of {sorted(ALL_SCOPES)}"})
+        try:
+            days = int(days)
+        except (TypeError, ValueError):
+            raise ApiError(400, {"error": "bad_request",
+                                 "msg": "days must be an integer"}) from None
+        if not API_KEY_MIN_DAYS <= days <= API_KEY_MAX_DAYS:
+            raise ApiError(400, {"error": "bad_request",
+                                 "msg": f"days must be between "
+                                        f"{API_KEY_MIN_DAYS} and "
+                                        f"{API_KEY_MAX_DAYS}"})
+        key_id = "ak_" + secrets.token_hex(4)
+        secret = API_KEY_PREFIX + key_id + "_" + secrets.token_urlsafe(32)
+        now = time.time()
+        rec = {"id": key_id, "name": name, "scopes": sorted(scopes),
+               "created_at": round(now, 3),
+               "expires_at": round(now + days * 86400, 3),
+               "secret_hash": _hash_secret(secret),
+               "key_hint": secret[:12] + "…",
+               "revoked_at": None, "last_used_at": None}
+        with self.lock:
+            self.data["items"].append(rec)
+            self._save_unlocked()
+        return dict(rec), secret
+
+    def check(self, key_id: str, secret: str) -> dict:
+        """Return the live record or raise 401 naming the failure.
+
+        AT REST is sha256 of the FULL bearer token (what a stolen DB lets
+        an attacker replay is nothing — the check hashes exactly what the
+        wire carries, reconstructed from the fixed token grammar)."""
+        with self.lock:
+            rec = self._find_unlocked(key_id)
+        if rec is None:
+            raise _unauthorized("unknown_key", "API key id not found")
+        full_token = API_KEY_PREFIX + key_id + "_" + secret
+        if not hmac.compare_digest(_hash_secret(full_token),
+                                   str(rec.get("secret_hash", ""))):
+            raise _unauthorized("bad_key", "API key secret does not match")
+        if rec.get("revoked_at"):
+            raise _unauthorized("revoked_key", "API key has been revoked")
+        if time.time() >= float(rec.get("expires_at", 0)):
+            raise _unauthorized("expired_key", "API key has expired")
+        now = time.time()
+        if now - float(rec.get("last_used_at") or 0) > 30:
+            with self.lock:
+                rec["last_used_at"] = round(now, 3)
+                self._save_unlocked()
+        return dict(rec)
+
+    def parse_api_key(self, token: str) -> Tuple[str, str]:
+        # ssk_ak_<hex8>_<secret body>; id embedded to route lookups.
+        # (token_urlsafe may itself contain '_', so split with maxsplit.)
+        if not token.startswith(API_KEY_PREFIX):
+            raise _unauthorized("malformed_key", "bad API key format")
+        rest = token[len(API_KEY_PREFIX):]
+        parts = rest.split("_", 2)
+        if len(parts) != 3 or parts[0] != "ak" or not parts[1] or not parts[2]:
+            raise _unauthorized("malformed_key", "bad API key format")
+        return "ak_" + parts[1], parts[2]
+
+    def rotate(self, key_id: str, days: int) -> Tuple[dict, str]:
+        """In-place rotation: same id/name/scopes, fresh secret and
+        expiry window. The old secret dies with the save; 'revoke this
+        token id' kills the rotated key too (identity is the id)."""
+        with self.lock:
+            rec = self._find_unlocked(key_id)
+            if rec is None:
+                raise ApiError(404, {"error": "not_found",
+                                     "msg": "no such token"})
+            if rec.get("revoked_at"):
+                raise ApiError(409, {"error": "token_not_valid",
+                                     "msg": "revoked tokens cannot be "
+                                            "rotated"})
+            secret = (API_KEY_PREFIX + key_id + "_" +
+                      secrets.token_urlsafe(32))
+            now = time.time()
+            rec["secret_hash"] = _hash_secret(secret)
+            rec["key_hint"] = secret[:12] + "…"
+            rec["expires_at"] = round(now + int(days) * 86400, 3)
+            rec["last_used_at"] = None
+            self._save_unlocked()
+        return dict(rec), secret
+
+    def revoke(self, key_id: str) -> dict:
+        with self.lock:
+            rec = self._find_unlocked(key_id)
+            if rec is None:
+                raise ApiError(404, {"error": "not_found",
+                                     "msg": "no such token"})
+            if not rec.get("revoked_at"):
+                rec["revoked_at"] = round(time.time(), 3)
+                self._save_unlocked()
+        return dict(rec)
+
+    def list(self) -> List[dict]:
+        """Every token INCLUDING expired and revoked, with live status —
+        'listed while valid' + both failure modes visible (acceptance).
+        Never serializes secret_hash."""
+        now = time.time()
+        out = []
+        with self.lock:
+            for it in self.data["items"]:
+                r = {k: v for k, v in it.items() if k != "secret_hash"}
+                if r.get("revoked_at"):
+                    r["status"] = "revoked"
+                elif now >= float(r.get("expires_at", 0)):
+                    r["status"] = "expired"
+                else:
+                    r["status"] = "valid"
+                out.append(r)
+        out.sort(key=lambda r: r.get("created_at", 0))
+        return out
+
+
+class OAuthClientStore(_JsonStore):
+    """OAuth client credentials (client_id/secret) that mint 1 h tokens."""
+
+    def create(self, name: str, scopes: List[str]) -> Tuple[dict, str]:
+        if not name or not valid_scopes(scopes):
+            raise ApiError(400, {"error": "bad_request",
+                                 "msg": "name and a valid scopes[] are "
+                                        "required"})
+        client_id = "oc_" + secrets.token_hex(6)
+        secret = "ocs_" + secrets.token_urlsafe(32)
+        rec = {"id": client_id, "name": name, "scopes": sorted(scopes),
+               "created_at": round(time.time(), 3),
+               "secret_hash": _hash_secret(secret),
+               "revoked_at": None}
+        with self.lock:
+            self.data["items"].append(rec)
+            self._save_unlocked()
+        return dict(rec), secret
+
+    def verify(self, client_id: str, secret: str) -> dict:
+        with self.lock:
+            rec = self._find_unlocked(client_id)
+        if rec is None or rec.get("revoked_at"):
+            raise ApiError(401, {"error": "invalid_client",
+                                 "msg": "unknown or revoked client"})
+        if not hmac.compare_digest(_hash_secret(secret),
+                                   str(rec.get("secret_hash", ""))):
+            raise ApiError(401, {"error": "invalid_client",
+                                 "msg": "bad client secret"})
+        return dict(rec)
+
+    def revoke(self, client_id: str) -> dict:
+        with self.lock:
+            rec = self._find_unlocked(client_id)
+            if rec is None:
+                raise ApiError(404, {"error": "not_found",
+                                     "msg": "no such client"})
+            if not rec.get("revoked_at"):
+                rec["revoked_at"] = round(time.time(), 3)
+                self._save_unlocked()
+        return dict(rec)
+
+    def list(self) -> List[dict]:
+        with self.lock:
+            return [{k: v for k, v in it.items() if k != "secret_hash"}
+                    for it in self.data["items"]]
+
+
+class TokenEngine:
+    """Mint/verify self-contained OAuth access tokens (1 h, Ed25519 by
+    the R2.2 coordinator signing key over canonical_bytes('apitoken'))."""
+
+    def __init__(self, signer: ServerSigningKey):
+        self.signer = signer
+
+    def issue(self, client_id: str, scopes: List[str],
+              ttl: int = OAUTH_TOKEN_TTL) -> Tuple[str, int]:
+        payload = {"typ": "sat", "sub": client_id, "scopes": sorted(scopes),
+                   "iat": int(time.time()),
+                   "exp": int(time.time()) + ttl,
+                   "jti": secrets.token_hex(8)}
+        sig = self.signer.sign(TOKEN_SIGNATURE_TYPE, payload)
+        body = base64.urlsafe_b64encode(
+            canonical_bytes(TOKEN_SIGNATURE_TYPE,
+                            payload).split(b"|", 2)[-1]).decode().rstrip("=")
+        token = (API_TOKEN_PREFIX + body + "." +
+                 base64.urlsafe_b64encode(
+                     base64.b64decode(sig)).decode().rstrip("="))
+        return token, ttl
+
+    def verify(self, token: str) -> dict:
+        if not token.startswith(API_TOKEN_PREFIX):
+            raise _unauthorized("malformed_token", "bad access token format")
+        try:
+            body_b64, _, sig_b64 = token[len(API_TOKEN_PREFIX):].partition(".")
+            body = base64.urlsafe_b64decode(body_b64 + "=" * (-len(body_b64) % 4))
+            sig = base64.b64encode(base64.urlsafe_b64decode(
+                sig_b64 + "=" * (-len(sig_b64) % 4))).decode()
+            payload = json.loads(body.decode("utf-8"))
+        except Exception:
+            raise _unauthorized("malformed_token",
+                                "access token is not parseable") from None
+        if not isinstance(payload, dict) or payload.get("typ") != "sat":
+            raise _unauthorized("malformed_token", "bad token envelope")
+        if not self.signer.verify(TOKEN_SIGNATURE_TYPE, payload, sig):
+            raise _unauthorized("bad_token_signature",
+                                "access token signature is not valid")
+        if time.time() >= float(payload.get("exp", 0)):
+            raise _unauthorized("expired_token", "access token has expired")
+        scopes = payload.get("scopes")
+        if not valid_scopes(scopes):
+            raise _unauthorized("bad_token_scopes", "token scopes invalid")
+        return payload
+
+
+# ---------------------------------------------------------------------------
+# Webhooks: HMAC-SHA256 signed deliveries with stable event ids
+# ---------------------------------------------------------------------------
+
+SIGNATURE_HEADER = "X-Shomescale-Signature"
+EVENT_ID_HEADER = "X-Shomescale-Event-Id"
+TIMESTAMP_HEADER = "X-Shomescale-Timestamp"
+SIG_TOLERANCE = 300  # s, replay window for the timestamp component
+
+
+def sign_delivery(secret: str, ts: str, event_id: str, body: bytes) -> str:
+    return "v1=" + hmac.new(
+        secret.encode("utf-8"),
+        f"{ts}.".encode() + event_id.encode() + b"." + body,
+        hashlib.sha256).hexdigest()
+
+
+def verify_delivery(secret: str, headers: Dict[str, str], body: bytes,
+                    now: Optional[float] = None) -> bool:
+    """Consumer-side verification. A replayed body with a TAMPERED field
+    fails (signature covers the exact bytes); a fresh copy with a new
+    event id verifies (dedupe by id is the consumer's ReplayGuard)."""
+    sig = headers.get(SIGNATURE_HEADER) or headers.get(SIGNATURE_HEADER.lower())
+    eid = headers.get(EVENT_ID_HEADER) or headers.get(EVENT_ID_HEADER.lower())
+    ts = headers.get(TIMESTAMP_HEADER) or headers.get(TIMESTAMP_HEADER.lower())
+    if not (sig and eid and ts):
+        return False
+    try:
+        if abs((now or time.time()) - float(ts)) > SIG_TOLERANCE:
+            return False
+    except ValueError:
+        return False
+    if not sig.startswith("v1="):
+        return False
+    return hmac.compare_digest(sig[3:],
+                               sign_delivery(secret, ts, eid, body)[3:])
+
+
+class ReplayGuard:
+    """Reference consumer-side event-id dedupe (caps memory)."""
+
+    def __init__(self, max_seen: int = 10000):
+        self.seen: "set[str]" = set()
+        self.max_seen = max_seen
+
+    def accept(self, event_id: str) -> bool:
+        if event_id in self.seen:
+            return False
+        if len(self.seen) >= self.max_seen:
+            self.seen.clear()
+        self.seen.add(event_id)
+        return True
+
+
+def _event_matches(event_type: str, pattern: str) -> bool:
+    """Subscription patterns: exact, dotted-prefix ('device'), or glob
+    ('device.*' matches every event under 'device')."""
+    if pattern.endswith(".*"):
+        return event_type.startswith(pattern[:-1])
+    return event_type == pattern or event_type.startswith(pattern + ".")
+
+
+class WebhookStore(_JsonStore):
+    def __init__(self, path: str):
+        super().__init__(path)
+        # Plaintext delivery secrets exist only in this process-side copy
+        # (SHA-256 at rest; lost on restart — re-add the webhook to
+        # rotate, same rule as Stripe/Tailscale).
+        self.runtime_secrets: Dict[str, str] = {}
+
+    def add(self, url: str, events: List[str],
+            name: str = "") -> Tuple[dict, str]:
+        try:
+            parts = urlsplit(str(url))
+            _ = parts.port  # malformed port raises ValueError
+            if parts.scheme not in ("http", "https") or not parts.netloc:
+                raise ValueError("scheme")
+        except Exception:
+            raise ApiError(400, {"error": "bad_request",
+                                 "msg": "url must be an absolute http(s) URL"}) from None
+        if not isinstance(events, list) or not events \
+                or not all(isinstance(e, str) and e for e in events):
+            raise ApiError(400, {"error": "bad_request",
+                                 "msg": "events must be a non-empty list "
+                                        "of strings"})
+        hook_id = "wh_" + secrets.token_hex(4)
+        secret = "whsec_" + secrets.token_hex(24)
+        rec = {"id": hook_id, "name": name or url, "url": url,
+               "events": events, "secret_hash": _hash_secret(secret),
+               "created_at": round(time.time(), 3), "active": True,
+               "delivered": 0, "failed": 0}
+        with self.lock:
+            self.data["items"].append(rec)
+            self._save_unlocked()
+        return dict(rec), secret
+
+    def remove(self, hook_id: str) -> dict:
+        with self.lock:
+            rec = self._find_unlocked(hook_id)
+            if rec is None:
+                raise ApiError(404, {"error": "not_found",
+                                     "msg": "no such webhook"})
+            self.data["items"] = [i for i in self.data["items"]
+                                  if i.get("id") != hook_id]
+            self._save_unlocked()
+        return {"id": hook_id, "removed": True}
+
+    def list(self) -> List[dict]:
+        with self.lock:
+            return [{k: v for k, v in it.items() if k != "secret_hash"}
+                    for it in self.data["items"]]
+
+    def _secret_for(self, hook_id: str) -> Optional[str]:
+        return self.runtime_secrets.get(hook_id)
+
+    def note_secret(self, hook_id: str, secret: str):
+        self.runtime_secrets[hook_id] = secret
+
+    def bump(self, hook_id: str, ok: bool):
+        with self.lock:
+            rec = self._find_unlocked(hook_id)
+            if rec is not None:
+                rec["delivered" if ok else "failed"] = \
+                    int(rec.get("delivered" if ok else "failed", 0)) + 1
+                self._save_unlocked()
+
+
+class WebhookDispatcher:
+    """Background signer+poster. Every event gets ONE stable event id
+    shared by the audit record and every delivery header."""
+
+    def __init__(self, hooks: WebhookStore):
+        self.hooks = hooks
+        self._q: "list[tuple]" = []
+        self._wake = threading.Event()
+        self._stop = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+
+    def start(self):
+        if self._thread is None:
+            self._thread = threading.Thread(target=self._run, daemon=True,
+                                            name="shomescale-webhooks")
+            self._thread.start()
+
+    def stop(self):
+        self._stop.set()
+        self._wake.set()
+
+    def enqueue(self, event_id: str, event_type: str, data: dict):
+        self._q.append((event_id, event_type, data))
+        self._wake.set()
+
+    def _run(self):
+        while not self._stop.is_set():
+            self._wake.wait(timeout=1.0)
+            self._wake.clear()
+            while self._q:
+                eid, etype, data = self._q.pop(0)
+                try:
+                    self._deliver(eid, etype, data)
+                except Exception:      # never let one event kill the loop
+                    logger.exception("webhook delivery %s crashed", eid)
+
+    def _deliver(self, event_id: str, event_type: str, data: dict):
+        ts = str(int(time.time()))
+        body = json.dumps({"event_id": event_id, "type": event_type,
+                           "ts": ts, "data": data},
+                          sort_keys=True).encode("utf-8")
+        for hook in self.hooks.list():
+            if not hook.get("active", True):
+                continue
+            if not any(_event_matches(event_type, p)
+                       for p in hook.get("events", [])):
+                continue
+            secret = self.hooks._secret_for(hook["id"])
+            if not secret:
+                logger.warning("webhook %s has no runtime secret; skipped",
+                               hook["id"])
+                continue
+            ok = self._post(hook["url"], body, ts, event_id, secret)
+            self.hooks.bump(hook["id"], ok)
+
+    @staticmethod
+    def _post(url: str, body: bytes, ts: str, event_id: str,
+              secret: str) -> bool:
+        req = urllib.request.Request(  # noqa: S310 — fixed http(s)
+            url, data=body, method="POST",
+            headers={
+                "Content-Type": "application/json",
+                SIGNATURE_HEADER: sign_delivery(secret, ts, event_id, body),
+                EVENT_ID_HEADER: event_id,
+                TIMESTAMP_HEADER: ts,
+            })
+        try:
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                return 200 <= resp.status < 300
+        except Exception:
+            return False
+
+
+# ---------------------------------------------------------------------------
+# DNS document (nameservers / search paths / per-device preferences)
+# ---------------------------------------------------------------------------
+
+class DnsDocument(_JsonStore):
+    """The P5 dns.json view. When P2's dns.policy branch lands on the
+    train, the read side merges that document; the API SHAPE (nameservers
+    / search_paths / preferences) stays the contract."""
+
+    def __init__(self, path: str):
+        super().__init__(path)
+        self.data.setdefault("nameservers", [])
+        self.data.setdefault("search_paths", [])
+        self.data.setdefault("preferences", {})
+
+    def _copy_unlocked(self) -> dict:
+        # NOTE: _JsonStore.lock is NOT reentrant — anything called from a
+        # `with self.lock` block must use this, never get().
+        return json.loads(json.dumps(self.data))
+
+    def get(self) -> dict:
+        with self.lock:
+            return self._copy_unlocked()
+
+    def put_global(self, nameservers=None, search_paths=None):
+        with self.lock:
+            if nameservers is not None:
+                self.data["nameservers"] = _validated_ip_list(
+                    nameservers, "nameservers")
+            if search_paths is not None:
+                self.data["search_paths"] = _validated_search_paths(
+                    search_paths)
+            self._save_unlocked()
+            return self._copy_unlocked()
+
+    def put_prefs(self, device_id: str, prefs: dict):
+        if not isinstance(prefs, dict):
+            raise ApiError(400, {"error": "bad_request",
+                                 "msg": "preferences must be an object"})
+        clean = {"search_paths": _validated_search_paths(
+            prefs.get("search_paths", []))}
+        if prefs.get("nameservers") is not None:
+            clean["nameservers"] = _validated_ip_list(
+                prefs["nameservers"], "nameservers")
+        with self.lock:
+            self.data.setdefault("preferences", {})[device_id] = clean
+            self._save_unlocked()
+        return clean
+
+
+def _validated_ip_list(values, field: str) -> List[str]:
+    if not isinstance(values, list):
+        raise ApiError(400, {"error": "bad_request",
+                             "msg": f"{field} must be a list"})
+    out = []
+    for v in values:
+        try:
+            out.append(str(ipaddress.ip_address(str(v))))
+        except ValueError:
+            raise ApiError(400, {"error": "bad_request",
+                                 "msg": f"{field} entries must be IP "
+                                        f"addresses, got {v!r}"}) from None
+    return out
+
+
+def _validated_search_paths(values) -> List[str]:
+    if not isinstance(values, list):
+        raise ApiError(400, {"error": "bad_request",
+                             "msg": "search_paths must be a list"})
+    pat = re.compile(r"^[A-Za-z0-9._-]{1,253}$")
+    for v in values:
+        if not pat.match(str(v)):
+            raise ApiError(400, {"error": "bad_request",
+                                 "msg": f"invalid search path {v!r}"})
+    return [str(v) for v in values]
+
+
+# ---------------------------------------------------------------------------
+# HTTP micro-layer (stdlib; one request per connection, close after)
+# ---------------------------------------------------------------------------
+
+class Request:
+    def __init__(self, method, path, query, headers, body):
+        self.method = method
+        self.path = path
+        self.query = query
+        self.headers = headers
+        self.body = body
+
+    def json(self) -> dict:
+        if not self.body:
+            return {}
+        try:
+            d = json.loads(self.body.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            raise ApiError(400, {"error": "bad_json",
+                                 "msg": "request body is not valid JSON"}) from None
+        if not isinstance(d, dict):
+            raise ApiError(400, {"error": "bad_json",
+                                 "msg": "request body must be a JSON object"})
+        return d
+
+    def q(self, key: str, default=None):
+        vals = self.query.get(key)
+        return vals[0] if vals else default
+
+
+_STATUS_TEXT = {200: "OK", 201: "Created", 204: "No Content",
+                400: "Bad Request", 401: "Unauthorized", 403: "Forbidden",
+                404: "Not Found", 405: "Method Not Allowed",
+                409: "Conflict", 500: "Internal Server Error",
+                503: "Service Unavailable"}
+
+
+def read_request(conn: socket.socket) -> Optional[Request]:
+    """Parse one HTTP/1.1 request. Returns None on clean EOF (no request)."""
+    buf = b""
+    while b"\r\n\r\n" not in buf:
+        if len(buf) > MAX_HEADER_BYTES:
+            raise ApiError(400, {"error": "header_too_large"})
+        chunk = conn.recv(4096)
+        if not chunk:
+            return None
+        buf += chunk
+    head, _, rest = buf.partition(b"\r\n\r\n")
+    lines = head.decode("latin-1").split("\r\n")
+    parts = lines[0].split(" ")
+    if len(parts) != 3:
+        raise ApiError(400, {"error": "bad_request_line"})
+    method, target, _ver = parts
+    headers: Dict[str, str] = {}
+    for line in lines[1:]:
+        if not line:
+            continue
+        k, sep, v = line.partition(":")
+        if sep:
+            headers[k.strip().lower()] = v.strip()
+    body_len = int(headers.get("content-length", "0") or "0")
+    if body_len > MAX_BODY_BYTES:
+        raise ApiError(413, {"error": "body_too_large"})
+    if "transfer-encoding" in headers:
+        raise ApiError(411, {"error": "chunked_unsupported"})
+    body = rest
+    while len(body) < body_len:
+        chunk = conn.recv(min(65536, body_len - len(body)))
+        if not chunk:
+            raise ApiError(400, {"error": "truncated_body"})
+        body += chunk
+    path, _, qs = target.partition("?")
+    query: Dict[str, List[str]] = {}
+    if qs:
+        query = parse_qs(qs)
+    return Request(method.upper(), path, query, headers, body[:body_len])
+
+
+def send_response(conn: socket.socket, status: int, body: dict,
+                  extra_headers: Optional[dict] = None):
+    payload = b"" if status == 204 else json.dumps(
+        body, sort_keys=True).encode("utf-8")
+    headers = {
+        "Content-Type": "application/json",
+        "Content-Length": str(len(payload)),
+        "Connection": "close",
+        "Cache-Control": "no-store",
+        "X-Content-Type-Options": "nosniff",
+    }
+    headers.update(extra_headers or {})
+    head = (f"HTTP/1.1 {status} {_STATUS_TEXT.get(status, 'Status')}\r\n"
+            + "".join(f"{k}: {v}\r\n" for k, v in headers.items())
+            + "\r\n").encode("latin-1")
+    try:
+        conn.sendall(head + payload)
+    except OSError:
+        pass
+
+
+# ---------------------------------------------------------------------------
+# Router (the single enumeration source for the audit-completeness gate)
+# ---------------------------------------------------------------------------
+
+class Route:
+    def __init__(self, method: str, path: str, scope: Optional[str],
+                 mutating: bool, handler: Callable, *,
+                 public: bool = False, audit: str = ""):
+        self.method = method
+        self.path = path  # template: {param} segments
+        self.scope = scope
+        self.mutating = mutating
+        self.handler = handler
+        self.public = public
+        self.audit = audit or f"{method} {path}"
+        # Compile to regex with named groups.
+        pattern = re.sub(r"\{(\w+)\}", r"(?P<\1>[^/]+)", path)
+        self.regex = re.compile("^" + API_PREFIX + pattern + "$")
+
+
+ROUTES: List[Route] = []
+
+
+def route(method: str, path: str, scope: Optional[str], mutating: bool,
+          public: bool = False):
+    def deco(fn):
+        ROUTES.append(Route(method, path, scope, mutating, fn,
+                            public=public))
+        return fn
+    return deco
+
+
+def _match(method: str, path: str):
+    path_matched = False
+    for r in ROUTES:
+        m = r.regex.match(path)
+        if not m:
+            continue
+        path_matched = True
+        if r.method == method:
+            return r, m.groupdict()
+    if path_matched:
+        raise ApiError(405, {"error": "method_not_allowed"})
+    raise ApiError(404, {"error": "not_found"})
+
+
+# ---------------------------------------------------------------------------
+# Dependencies + auth middleware
+# ---------------------------------------------------------------------------
+
+class ApiContext:
+    """Everything the API needs; built once by server.start_server()."""
+
+    def __init__(self, get_store: Callable, data_dir: str,
+                 signing_key: Optional[ServerSigningKey] = None,
+                 start_time: Optional[float] = None):
+        self.get_store = get_store
+        self.data_dir = data_dir
+        self.start_time = start_time or time.time()
+        signer = signing_key or ServerSigningKey(
+            os.path.join(data_dir, SERVER_IDENTITY_FILE))
+        self.engine = TokenEngine(signer)
+        self.tokens = ApiKeyStore(os.path.join(data_dir, TOKENS_FILE))
+        self.clients = OAuthClientStore(os.path.join(data_dir, OAUTH_FILE))
+        self.webhooks = WebhookStore(os.path.join(data_dir, WEBHOOKS_FILE))
+        self.dispatcher = WebhookDispatcher(self.webhooks)
+        self.dns = DnsDocument(os.path.join(data_dir, DNSDOC_FILE))
+        self.policy_versions = PolicyVersions(data_dir)
+        self.audit = shomescale_audit.AuditChain(
+            os.path.join(data_dir, shomescale_audit.AUDIT_FILENAME))
+        self.requests_total = 0
+        self.webhook_events_total = 0
+        self.version = API_VERSION
+
+
+API_VERSION = "0.6.0-dev"
+
+
+def authenticate(req: Request, ctx: ApiContext) -> dict:
+    authz = req.headers.get("authorization", "")
+    if not authz.lower().startswith("bearer "):
+        raise _unauthorized("missing_bearer",
+                            "Authorization: Bearer <api key or access "
+                            "token> is required")
+    token = authz[7:].strip()
+    if token.startswith(API_KEY_PREFIX):
+        key_id, secret = ctx.tokens.parse_api_key(token)
+        rec = ctx.tokens.check(key_id, secret)
+        return {"type": "api_key", "id": rec["id"], "name": rec.get("name"),
+                "scopes": set(rec["scopes"])}
+    payload = ctx.engine.verify(token)
+    return {"type": "oauth_token", "id": payload.get("sub"),
+            "name": None, "scopes": set(payload.get("scopes", []))}
+
+
+# ---------------------------------------------------------------------------
+# Handlers
+# ---------------------------------------------------------------------------
+
+def _store_or_503(ctx: ApiContext):
+    store = ctx.get_store()
+    if store is None:
+        raise ApiError(503, {"error": "store_unavailable",
+                             "msg": "coordinator is a read-only replica"})
+    return store
+
+
+def _device_public(uid: str, info: dict, store,
+                   include_keys: bool = False) -> dict:
+    """Device view. PRIVATE key material is never part of it (G1); the
+    WireGuard public key appears ONLY when the caller holds the
+    ``devices:keys`` scope (P6: pubkey is out of the default payload).
+    CALLER MUST HOLD store.lock (PeersStore.lock is non-reentrant;
+    _is_revoked_unlocked is used)."""
+    rec: dict = {}
+    try:
+        if info.get("device_id"):
+            rec = store.devices.get(info["device_id"]) or {}
+    except Exception:
+        rec = {}
+    view = {
+        "id": uid,
+        "device_id": info.get("device_id") or "",
+        "name": info.get("name"),
+        "internal_ip": info.get("internal_ip"),
+        "endpoint": info.get("endpoint"),
+        "online": bool(info.get("online")),
+        "revoked": store._is_revoked_unlocked(uid),
+        "legacy_escrow": bool(info.get("legacy_escrow")),
+        "tags": rec.get("tags", []),
+        "registered_at": info.get("registered_at", 0),
+        "last_seen": info.get("last_hello", 0),
+    }
+    if include_keys:
+        view["pubkey"] = info.get("pubkey")
+    return view
+
+
+def _matches_filters(d: dict, q: str, tag: str, online: Optional[bool],
+                     revoked: Optional[bool]) -> bool:
+    if q:
+        hay = " ".join(str(d.get(k) or "") for k in
+                       ("name", "id", "device_id", "internal_ip",
+                        "endpoint")).lower()
+        if q.lower() not in hay:
+            return False
+    if tag and tag not in (d.get("tags") or []):
+        return False
+    if online is not None and bool(d.get("online")) != online:
+        return False
+    if revoked is not None and bool(d.get("revoked")) != revoked:
+        return False
+    return True
+
+
+def _tri(v) -> Optional[bool]:
+    """Parse an optional tri-state query flag ('true'/'false'/absent)."""
+    if v is None or v == "":
+        return None
+    s = str(v).lower()
+    if s in ("true", "1", "yes"):
+        return True
+    if s in ("false", "0", "no"):
+        return False
+    raise ApiError(400, {"error": "bad_request",
+                         "msg": "flag must be true or false"})
+
+
+@route("GET", "/devices", "devices:read", False)
+def h_devices_list(req, ctx, p, principal):
+    store = _store_or_503(ctx)
+    keys = KEYS_SCOPE in principal["scopes"]
+    with store.lock:
+        items = [_device_public(uid, dict(info), store,
+                                include_keys=keys)
+                 for uid, info in store.peers.items()]
+    items.sort(key=lambda d: (d["revoked"], d["name"] or ""))
+    # P6: server-side filtering BEFORE pagination — a filtered page must
+    # never be silently short, and 'total' means 'matching this filter'.
+    items = [d for d in items
+             if _matches_filters(d, str(req.q("q", "") or ""),
+                                 str(req.q("tag", "") or ""),
+                                 _tri(req.q("online")),
+                                 _tri(req.q("revoked")))]
+    limit = min(int(req.q("limit", 200) or 200), 2000)
+    offset = max(int(req.q("offset", 0) or 0), 0)
+    return 200, {"devices": items[offset:offset + limit],
+                 "total": len(items), "offset": offset, "limit": limit}
+
+
+def _find_uid(store, ident: str) -> str:
+    uid = store.name_index.get(ident) or (ident if ident in store.peers
+                                          else None)
+    if uid is None:
+        rec = store.devices.get(ident)
+        if rec:
+            uid = rec.get("uid")
+    if not isinstance(uid, str) or uid not in getattr(store, "peers", {}):
+        raise ApiError(404, {"error": "not_found",
+                             "msg": "no such device"})
+    return uid
+
+
+@route("GET", "/devices/{id}", "devices:read", False)
+def h_devices_get(req, ctx, p, principal):
+    store = _store_or_503(ctx)
+    uid = _find_uid(store, p["id"])
+    with store.lock:
+        info = store.peers.get(uid)
+        if info is None:
+            raise ApiError(404, {"error": "not_found",
+                                 "msg": "no such device"})
+        return 200, _device_public(uid, dict(info), store,
+                                   include_keys=KEYS_SCOPE
+                                   in principal["scopes"])
+
+
+@route("PATCH", "/devices/{id}", "devices:write", True)
+def h_devices_patch(req, ctx, p, principal):
+    store = _store_or_503(ctx)
+    body = req.json()
+    uid = _find_uid(store, p["id"])
+    fields = {}
+    if "name" in body:
+        name = body["name"]
+        if not isinstance(name, str) or not re.match(
+                r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$", name):
+            raise ApiError(400, {"error": "bad_request",
+                                 "msg": "invalid device name"})
+        fields["name"] = name
+    if "tags" in body:
+        if not isinstance(body["tags"], list) or not all(
+                isinstance(t, str) and 0 < len(t) <= 64
+                for t in body["tags"]):
+            raise ApiError(400, {"error": "bad_request",
+                                 "msg": "tags must be a list of short "
+                                        "strings"})
+        fields["tags"] = body["tags"]
+    if not fields:
+        raise ApiError(400, {"error": "bad_request",
+                             "msg": "no supported fields in body"})
+    renamed = api_update_device(store, uid, fields)
+    return 200, {"updated": True, "device": renamed}
+
+
+def api_update_device(store, uid: str, fields: dict) -> dict:
+    """Rename/tags for a device, maintaining the store's name index and
+    the signed device record where present. Lives HERE (not in
+    shomescale_store.py) to keep the hot merge surface small; it only
+    uses store lock/peers/name_index/devices — documented dependencies."""
+    with store.lock:
+        info = store.peers.get(uid)
+        if info is None:
+            raise ApiError(404, {"error": "not_found"})
+        if "name" in fields:
+            new = fields["name"]
+            if new != info["name"]:
+                if store._name_taken(new):
+                    raise ApiError(409, {"error": "name_taken",
+                                         "msg": "device name exists"})
+                store.name_index.pop(info["name"], None)
+                info["name"] = new
+                store.name_index[new] = uid
+        if "tags" in fields and info.get("device_id"):
+            rec = store.devices.get(info["device_id"])
+            if rec is not None:
+                # Refresh the signed device record so name/tags changes
+                # carry the coordinator signature (R2.2 record shape).
+                rec = dict(rec)
+                if "tags" in fields:
+                    rec["tags"] = fields["tags"]
+                rec["name"] = info["name"]
+                store.devices.bind(
+                    info["device_id"], rec.get("uid", uid),
+                    rec.get("device_pub", ""), rec.get("node_pub", ""),
+                    info["name"], tags=rec["tags"],
+                    owner=rec.get("owner", ""),
+                    not_before=rec.get("not_before", 0),
+                    not_after=rec.get("not_after", 0))
+        store._save_unlocked()
+        store._bump_unlocked()
+        return _device_public(uid, dict(info), store)
+
+
+@route("DELETE", "/devices/{id}", "devices:write", True)
+def h_devices_delete(req, ctx, p, principal):
+    store = _store_or_503(ctx)
+    uid = _find_uid(store, p["id"])
+    ok, resp = store.revoke_peer(uid)
+    if not ok:
+        raise ApiError(409, {"error": "revoke_failed", "detail": resp})
+    return 200, {"revoked": True, "id": uid}
+
+
+@route("POST", "/devices/{id}/approve", "devices:write", True)
+def h_devices_approve(req, ctx, p, principal):
+    """Console 'approve device': the admin-side gate flip.
+
+    shomescale has no pending-enrolment device state (registration is
+    automatic; the ADMIN GATE is what makes power effective). Approving
+    therefore = (a) unrevoke if the device was removed, and (b) approve
+    every route advertisement the device has pending at the route gate
+    (shomescale_routes T2/T3 validation still applies per prefix — a
+    conflicting prefix is refused, not forced). This is the documented
+    answer for R4 §6 W5 'approve device'; it never invents a state the
+    coordination plane does not have.
+    """
+    store = _store_or_503(ctx)
+    uid = _find_uid(store, p["id"])
+    unrevoked = False
+    with store.lock:
+        was_revoked = store._is_revoked_unlocked(uid)
+    if was_revoked:
+        ok, resp = store.unrevoke_peer(uid)
+        if not ok:
+            raise ApiError(409, {"error": "unrevoke_failed", "detail": resp})
+        unrevoked = True
+    approved, refused = [], []
+    for row in store.list_routes():
+        if row["uuid"] != uid or row["approved"]:
+            continue
+        ok, resp = store.approve_route(uid, row["cidr"],
+                                       mode=row.get("mode") or "nat")
+        if ok:
+            approved.append(row["cidr"])
+        else:
+            refused.append({"cidr": row["cidr"],
+                            "reason": (resp or {}).get("error",
+                                                       "approval_refused")})
+    return 200, {"id": uid, "unrevoked": unrevoked,
+                 "approved_routes": approved, "refused_routes": refused}
+
+
+@route("GET", "/dns", "dns:read", False)
+def h_dns_get(req, ctx, p, principal):
+    _store_or_503(ctx)
+    return 200, ctx.dns.get()
+
+
+@route("PUT", "/dns", "dns:write", True)
+def h_dns_put(req, ctx, p, principal):
+    _store_or_503(ctx)
+    body = req.json()
+    doc = ctx.dns.put_global(nameservers=body.get("nameservers"),
+                             search_paths=body.get("search_paths"))
+    return 200, doc
+
+
+@route("PUT", "/devices/{id}/dns", "dns:write", True)
+def h_dns_prefs_put(req, ctx, p, principal):
+    store = _store_or_503(ctx)
+    uid = _find_uid(store, p["id"])
+    prefs = ctx.dns.put_prefs(uid, req.json())
+    return 200, {"id": uid, "preferences": prefs}
+
+
+@route("GET", "/policy", "policy:read", False)
+def h_policy_get(req, ctx, p, principal):
+    store = _store_or_503(ctx)
+    path = store.acls.acls_file
+    doc = {"groups": {}, "isolate": []}
+    if path and os.path.exists(path):
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                doc = json.load(f)
+        except (OSError, ValueError) as err:
+            raise ApiError(500, {"error": "policy_unreadable",
+                                 "msg": "ACL document could not be read"}) from err
+    return 200, {"document": doc, "epoch": store.epoch}
+
+
+@route("PUT", "/policy", "policy:write", True)
+def h_policy_put(req, ctx, p, principal):
+    store = _store_or_503(ctx)
+    doc = req.json()  # must be the ACL JSON object itself
+    if not isinstance(doc.get("groups", {}), dict) or not isinstance(
+            doc.get("isolate", []), list):
+        raise ApiError(400, {"error": "bad_request",
+                             "msg": "policy document needs dict "
+                                    "'groups' and list 'isolate'"})
+    path = store.acls.acls_file
+    if not path:
+        raise ApiError(409, {"error": "policy_file_unconfigured",
+                             "msg": "server has no --acls path"})
+    superseded = ctx.policy_versions.snapshot_file(
+        path, principal, "replaced-by-PUT")
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(doc, f, indent=2)
+    os.replace(tmp, path)
+    store.reload_acls()
+    # Link the audit record to the version this write displaced, so the
+    # console audit view can offer "undo to here" (revert-from-audit).
+    req.audit_detail = {"superseded_version": (superseded or {}).get("id")}
+    return 200, {"updated": True, "epoch": store.epoch,
+                 "superseded_version": (superseded or {}).get("id")}
+
+
+# --- policy history & revert (P6) -------------------------------------------
+#
+# Model: every SUPERSEDED policy document is stored byte-exact before the
+# write that replaces it (content-addressed blob + JSONL-free JSON index).
+# The live file is the current state; history holds everything it grew out
+# of, including documents displaced by a revert itself — history is
+# append-only, so nothing is ever lost by reverting. Revert then restores
+# the stored bytes verbatim (no JSON re-serialisation: byte-identical is
+# the acceptance criterion) and, being a mutating route, audited exactly
+# like any other write.
+
+POLICY_VERSIONS_FILE = "policy_versions.json"
+
+
+class PolicyVersions:
+    """Byte-exact history of the policy document (P6 revert support)."""
+
+    def __init__(self, data_dir: str):
+        self.index_path = os.path.join(data_dir, POLICY_VERSIONS_FILE)
+        self.blob_dir = os.path.join(data_dir, "policy_versions")
+        self.lock = threading.Lock()
+        os.makedirs(self.blob_dir, exist_ok=True)
+        self._index: List[dict] = self._load()
+
+    def _load(self) -> List[dict]:
+        try:
+            with open(self.index_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            return data if isinstance(data, list) else []
+        except (OSError, ValueError):
+            return []
+
+    def _save_unlocked(self):
+        tmp = self.index_path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(self._index, f, indent=2)
+        os.replace(tmp, self.index_path)
+        try:
+            os.chmod(self.index_path, 0o600)
+        except OSError:
+            pass
+
+    def snapshot_bytes(self, data: bytes, principal: dict,
+                       cause: str) -> dict:
+        """Store one superseded document. Returns the version entry."""
+        sha = hashlib.sha256(data).hexdigest()
+        entry = {
+            "id": "pv_" + sha[:16],
+            "sha256": sha,
+            "size": len(data),
+            "saved_at": round(time.time(), 3),
+            "cause": cause,
+            "actor": (principal or {}).get("name")
+                     or (principal or {}).get("id"),
+        }
+        blob = os.path.join(self.blob_dir, sha)
+        with self.lock:
+            if not os.path.exists(blob):
+                with open(blob, "wb") as f:
+                    f.write(data)
+                try:
+                    os.chmod(blob, 0o600)
+                except OSError:
+                    pass
+            if not self._index or self._index[-1]["sha256"] != sha:
+                self._index.append(entry)
+                self._save_unlocked()
+            return entry
+
+    def snapshot_file(self, path: str, principal: dict,
+                      cause: str) -> Optional[dict]:
+        """Snapshot the on-disk document if it exists (first-ever write
+        records the genesis document as the first history entry)."""
+        try:
+            with open(path, "rb") as f:
+                data = f.read()
+        except OSError:
+            return None
+        return self.snapshot_bytes(data, principal, cause)
+
+    def get_entry(self, version_id: str) -> dict:
+        for e in reversed(self._index):
+            if e["id"] == version_id:
+                return e
+        raise ApiError(404, {"error": "version_not_found",
+                             "msg": f"no policy version {version_id!r}"})
+
+    def read_bytes(self, entry: dict) -> bytes:
+        with open(os.path.join(self.blob_dir, entry["sha256"]), "rb") as f:
+            data = f.read()
+        if hashlib.sha256(data).hexdigest() != entry["sha256"]:
+            raise ApiError(500, {"error": "version_corrupt",
+                                 "msg": "stored policy blob failed its "
+                                        "content hash"})
+        return data
+
+    def list(self, limit: int, offset: int) -> Tuple[List[dict], int]:
+        with self.lock:
+            newest_first = list(reversed(self._index))
+        total = len(newest_first)
+        return newest_first[offset:offset + limit], total
+
+
+@route("GET", "/policy/history", "policy:read", False)
+def h_policy_history(req, ctx, p, principal):
+    limit = min(int(req.q("limit", 50) or 50), 500)
+    offset = max(int(req.q("offset", 0) or 0), 0)
+    items, total = ctx.policy_versions.list(limit, offset)
+    return 200, {"versions": items, "total": total,
+                 "offset": offset, "limit": limit}
+
+
+@route("POST", "/policy/revert", "policy:write", True)
+def h_policy_revert(req, ctx, p, principal):
+    """Restore a prior policy document BYTE-EXACTLY, audited as its own
+    event (the mutating-route audit is this endpoint's audit entry)."""
+    store = _store_or_503(ctx)
+    body = req.json()
+    version_id = body.get("version")
+    if not isinstance(version_id, str) or not version_id:
+        raise ApiError(400, {"error": "bad_request",
+                             "msg": "body needs string 'version'"})
+    entry = ctx.policy_versions.get_entry(version_id)
+    restore = ctx.policy_versions.read_bytes(entry)
+    path = store.acls.acls_file
+    if not path:
+        raise ApiError(409, {"error": "policy_file_unconfigured",
+                             "msg": "server has no --acls path"})
+    no_op = False
+    try:
+        with open(path, "rb") as f:
+            no_op = f.read() == restore
+    except OSError:
+        pass
+    if not no_op:
+        # The document being displaced joins history first — a revert is
+        # itself reversible.
+        ctx.policy_versions.snapshot_file(path, principal,
+                                          "replaced-by-revert")
+        tmp = path + ".tmp"
+        with open(tmp, "wb") as f:
+            f.write(restore)
+        os.replace(tmp, path)
+        store.reload_acls()
+    req.audit_detail = {"restored_version": entry["id"], "no_op": no_op}
+    return 200, {"reverted_to": entry["id"], "sha256": entry["sha256"],
+                 "no_op": no_op, "epoch": store.epoch}
+
+
+@route("GET", "/logs", "logs:read", False)
+def h_logs(req, ctx, p, principal):
+    # P6 console paging: cursor over seq (newest first) + action filter.
+    limit = min(int(req.q("limit", 50) or 50), 500)
+    before = req.q("before_seq")
+    before_seq = int(before) if before not in (None, "") else None
+    action = str(req.q("action", "") or "") or None
+    events, nxt = ctx.audit.window(before_seq=before_seq, limit=limit,
+                                   action=action)
+    return 200, {"events": events, "next_before_seq": nxt}
+
+
+@route("GET", "/logs/verify", "logs:read", False)
+def h_logs_verify(req, ctx, p, principal):
+    ok, bad = ctx.audit.verify()
+    return 200, {"chain_ok": ok, "first_bad_seq": bad}
+
+
+@route("GET", "/metrics", "metrics:read", False)
+def h_metrics(req, ctx, p, principal):
+    store = ctx.get_store()
+    out = {"api_requests_total": ctx.requests_total,
+           "webhook_events_total": ctx.webhook_events_total,
+           "tokens": {"api_keys": len([t for t in ctx.tokens.list()
+                                       if t["status"] == "valid"]),
+                      "oauth_clients": len([c for c in ctx.clients.list()
+                                            if not c.get("revoked_at")])},
+           "uptime_seconds": round(time.time() - ctx.start_time, 1)}
+    if store is not None:
+        st = store.get_status()
+        out["peers"] = {"total": st["total_peers"], "online": st["online"],
+                        "revoked": st["revoked"]}
+    return 200, out
+
+
+@route("GET", "/version", "metrics:read", False)
+def h_version(req, ctx, p, principal):
+    return 200, {"version": ctx.version, "api": "v1",
+                 "route_group": "http-api",
+                 "alpn": ["shomescale-api/1", "shomescale/2"],
+                 "tls": "TLS1.3 minimum"}
+
+
+# --- token / client / webhook management (policy scope; P6 console uses
+#     ONLY these — no private mutation path) --------------------------------
+
+@route("GET", "/tokens", "policy:read", False)
+def h_tokens_list(req, ctx, p, principal):
+    return 200, {"tokens": ctx.tokens.list()}
+
+
+@route("POST", "/tokens", "policy:write", True)
+def h_tokens_create(req, ctx, p, principal):
+    body = req.json()
+    rec, secret = ctx.tokens.create(body.get("name", ""),
+                                    body.get("scopes", []),
+                                    body.get("days", 30))
+    # The secret is returned EXACTLY once, never stored in plaintext.
+    return 201, {"token": {k: v for k, v in rec.items()
+                           if k != "secret_hash"},
+                 "api_key": secret,
+                 "note": "store this now; it cannot be retrieved later"}
+
+
+@route("POST", "/tokens/{id}/revoke", "policy:write", True)
+def h_tokens_revoke(req, ctx, p, principal):
+    rec = ctx.tokens.revoke(p["id"])
+    return 200, {"token": {k: v for k, v in rec.items()
+                           if k != "secret_hash"}}
+
+
+@route("POST", "/tokens/{id}/rotate", "policy:write", True)
+def h_tokens_rotate(req, ctx, p, principal):
+    """Console 'rotate token': fresh secret and expiry window for the
+    SAME token id, in one audited action. The new secret is shown exactly
+    once, like /tokens POST."""
+    body = req.json() if req.body else {}
+    old = None
+    for t in ctx.tokens.list():
+        if t["id"] == p["id"]:
+            old = t
+            break
+    if old is None:
+        raise ApiError(404, {"error": "not_found", "msg": "no such token"})
+    if old.get("status") != "valid":
+        raise ApiError(409, {"error": "token_not_valid",
+                             "msg": "only a valid token can be rotated"})
+    try:
+        days = int(body.get("days", 30))
+    except (TypeError, ValueError):
+        raise ApiError(400, {"error": "bad_request",
+                             "msg": "days must be an integer"}) from None
+    rec, secret = ctx.tokens.rotate(p["id"], days)
+    return 201, {"token": {k: v for k, v in rec.items()
+                           if k != "secret_hash"},
+                 "rotated_from": p["id"],
+                 "api_key": secret,
+                 "note": "store this now; it cannot be retrieved later"}
+
+
+@route("GET", "/oauth/clients", "policy:read", False)
+def h_clients_list(req, ctx, p, principal):
+    return 200, {"clients": ctx.clients.list()}
+
+
+@route("POST", "/oauth/clients", "policy:write", True)
+def h_clients_create(req, ctx, p, principal):
+    body = req.json()
+    rec, secret = ctx.clients.create(body.get("name", ""),
+                                     body.get("scopes", []))
+    return 201, {"client": rec, "client_secret": secret,
+                 "note": "store this now; it cannot be retrieved later"}
+
+
+@route("POST", "/oauth/clients/{id}/revoke", "policy:write", True)
+def h_clients_revoke(req, ctx, p, principal):
+    return 200, {"client": ctx.clients.revoke(p["id"])}
+
+
+@route("POST", "/oauth/token", None, False, public=True)
+def h_oauth_token(req, ctx, p, principal):
+    body = req.json()
+    grant = body.get("grant_type")
+    if grant != "client_credentials":
+        raise ApiError(400, {"error": "unsupported_grant_type",
+                             "msg": "only client_credentials is supported"})
+    client = ctx.clients.verify(str(body.get("client_id", "")),
+                                str(body.get("client_secret", "")))
+    scopes = client["scopes"]
+    requested = body.get("scope")
+    if requested:
+        want = set(requested.split() if isinstance(requested, str)
+                   else requested)
+        if not want <= set(scopes):
+            raise ApiError(400, {"error": "invalid_scope",
+                                 "msg": "requested scope exceeds client "
+                                        "grants"})
+        scopes = sorted(want)
+    token, ttl = ctx.engine.issue(client["id"], scopes)
+    return 200, {"access_token": token, "token_type": "bearer",
+                 "expires_in": ttl, "scope": " ".join(scopes)}
+
+
+@route("GET", "/webhooks", "logs:read", False)
+def h_webhooks_list(req, ctx, p, principal):
+    return 200, {"webhooks": ctx.webhooks.list()}
+
+
+@route("POST", "/webhooks", "policy:write", True)
+def h_webhooks_add(req, ctx, p, principal):
+    body = req.json()
+    rec, secret = ctx.webhooks.add(body.get("url", ""),
+                                   body.get("events", []),
+                                   body.get("name", ""))
+    ctx.webhooks.note_secret(rec["id"], secret)
+    return 201, {"webhook": rec, "secret": secret,
+                 "note": "HMAC-SHA256 delivery key; shown exactly once"}
+
+
+@route("DELETE", "/webhooks/{id}", "policy:write", True)
+def h_webhooks_delete(req, ctx, p, principal):
+    return 200, ctx.webhooks.remove(p["id"])
+
+
+# ---------------------------------------------------------------------------
+# Connection entry point (called by server.connection_worker on API ALPN)
+# ---------------------------------------------------------------------------
+
+def _audit_event_type(method: str, path: str) -> str:
+    # NOTE: callers pass the ROUTE path (already prefix-free, e.g. "/dns");
+    # do NOT strip API_PREFIX again or every event type degrades to ".verb"
+    # and no subscription can ever match.
+    seg = path.strip("/").split("/")
+    res = seg[0] if seg and seg[0] else "api"
+    if res == "oauth":
+        res = "tokens"
+    if res == "tokens":
+        res = "policy"      # token management audited as policy config
+    if res == "webhooks":
+        res = "policy"
+    return {"devices": "device", "dns": "dns", "policy": "policy",
+            "logs": "logs", "metrics": "metrics"}.get(res, res) + "." + \
+        method.lower()
+
+
+def handle_api_connection(conn: socket.socket, ctx: ApiContext,
+                          addr: Tuple[str, int]):
+    """Serve exactly one API request per connection, then close."""
+    try:
+        conn.settimeout(30)
+    except OSError:
+        pass
+    try:
+        try:
+            req = read_request(conn)
+        except ApiError as e:
+            send_response(conn, e.status, e.body)
+            return
+        if req is None:
+            return
+        ctx.requests_total += 1
+        status, body = dispatch_request(req, ctx, addr)
+        send_response(conn, status, body)
+    except Exception:
+        logger.exception("API handler failure from %s", addr)
+        try:
+            send_response(conn, 500, {"error": "internal_error",
+                                      "msg": "unhandled API failure"})
+        except Exception:
+            pass
+    finally:
+        try:
+            conn.close()
+        except OSError:
+            pass
+
+
+def dispatch_request(req: Request, ctx: ApiContext, addr,
+                     principal: Optional[dict] = None,
+                     ) -> Tuple[int, dict]:
+    """Route+authorize one API request and return (status, body). Socket
+    agnostic: the TLS ALPN path and the P6 console's in-process proxy path
+    share EXACTLY this code, so the console has no private mutation path —
+    it runs the same router, scopes, audit and redaction.
+
+    ``principal``: pre-authenticated caller (console session). When None
+    the request authenticates from its own Bearer header."""
+    try:
+        is_public = False
+        try:
+            candidate, params = None, {}
+            for r in ROUTES:
+                m = r.regex.match(req.path)
+                if m and r.method == req.method:
+                    candidate, params = r, m.groupdict()
+                    break
+            is_public = bool(candidate and candidate.public)
+        except Exception:
+            is_public = False
+
+        if not req.path.startswith(API_PREFIX + "/") and \
+                req.path != API_PREFIX:
+            # Never served on the coordination framing; a hard,
+            # data-free 404.
+            return 404, {"error": "not_found"}
+
+        if principal is None:
+            if is_public:
+                principal = {"type": "public", "id": None, "scopes": set()}
+            else:
+                principal = authenticate(req, ctx)
+
+        r, params = _match(req.method, req.path)
+        if r.scope:
+            _require(principal, r.scope)
+        status, body = r.handler(req, ctx, params, principal)
+    except ApiError as e:
+        return e.status, e.body
+
+    if r.mutating:
+        _record_mutation(ctx, r, req, params, principal, addr, status, body)
+    return status, body
+
+
+def _require(principal: dict, scope: str):
+    if scope not in principal["scopes"]:
+        raise _forbidden_scope(scope)
+
+
+# Keys whose VALUES must never leak into audit records or webhook
+# payloads, even in request bodies (defence in depth; no mutating route
+# currently takes a secret, but /oauth/token-adjacent routes could).
+_REDACT_KEYS = frozenset({
+    "secret", "client_secret", "api_key", "apikey", "token", "access_token",
+    "refresh_token", "password", "private_key", "key",
+})
+
+
+def _redact(d, _depth: int = 0):
+    """Recursively redact secret-looking values; bound depth/width/size so
+    a hostile body can neither leak a credential nor balloon a webhook."""
+    if _depth > 4:
+        return "[truncated]"
+    if isinstance(d, dict):
+        return {str(k)[:64]: ("[redacted]" if str(k).lower() in _REDACT_KEYS
+                              else _redact(v, _depth + 1))
+                for k, v in list(d.items())[:64]}
+    if isinstance(d, list):
+        return [_redact(v, _depth + 1) for v in d[:64]]
+    if isinstance(d, str) and len(d) > 256:
+        return d[:256] + "…"
+    return d
+
+
+def _body_snapshot(req: Request) -> dict:
+    """Sanitized snapshot of the JSON request body for the audit record
+    and webhook payload. Never raises: handlers already validated on the
+    success path, but a bare DELETE may never have parsed a body."""
+    try:
+        return _redact(req.json())
+    except Exception:
+        return {}
+
+
+def _record_mutation(ctx: ApiContext, r: Route, req: Request,
+                     params: dict, principal: dict, addr,
+                     status: int, body: dict):
+    """EXACTLY ONE audit record per authorized mutation, and one webhook
+    event sharing the record's event id (G8)."""
+    snapshot = _body_snapshot(req)
+    event_id = None
+    # Handlers may attach structured, already-validated ids for the audit
+    # trail (e.g. the policy version superseded by a write).
+    extra = getattr(req, "audit_detail", None)
+    detail = {"scopes": sorted(principal.get("scopes", ())),
+              "path": req.path, "body": snapshot}
+    if isinstance(extra, dict):
+        detail["audit_detail"] = _redact(extra)
+    try:
+        record = ctx.audit.append({
+            "actor": {"type": principal.get("type"),
+                      "id": principal.get("id"),
+                      "name": principal.get("name"),
+                      "addr": f"{addr[0]}:{addr[1]}"},
+            "action": r.audit,
+            "target": "/".join(f"{k}={v}" for k, v in sorted(params.items()))
+                      or req.path,
+            "result": f"http_{status}",
+            "detail": detail,
+        })
+        event_id = record["event_id"]
+    except Exception:
+        logger.exception("audit append failed for %s %s", r.method, req.path)
+    if event_id:
+        etype = _audit_event_type(r.method, r.path)
+        data = {"actor": principal.get("id"), "path": req.path,
+                "params": params, "body": snapshot, "result": status}
+        ctx.webhook_events_total += 1
+        ctx.dispatcher.enqueue(event_id, etype, data)
+
+
+# Back-compat alias for tests/harness use.
+handle_connection = handle_api_connection

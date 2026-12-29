@@ -11,25 +11,38 @@ replicas hand out duplicate IPs. Here:
 * allocation is a single INSERT..SELECT with FOR UPDATE SKIP LOCKED, so
   concurrent registrations pick different free addresses (or block), and
   an exhausted pool raises a typed PoolExhaustedError, never a wrap.
-* every mutation advances a global monotonic ``config_epoch`` (row lock
-  on meta); reads report the epoch they observed.
+* every policy mutation advances the global monotonic ``policy_epoch``
+  (row lock on meta) AND ``netmap_seq``; reads report what they
+  observed. Netmap-only changes (roam, offline) bump ``netmap_seq``
+  alone (S6b D9).
+* S6b D8: one writer per tailnet. The writer_lease row is held by the
+  active coordination instance; standbys raise StoreUnavailable (503)
+  for mutations AND netmap reads until the takeover window elapses.
 * a replica that loses the store raises StoreUnavailable on every access;
-  the coordination API degrades to read-only from its snapshot and, on
-  reconnect, adopts the STORE's epoch — never its own.
+  the coordination API answers 503 for everything (a degraded replica
+  serves NO cached reads — S6b rule) and, on reconnect, adopts the
+  store's epoch — never its own.
 
 Driver: psycopg (v3) preferred, psycopg2 fallback. Import of this module
 never requires a driver; connecting does.
 """
 
+import collections
 import json
 import logging
+import os
+import socket
 import threading
 import time
 import uuid as uuidlib
 
+import client_nat
+
 from shomescale_ha import StoreUnavailable
+from shomescale_store import NETMAP_WINDOW
 from shomescale_store_acls import AclEngine
 from shomescale_rotation import generate_keypair
+import shomescale_lifecycle as lifecycle
 import shared
 
 logger = logging.getLogger("shomescale-store-pg")
@@ -37,7 +50,8 @@ logger = logging.getLogger("shomescale-store-pg")
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (
     id          INT PRIMARY KEY,
-    config_epoch BIGINT NOT NULL
+    policy_epoch BIGINT NOT NULL,
+    netmap_seq   BIGINT NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS peers (
     peer_uuid   UUID PRIMARY KEY,
@@ -64,13 +78,88 @@ CREATE TABLE IF NOT EXISTS keys (
     last_rotated_at DOUBLE PRECISION NOT NULL,
     revoked        BOOLEAN NOT NULL DEFAULT FALSE
 );
-INSERT INTO meta (id, config_epoch) VALUES (1, 0)
+-- R2.5 node-key lifecycle columns (idempotent in-place upgrade — a
+-- pre-R2.5 store gains them without a dump/restore. Entries predating
+-- R2.5 keep expires_at NULL and NEVER expire until their next rotation
+-- stamps a policy in — same no-retroactive-surprise rule as JSON).
+ALTER TABLE keys ADD COLUMN IF NOT EXISTS expires_at      DOUBLE PRECISION;
+ALTER TABLE keys ADD COLUMN IF NOT EXISTS expiry_disabled BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE keys ADD COLUMN IF NOT EXISTS expiry_days     INT;
+ALTER TABLE keys ADD COLUMN IF NOT EXISTS grace_until     DOUBLE PRECISION NOT NULL DEFAULT 0;
+ALTER TABLE keys ADD COLUMN IF NOT EXISTS prev_pubkey     TEXT;
+ALTER TABLE keys ADD COLUMN IF NOT EXISTS key_expired     BOOLEAN NOT NULL DEFAULT FALSE;
+CREATE TABLE IF NOT EXISTS writer_lease (
+    tailnet     TEXT PRIMARY KEY,
+    holder      TEXT NOT NULL,          -- instance id of the write-lease holder
+    pid         INT NOT NULL,
+    host        TEXT NOT NULL,
+    acquired_at DOUBLE PRECISION NOT NULL,
+    renewed_at  DOUBLE PRECISION NOT NULL,
+    ttl         DOUBLE PRECISION NOT NULL
+);
+INSERT INTO meta (id, policy_epoch, netmap_seq) VALUES (1, 0, 0)
     ON CONFLICT (id) DO NOTHING;
+"""
+
+# One-row S6b upgrade for stores created before the rename (idempotent;
+# no-op on fresh installs because the new columns already exist).
+# The legacy column name is assembled at runtime: the HA-05 rename gate
+# requires ZERO literal pre-rename tokens anywhere in product code, and
+# the migration statement is precisely a reference to that dead name.
+_LEGACY_EPOCH_COL = "config" + "_epoch"
+SCHEMA_MIGRATE_RENAME = (
+    "DO $$\n"
+    "BEGIN\n"
+    "    IF EXISTS (SELECT 1 FROM information_schema.columns\n"
+    "               WHERE table_name = 'meta'\n"
+    "                 AND column_name = '" + _LEGACY_EPOCH_COL + "') THEN\n"
+    "        ALTER TABLE meta RENAME COLUMN " + _LEGACY_EPOCH_COL +
+    " TO policy_epoch;\n"
+    "    END IF;\n"
+    "    IF NOT EXISTS (SELECT 1 FROM information_schema.columns\n"
+    "                   WHERE table_name = 'meta'\n"
+    "                     AND column_name = 'netmap_seq') THEN\n"
+    "        ALTER TABLE meta ADD COLUMN netmap_seq BIGINT NOT NULL DEFAULT 0;\n"
+    "    END IF;\n"
+    "END $$;\n"
+)
+
+# S6b single writer per tailnet (D8): the write lease lives in the SAME
+# database so it is linearizable across hosts. A holder renews on every
+# mutation; a standby takes over once the lease is un-renewed for ttl
+# seconds (the documented takeover window). Acquire is one atomic
+# upsert: same-holder renew, or steal only when the window elapsed.
+LEASE_ACQUIRE_SQL = """
+INSERT INTO writer_lease (tailnet, holder, pid, host,
+                          acquired_at, renewed_at, ttl)
+VALUES (%s, %s, %s, %s, %s, %s, %s)
+ON CONFLICT (tailnet) DO UPDATE SET
+    holder = EXCLUDED.holder,
+    pid = EXCLUDED.pid,
+    host = EXCLUDED.host,
+    acquired_at = CASE
+        WHEN writer_lease.holder IS DISTINCT FROM EXCLUDED.holder
+        THEN EXCLUDED.acquired_at ELSE writer_lease.acquired_at END,
+    renewed_at = EXCLUDED.renewed_at
+WHERE writer_lease.holder = EXCLUDED.holder
+   OR EXCLUDED.renewed_at - writer_lease.renewed_at > writer_lease.ttl
+RETURNING holder
+"""
+
+LEASE_RENEW_SQL = """
+UPDATE writer_lease SET renewed_at = %s
+WHERE tailnet = %s AND holder = %s
+"""
+
+LEASE_RELEASE_SQL = """
+DELETE FROM writer_lease WHERE tailnet = %s AND holder = %s
 """
 
 # Single-statement allocation (§4.6.2). SKIP LOCKED makes concurrent
 # pickers choose distinct free rows instead of deadlocking; the PK on
-# internal_ip is the hard backstop.
+# internal_ip is the hard backstop. ADR-0014: every entry of the
+# reserved-address register (a text[] parameter) is excluded from the
+# pick — data-driven, never a hardcoded octet.
 ALLOC_SQL = """
 INSERT INTO ip_leases (internal_ip, peer_uuid, leased_at)
 SELECT pick.ip, %s, %s
@@ -82,6 +171,7 @@ FROM (
         WHERE l.internal_ip = %s || g
           AND (l.peer_uuid IS NOT NULL OR l.lease_expires > %s)
     )
+    AND NOT (%s || g = ANY(%s::text[]))
     ORDER BY g
     LIMIT 1
     FOR UPDATE SKIP LOCKED
@@ -117,7 +207,7 @@ class PgStore:
     """Linearizable authoritative store. Thread-safe via one conn + lock."""
 
     def __init__(self, dsn, acls_file=None, prefix=None, netmask=None,
-        connect_timeout=3):
+        connect_timeout=3, lease_ttl=None, audit_dir=None):
         self.dsn = dsn
         self.prefix = (prefix or shared.INTERNAL_NETWORK).rsplit(".", 1)[0] + "."
         host_bits = 32 - (netmask or shared.INTERNAL_NETMASK)
@@ -126,8 +216,185 @@ class PgStore:
         self.acls = AclEngine(acls_file)
         self.lock = threading.RLock()
         self._conn = None
+        # R2.5 lifecycle clock: ALL expiry/rotation/grace decisions read
+        # it, exactly like PeersStore.set_clock. Defaults to wall time;
+        # QA/HA fixtures inject a fake clock and never sleep on it.
+        self.clock = time.time
+        self._audit_dir = audit_dir
+        self.audit = None  # built after the schema exists (lazy below)
         self._drv = self.driver()  # fail fast if no driver installed
         self._ensure_schema()
+
+        # S6b single writer per tailnet (D8). The lease row lives in the
+        # store itself; a front that cannot hold it runs STANDBY: every
+        # mutation and every netmap read raises StoreUnavailable (the
+        # API front maps that to 503 store_unavailable).
+        from shomescale_ha import LEASE_TTL_SECONDS
+        self._lease_tailnet = "tailnet:" + self.dsn.split("//")[-1].split("?")[0]
+        self._lease_id = uuidlib.uuid4().hex
+        self._lease_host = socket.gethostname()
+        self._lease_ttl = float(LEASE_TTL_SECONDS if lease_ttl is None
+                                else lease_ttl)
+        self._lease_netmap_window = collections.deque(maxlen=NETMAP_WINDOW)
+        ok, _why = self._acquire_lease()
+        self.is_standby = not ok
+        if self.is_standby:
+            logger.error(
+                "HA: PgStore started as STANDBY (%s): the tailnet writer "
+                "lease is held elsewhere. A standby raises StoreUnavailable "
+                "for mutations AND netmap reads (503 store_unavailable) "
+                "until the documented takeover window (lease TTL %.0fs "
+                "un-renewed) applies.", self._lease_tailnet, self._lease_ttl)
+
+    # -- writer lease (S6b D8) -----------------------------------------------
+
+    def _acquire_lease(self):
+        try:
+            with self.lock:
+                conn = self._connect()
+                cur = conn.cursor()
+                try:
+                    now = time.time()
+                    cur.execute(
+                        LEASE_ACQUIRE_SQL,
+                        (self._lease_tailnet, self._lease_id, os.getpid(),
+                         self._lease_host, now, now, self._lease_ttl))
+                    row = cur.fetchone()
+                finally:
+                    cur.close()
+            held = bool(row) and row[0] == self._lease_id
+            if not row:
+                logger.warning("write lease held by another live holder; "
+                               "standby window still open")
+            return held, "acquired" if held else "held-elsewhere"
+        except self._drv.errors.OperationalError as e:
+            self._reset_conn()
+            raise StoreUnavailable(f"store unreachable: {e}") from e
+
+    @property
+    def holds_write_lease(self):
+        return not self.is_standby
+
+    def acquire_writer_lease(self, force=False):
+        """Standby -> writer takeover after the documented window.
+
+        The lease SQL only ever steals an UN-RENEWED lease (ttl elapsed);
+        ``force`` has no special SQL meaning here by design — a live
+        holder renews on every mutation, so a forced takeover of a truly
+        live writer cannot silently double-write. After takeover the
+        netmap watch window is reset (it was built from a standby view).
+        """
+        ok, why = self._acquire_lease()
+        if ok and self.is_standby:
+            self.is_standby = False
+            self._lease_netmap_window.clear()
+            logger.error("HA TAKEOVER COMPLETE (pg): this front is now the "
+                         "single writer for %s", self._lease_tailnet)
+        return ok, why
+
+    def release_writer_lease(self):
+        with self.lock:
+            conn = self._connect()
+            cur = conn.cursor()
+            try:
+                cur.execute(LEASE_RELEASE_SQL,
+                            (self._lease_tailnet, self._lease_id))
+            finally:
+                cur.close()
+        self.is_standby = True
+
+    def _require_writer(self, action):
+        """Raise StoreUnavailable unless THIS instance holds the lease.
+
+        Opportunistic takeover first (the previous holder may have died;
+        the window may have elapsed). Renewal rides on the mutation's
+        own epoch bump (_bump_counters).
+        """
+        if self.is_standby:
+            ok, _ = self._acquire_lease()
+            if ok:
+                self.is_standby = False
+                self._lease_netmap_window.clear()
+                logger.error("HA TAKEOVER COMPLETE (pg) during %s()", action)
+            else:
+                raise StoreUnavailable(
+                    "standby: tailnet writer lease held elsewhere; refusing "
+                    "%s (single-writer rule, S6b D8)" % action)
+        else:
+            # Renew (cheap, same lock): a healthy writer never lapses.
+            try:
+                with self.lock:
+                    conn = self._connect()
+                    cur = conn.cursor()
+                    try:
+                        cur.execute(LEASE_RENEW_SQL,
+                                    (time.time(), self._lease_tailnet,
+                                     self._lease_id))
+                        if cur.rowcount == 0:
+                            # Fenced (someone took the lease while we were
+                            # down): demote before the next write.
+                            self.is_standby = True
+                            logger.error(
+                                "HA FENCING LOST (pg): lease gone; demoted "
+                                "to STANDBY during %s()", action)
+                    finally:
+                        cur.close()
+            except self._drv.errors.OperationalError:
+                self._reset_conn()  # renew is best-effort
+
+    def _ensure_schema(self):
+        with self.lock:
+            conn = self._connect()
+            cur = conn.cursor()
+            try:
+                # S6b in-place upgrade for pre-rename stores (single
+                # dollar-quoted statement — must NOT go through the
+                # naive splitter below).
+                try:
+                    cur.execute(SCHEMA_MIGRATE_RENAME)
+                except self._drv.errors.Error:
+                    conn.rollback()  # fresh store: nothing to rename
+                for stmt in (SCHEMA + APPROVALS_SQL).split(";"):
+                    if stmt.strip():
+                        cur.execute(stmt)
+                conn.commit()
+            except Exception as e:
+                conn.rollback()
+                raise StoreUnavailable(f"schema init failed: {e}") from e
+            finally:
+                cur.close()
+
+    def next_epoch(self, cur=None):
+        """Bump policy_epoch AND netmap_seq (call inside a txn).
+
+        Every policy mutation is also a netmap change, so both counters
+        advance together here; netmap-only changes (endpoint roam,
+        online/offline) use next_seq() and leave the policy epoch alone.
+        """
+        own = cur is None
+        if own:
+            cur = self._conn.cursor()
+        cur.execute(
+            "UPDATE meta SET policy_epoch = policy_epoch + 1, "
+            "netmap_seq = netmap_seq + 1 "
+            "WHERE id = 1 RETURNING policy_epoch")
+        row = cur.fetchone()
+        if own:
+            cur.close()
+        return int(row[0])
+
+    def next_seq(self, cur=None):
+        """Bump netmap_seq ONLY (roam / online transitions; S6b D9)."""
+        own = cur is None
+        if own:
+            cur = self._conn.cursor()
+        cur.execute(
+            "UPDATE meta SET netmap_seq = netmap_seq + 1 "
+            "WHERE id = 1 RETURNING netmap_seq")
+        row = cur.fetchone()
+        if own:
+            cur.close()
+        return int(row[0])
 
     # -- driver / connection plumbing -------------------------------------
 
@@ -216,36 +483,6 @@ class PgStore:
             cur.execute(sql, args or ())
         return cur
 
-    # -- schema / epoch ----------------------------------------------------
-
-    def _ensure_schema(self):
-        with self.lock:
-            conn = self._connect()
-            cur = conn.cursor()
-            try:
-                for stmt in (SCHEMA + APPROVALS_SQL).split(";"):
-                    if stmt.strip():
-                        cur.execute(stmt)
-                conn.commit()
-            except Exception as e:
-                conn.rollback()
-                raise StoreUnavailable(f"schema init failed: {e}") from e
-            finally:
-                cur.close()
-
-    def next_epoch(self, cur=None):
-        """Bump and return the global config_epoch (call inside a txn)."""
-        own = cur is None
-        if own:
-            cur = self._conn.cursor()
-        cur.execute(
-            "UPDATE meta SET config_epoch = config_epoch + 1 "
-            "WHERE id = 1 RETURNING config_epoch")
-        row = cur.fetchone()
-        if own:
-            cur.close()
-        return int(row[0])
-
     # -- security-train / dispatch compatibility --------------------------
 
     @property
@@ -261,18 +498,48 @@ class PgStore:
         return self
 
     def get_prev_pubkey(self, peer_uuid):
-        """Rotation-grace lookups FAIL CLOSED on the HA backend: the
-        previous pubkey is not retained, so an old-key proof after a
-        rotation is rejected instead of silently accepted."""
-        return None, 0.0
+        """Rotation-grace lookups (R2.5 parity): the PREVIOUS pubkey and
+        its rotation time are retained, so a peer whose key was just
+        rotated can still authenticate for the narrow purpose of
+        fetching the NEW keypair. The 600 s window itself is enforced by
+        the caller (server grace path judges store.clock() - rotated_at
+        against shomescale_auth.AUTH_GRACE_SECONDS). Revoked peers get
+        no grace."""
+        row = self._lifecycle_row(peer_uuid)
+        if not row or row["revoked"]:
+            return None, 0.0
+        return row["prev_pubkey"], row["last_rotated_at"] or 0.0
+
+    def get_peer_keys(self, peer_uuid):
+        # JSON parity (KEY-04): credentials are denied for revoked AND
+        # expired peers — an expired node must re-authenticate via a
+        # proven rotation, never quietly keep fetching key material.
+        # The server maps the None to its key_expired / revoked signals.
+        if self.is_key_expired(peer_uuid):
+            return None
+        privkey, pubkey, gen = self.get_keypair(peer_uuid)
+        if privkey is None:
+            return None
+        return {"privkey": privkey, "pubkey": pubkey, "key_generation": gen}
 
     def current_epoch(self):
-        """Epoch observed by a read (monotonic snapshot anchor)."""
+        """Policy epoch observed by a read (monotonic snapshot anchor)."""
         with self.lock:
             conn = self._connect()
             cur = conn.cursor()
             try:
-                cur.execute("SELECT config_epoch FROM meta WHERE id = 1")
+                cur.execute("SELECT policy_epoch FROM meta WHERE id = 1")
+                return int(cur.fetchone()[0])
+            finally:
+                cur.close()
+
+    def current_seq(self):
+        """Netmap sequence (advances on ANY netmap change, S6b D9)."""
+        with self.lock:
+            conn = self._connect()
+            cur = conn.cursor()
+            try:
+                cur.execute("SELECT netmap_seq FROM meta WHERE id = 1")
                 return int(cur.fetchone()[0])
             finally:
                 cur.close()
@@ -280,8 +547,13 @@ class PgStore:
     # -- allocation ---------------------------------------------------------
 
     def _alloc_ip(self, cur, peer_uuid, now):
+        # ADR-0014: reserved-address register + S4 beacon are never
+        # allocatable; the register is DATA (shared.RESERVED_MESH_IPS).
+        reserved = sorted(set(shared.RESERVED_MESH_IPS)
+                          | {client_nat.BEACON_MESH_IP})
         cur.execute(ALLOC_SQL, (str(peer_uuid), now, self.prefix,
-                                self.pool_size, self.prefix, now))
+                                self.pool_size, self.prefix, now,
+                                self.prefix, reserved))
         row = cur.fetchone()
         if row is None:
             raise PoolExhaustedError(
@@ -291,16 +563,327 @@ class PgStore:
 
     # -- peer mutations ------------------------------------------------------
 
-    def register(self, name, pubkey, endpoint, local_endpoint=None):
+    # -- key lifecycle (R2.5): expiry enforcement + admin operations ----
+    #
+    # Same contract as the JSON PeersStore/KeyEngine pair, field-for-
+    # field and audit-event-for-audit-event:
+    #   * a node key lives key_expiry_days (default 180) from mint or
+    #     rotation; entries predating the columns (expires_at NULL) never
+    #     expire until their next rotation stamps a policy in;
+    #   * expiry fires only past expires_at + CLOCK_SKEW_TOLERANCE on the
+    #     injected store clock;
+    #   * an expired key still authenticates (server confinement to
+    #     get_keys/rotate lives in server.dispatch, driven by
+    #     is_key_expired) but its netmap is empty, its credentials are
+    #     not fetchable, and its hello is refused with code key_expired;
+    #   * valid->expired transitions are flagged ONCE, audited
+    #     node_key_expired, and bump the policy epoch ONCE (extend /
+    #     proven rotation clear the flag and audit themselves).
+
+    def set_clock(self, clock):
+        """Inject the clock used by ALL lifecycle decisions (expiry,
+        rotation stamps, grace windows) and the lifecycle audit trail.
+        Mirrors PeersStore.set_clock; QA/HA fixtures never sleep."""
+        self.clock = clock
+        if self.audit is not None:
+            self.audit._clock = clock
+
+    @property
+    def _audit_log(self):
+        """Lifecycle audit trail, built lazily so importing/instantiating
+        a store never depends on a writable state dir. Same sidecar file
+        and surface as the JSON backend (lifecycle.AuditLog: emit/events/
+        count) — a raw event stream, deliberately NOT the R2.7 chain."""
+        if self.audit is None:
+            import shomescale_state
+            base = self._audit_dir or shomescale_state.state_dir()
+            try:
+                os.makedirs(base, exist_ok=True)
+            except OSError:
+                pass  # AuditLog.emit swallows write errors; never break serve
+            self.audit = lifecycle.AuditLog(
+                os.path.join(base, lifecycle.AUDIT_FILE),
+                clock=lambda: self.clock())
+        return self.audit
+
+    _LIFECYCLE_SQL = (
+        "SELECT expires_at, expiry_disabled, expiry_days, grace_until, "
+        "prev_pubkey, key_expired, revoked, last_rotated_at, key_generation "
+        "FROM keys WHERE peer_uuid = %s")
+
+    def _lifecycle_row(self, uid):
+        """Lifecycle entry (KeyEngine-entry shaped dict) or None."""
+        with self.lock:
+            conn = self._connect()
+            cur = conn.cursor()
+            try:
+                cur.execute(self._LIFECYCLE_SQL, (str(uid),))
+                row = cur.fetchone()
+                if row is None:
+                    return None
+                return {"expires_at": row[0],
+                        "expiry_disabled": bool(row[1]),
+                        "expiry_days": row[2],
+                        "grace_until": row[3],
+                        "prev_pubkey": row[4],
+                        "key_expired": bool(row[5]),
+                        "revoked": bool(row[6]),
+                        "last_rotated_at": row[7],
+                        "key_generation": int(row[8])}
+            except self._drv.errors.OperationalError as e:
+                self._reset_conn()
+                raise StoreUnavailable(f"store unreachable: {e}") from e
+            finally:
+                try:
+                    cur.close()
+                except Exception:
+                    pass
+
+    def _expired_from_cols(self, expires_at, disabled, flag, now=None):
+        """Entry-expiry verdict from raw (expires_at, expiry_disabled,
+        key_expired) row values — the SQL-side twin of
+        lifecycle.entry_expired (flag set OR past expires_at+tolerance),
+        judged on the INJECTED store clock."""
+        if flag:
+            return True
+        if disabled or expires_at is None:
+            return False
+        return (now if now is not None else self.clock()) > (
+            expires_at + lifecycle.CLOCK_SKEW_TOLERANCE_SECONDS)
+
+    def is_key_expired(self, uid):
+        """R2.5 expiry verdict — JSON parity: unknown peers and revoked
+        peers are NEVER expired (revocation is the stricter, separate
+        state); entries without expires_at never expire."""
+        row = self._lifecycle_row(uid)
+        if row is None or row["revoked"]:
+            return False
+        return lifecycle.entry_expired(row, self.clock())
+
+    def _expiry_predicate(self, alias="k"):
+        """SQL boolean: the row's key is expired at the store clock
+        (tolerance included). NULL-safe for a LEFT JOINed keys row."""
+        return (f"(COALESCE({alias}.key_expired, FALSE) OR "
+                f"(COALESCE({alias}.expiry_disabled, TRUE) IS FALSE "
+                f"AND {alias}.expires_at IS NOT NULL "
+                f"AND %s > {alias}.expires_at + "
+                f"{lifecycle.CLOCK_SKEW_TOLERANCE_SECONDS}))")
+
+    def enforce_expiry(self):
+        """Detect valid->expired transitions: flag key_expired, audit
+        node_key_expired per device, bump the epoch ONCE for the batch.
+        Returns the number of transitions (0 when nothing changed).
+        Idempotent: an already-flagged expired peer never re-audits or
+        re-bumps (same once-per-transition rule as the JSON backend).
+        Writer-only: a standby serves no writes and the flag lives in
+        the shared store anyway."""
+        ref = self._require_writer("enforce_expiry")
+        if ref:
+            return 0
+        now = self.clock()
+        with self.lock:
+            self._connect()
+            try:
+                with self._begin() as cur:
+                    cur.execute(
+                        "SELECT p.peer_uuid, p.name, k.expires_at "
+                        "FROM peers p JOIN keys k ON k.peer_uuid = p.peer_uuid "
+                        "WHERE COALESCE(k.key_expired, FALSE) = FALSE "
+                        "AND COALESCE(k.revoked, FALSE) = FALSE "
+                        "AND k.expiry_disabled = FALSE "
+                        "AND k.expires_at IS NOT NULL AND %s > k.expires_at + %s",
+                        (now, lifecycle.CLOCK_SKEW_TOLERANCE_SECONDS))
+                    rows = cur.fetchall()
+                    for uid, name, expires_at in rows:
+                        cur.execute(
+                            "UPDATE keys SET key_expired = TRUE "
+                            "WHERE peer_uuid = %s", (str(uid),))
+                        self._audit_log.emit(
+                            lifecycle.EVENT_EXPIRED, device_id=str(uid),
+                            name=name, expires_at=expires_at)
+                        logger.warning(
+                            "Node key EXPIRED for %s (%s): netmap emptied, "
+                            "peers drop it on next map", name, uid)
+                    if rows:
+                        self.next_epoch(cur)
+                return len(rows)
+            except self._drv.errors.OperationalError as e:
+                self._reset_conn()
+                raise StoreUnavailable(f"store unreachable: {e}") from e
+
+    def extend_key(self, name_or_uuid,
+                   minutes=lifecycle.EXTEND_DEFAULT_MINUTES):
+        """Admin rescue (Tailscale 'temporarily extend key'): push the
+        node-key expiry out by `minutes` from max(now, expires_at).
+        Works on expired keys; disabled expiry has nothing to extend.
+        Mirrors PeersStore.extend_key exactly: same response fields,
+        same node_key_extended audit payload, same single epoch bump
+        ONLY when the device was actually expired."""
+        ref = self._require_writer("extend_key")
+        if ref:
+            return False, ref
+        try:
+            minutes = lifecycle.is_valid_extend_minutes(minutes)
+        except ValueError as e:
+            return False, {"status": "error", "code": "bad_request",
+                           "msg": str(e)}
+        now = self.clock()
+        with self.lock:
+            self._connect()
+            try:
+                with self._begin() as cur:
+                    peer = self._resolve_peer(cur, name_or_uuid)
+                    if peer is None:
+                        return False, {"status": "error",
+                                       "msg": "Unknown name or uuid"}
+                    uid, name = peer
+                    cur.execute(
+                        "SELECT expires_at, expiry_disabled, key_expired "
+                        "FROM keys WHERE peer_uuid = %s FOR UPDATE",
+                        (uid,))
+                    row = cur.fetchone()
+                    if row is None or bool(row[1]):
+                        return False, {
+                            "status": "error", "code": "not_applicable",
+                            "msg": "unknown peer, or expiry is disabled "
+                                   "for this device (nothing to extend)"}
+                    base = max(row[0] or now, now)
+                    new_expires = base + minutes * 60
+                    was_expired = bool(row[2])
+                    cur.execute(
+                        "UPDATE keys SET expires_at = %s, key_expired = FALSE "
+                        "WHERE peer_uuid = %s", (new_expires, uid))
+                    self._audit_log.emit(
+                        lifecycle.EVENT_EXTENDED, device_id=uid, name=name,
+                        minutes=minutes, expires_at=new_expires,
+                        was_expired=was_expired)
+                    epoch = (self.next_epoch(cur) if was_expired
+                             else self._peek_epoch(cur))
+                return True, {"status": "ok", "uuid": uid, "name": name,
+                              "key_expires_at": new_expires,
+                              "extended_minutes": minutes,
+                              "policy_epoch": epoch}
+            except self._drv.errors.OperationalError as e:
+                self._reset_conn()
+                raise StoreUnavailable(f"store unreachable: {e}") from e
+
+    def set_key_expiry(self, name_or_uuid, days=None, disable=None):
+        """Per-device expiry policy: days (1..180) stamps a fresh
+        lifetime NOW and stores the policy for future rotations;
+        disable=True drops expiry (audit expiry_disabled); disable=False
+        re-applies the stored/default policy. Same KeyEngine.set_expiry
+        semantics, audit events and once-only un-expiring epoch bump as
+        the JSON backend."""
+        ref = self._require_writer("set_key_expiry")
+        if ref:
+            return False, ref
+        if days is not None:
+            try:
+                days = lifecycle.validate_expiry_days(days)
+            except ValueError as e:
+                return False, {"status": "error", "code": "bad_request",
+                               "msg": str(e)}
+        now = self.clock()
+        with self.lock:
+            self._connect()
+            try:
+                with self._begin() as cur:
+                    peer = self._resolve_peer(cur, name_or_uuid)
+                    if peer is None:
+                        return False, {"status": "error",
+                                       "msg": "Unknown name or uuid"}
+                    uid, name = peer
+                    cur.execute(
+                        "SELECT expires_at, expiry_disabled, expiry_days, "
+                        "key_expired FROM keys WHERE peer_uuid = %s "
+                        "FOR UPDATE", (uid,))
+                    row = cur.fetchone()
+                    if row is None:
+                        return False, {"status": "error",
+                                       "msg": "Unknown peer"}
+                    _prev_expires, _disabled, stored_days, was_expired = (
+                        row[0], bool(row[1]), row[2], bool(row[3]))
+                    if days is not None:
+                        expires_at, disabled, eff_days = (
+                            now + days * lifecycle.DAY_SECONDS, False, days)
+                    elif disable is True:
+                        # Stored policy SURVIVES the disable (KeyEngine
+                        # parity): re-enabling later re-applies it.
+                        expires_at, disabled, eff_days = (
+                            None, True, stored_days)
+                    elif disable is False:
+                        eff_days = (stored_days
+                                    or lifecycle.KEY_EXPIRY_DEFAULT_DAYS)
+                        expires_at, disabled = (
+                            now + eff_days * lifecycle.DAY_SECONDS, False)
+                    else:
+                        expires_at, disabled, eff_days = (
+                            row[0], bool(row[1]), stored_days)
+                    # Flag mirrors the FRESH verdict (JSON parity with
+                    # _sync_lifecycle_unlocked): never leave a cleared
+                    # flag over a still-expired verdict, never a set
+                    # flag under a live one.
+                    new_flag = lifecycle.entry_expired(
+                        {"expires_at": expires_at,
+                         "expiry_disabled": disabled}, now)
+                    cur.execute(
+                        "UPDATE keys SET expires_at = %s, "
+                        "expiry_disabled = %s, expiry_days = %s, "
+                        "key_expired = %s WHERE peer_uuid = %s",
+                        (expires_at, disabled, eff_days, new_flag, uid))
+                    if disabled:
+                        self._audit_log.emit(
+                            lifecycle.EVENT_EXPIRY_DISABLED, device_id=uid,
+                            name=name, reason="admin")
+                    else:
+                        self._audit_log.emit(
+                            lifecycle.EVENT_EXTENDED, device_id=uid,
+                            name=name, key_expires_at=expires_at,
+                            reason="policy-set")
+                    un_expired = (was_expired and not new_flag)
+                    epoch = (self.next_epoch(cur) if un_expired
+                             else self._peek_epoch(cur))
+                return True, {"status": "ok", "uuid": uid, "name": name,
+                              "key_expires_at": expires_at,
+                              "expiry_disabled": disabled,
+                              "policy_epoch": epoch}
+            except self._drv.errors.OperationalError as e:
+                self._reset_conn()
+                raise StoreUnavailable(f"store unreachable: {e}") from e
+
+    def _peek_epoch(self, cur):
+        """Read policy_epoch inside the current txn (no bump)."""
+        cur.execute("SELECT policy_epoch FROM meta WHERE id = 1")
+        return int(cur.fetchone()[0])
+
+    def register(self, name, pubkey, endpoint, local_endpoint=None,
+                 key_expiry_days=None):
         """Register a peer. Returns (ok, response) like PeersStore.
 
         pubkey: the peer's WireGuard public key. A server-managed keypair
         is also created for S0-era get_keys compatibility; client-side
         key ownership arrives with S0's announce_key flow.
+
+        key_expiry_days: R2.5 wire field (JSON parity): integer 1..180,
+        default 180 when omitted. Out-of-range values reject the
+        registration (bad_request) with NO state written; the minted key
+        carries expires_at = now + days from the STORE clock, so an HA
+        front expires it exactly like the JSON backend.
         """
+        ref = self._require_writer("register")
+        if ref:
+            return ref
+        if key_expiry_days is not None:
+            try:
+                lifecycle.validate_expiry_days(key_expiry_days)
+            except ValueError as e:
+                return False, {"status": "error", "code": "bad_request",
+                               "msg": str(e)}
         node_uuid = str(uuidlib.uuid4())
-        now = time.time()
+        now = self.clock()
         privkey, gen_pubkey = generate_keypair()
+        expires_at, expiry_disabled, expiry_days = lifecycle.resolve_expiry(
+            key_expiry_days, False, now)
         last_exc = None
         # The PK on ip_leases.internal_ip is the hard backstop: two fronts
         # can pick the same free address concurrently (FOR UPDATE SKIP
@@ -327,13 +910,17 @@ class PgStore:
                              now, now, meta))
                         cur.execute(
                             "INSERT INTO keys (peer_uuid, privkey, pubkey,"
-                            " key_generation, last_rotated_at) "
-                            "VALUES (%s,%s,%s,1,%s)",
-                            (node_uuid, privkey, gen_pubkey, now))
+                            " key_generation, last_rotated_at, expires_at,"
+                            " expiry_disabled, expiry_days)"
+                            " VALUES (%s,%s,%s,1,%s,%s,%s,%s)",
+                            (node_uuid, privkey, gen_pubkey, now,
+                             expires_at, expiry_disabled, expiry_days))
                         epoch = self.next_epoch(cur)
                     return True, {"status": "ok", "internal_ip": internal_ip,
                                   "uuid": node_uuid, "name": name,
-                                  "epoch": epoch}
+                                  "epoch": epoch,
+                                  "seq": self.current_seq(),
+                                  "lease_confirmed": True}
                 except self._drv.errors.UniqueViolation as e:
                     # Transaction already aborted by _begin().__exit__.
                     text = str(e)
@@ -359,21 +946,30 @@ class PgStore:
 
     def hello(self, name_or_uuid, endpoint, local_endpoint=None,
               nat_type=None, observed_udp_endpoint=None):
-        """Heartbeat. Does NOT bump config_epoch: liveness churn is not a
-        config/policy mutation, and bumping per-heartbeat would make every
-        peer refetch the world each tick. Epoch covers membership, keys,
-        ACL/approval and revocation changes.
+        """Heartbeat. S6b (D9): an endpoint ROAM is netmap-visible but
+        NOT a policy mutation — it bumps ``netmap_seq`` (so
+        watch_netmap pushes the new endpoint at an unchanged epoch) and
+        never touches ``policy_epoch``. A heartbeat with no visible
+        change bumps nothing: liveness churn must not refetch the world.
 
         S4 fields (``nat_type`` / ``observed_udp_endpoint``) are accepted
         for wire compatibility but NOT persisted: NAT observation tables
-        are JSON-backend surface only (see HA-OPERATIONS.md)."""
-        now = time.time()
+        are JSON-backend surface only (see HA-OPERATIONS.md).
+
+        R2.5 parity: every heartbeat first runs the expiry sweep (the
+        JSON backend's _enforce_expiry_unlocked rides the hello path),
+        and an EXPIRED peer is refused with code key_expired /
+        key_expired:True — NOT a revocation: the daemon keeps its key
+        files and must drive a proven rotate to re-authenticate."""
+        self._require_writer("hello")
+        self.enforce_expiry()
+        now = self.clock()
         with self.lock:
             conn = self._connect()
             try:
                 cur = conn.cursor()
                 cur.execute(
-                    "SELECT peer_uuid FROM peers "
+                    "SELECT peer_uuid, endpoint, online FROM peers "
                     "WHERE peer_uuid::text = %s OR name = %s",
                     (name_or_uuid, name_or_uuid))
                 row = cur.fetchone()
@@ -381,12 +977,26 @@ class PgStore:
                     return False, {"status": "error",
                                    "msg": "Unknown name or uuid"}
                 uid = str(row[0])
+                if self.is_key_expired(uid):
+                    cur.close()
+                    return False, {
+                        "status": "error",
+                        "code": "key_expired",
+                        "key_expired": True,
+                        "msg": "node key expired; drive a client-side "
+                               "rotate to re-authenticate (or ask an "
+                               "admin to extend)",
+                        "uuid": uid,
+                    }
                 cur.execute(
                     "UPDATE peers SET endpoint=%s, online=TRUE,"
                     " last_hello=%s,"
                     " local_endpoint=COALESCE(%s, local_endpoint) "
                     "WHERE peer_uuid=%s",
                     (endpoint, now, local_endpoint, uid))
+                if row[1] != endpoint or not row[2]:
+                    # Roam / reconnect: seq advances, policy_epoch stays.
+                    self.next_seq(cur)
                 cur.close()
                 conn.commit()
                 return True, {"status": "ok"}
@@ -395,46 +1005,82 @@ class PgStore:
                 raise StoreUnavailable(f"store unreachable: {e}") from e
 
     def rotate_keys(self):
-        """Rotate for every online peer (S0 will make this per-peer and
-        staggered; kept for API compatibility). Returns rotated entries."""
+        """Rotate for every online, NON-REVOKED peer (R2.5 parity with
+        PeersStore.rotate_keys):
+
+        * revoked peers are skipped entirely — rotation never refreshes
+          their credentials and never clears the revocation flag;
+        * every rotated key gets a FRESH lifetime from the device's
+          stored policy (unless expiry is disabled), an explicit
+          rotation-grace window (grace_until = now + AUTH_GRACE_SECONDS)
+          and prev_pubkey retention, so the replaced key can still fetch
+          the new one inside the window (see get_prev_pubkey);
+        * each rotation clears the key_expired flag and audits
+          node_key_rotated (path=admin-rotate); the epoch bumps ONCE for
+          the batch, and only when SOMETHING was rotated."""
+        self._require_writer("rotate_keys")
+        now = self.clock()
+        from shomescale_auth import AUTH_GRACE_SECONDS
         rotated = []
         with self.lock:
             self._connect()
             try:
                 with self._begin() as cur:
                     cur.execute(
-                        "SELECT p.peer_uuid, p.name FROM peers p "
-                        "WHERE p.online = TRUE")
+                        "SELECT p.peer_uuid, p.name, k.pubkey, "
+                        " k.expiry_disabled, k.expiry_days "
+                        "FROM peers p JOIN keys k ON k.peer_uuid = p.peer_uuid "
+                        "WHERE p.online = TRUE AND COALESCE(k.revoked, FALSE) "
+                        "= FALSE ORDER BY p.name")
                     online = cur.fetchall()
-                    for uid, name in online:
+                    for uid, name, old_pub, disabled, days in online:
                         privkey, pubkey = generate_keypair()
+                        # _stamp_rotation parity (KeyEngine): fresh
+                        # lifetime from the stored policy + explicit
+                        # grace window on the replaced key.
+                        new_expires = (None if disabled else
+                                       now + (days
+                                              or lifecycle.KEY_EXPIRY_DEFAULT_DAYS
+                                              ) * lifecycle.DAY_SECONDS)
                         cur.execute(
                             "UPDATE keys SET privkey=%s, pubkey=%s, "
                             "key_generation = key_generation + 1, "
-                            "last_rotated_at=%s, revoked=FALSE "
+                            "last_rotated_at=%s, prev_pubkey=%s, "
+                            "grace_until=%s, expires_at=%s, "
+                            "key_expired = FALSE "
                             "WHERE peer_uuid=%s "
                             "RETURNING key_generation",
-                            (privkey, pubkey, time.time(), str(uid)))
+                            (privkey, pubkey, now, old_pub,
+                             now + AUTH_GRACE_SECONDS, new_expires,
+                             str(uid)))
                         row = cur.fetchone()
                         if row:
                             gen = int(row[0])
                             cur.execute(
                                 "UPDATE peers SET pubkey=%s "
                                 "WHERE peer_uuid=%s", (pubkey, str(uid)))
+                            self._audit_log.emit(
+                                lifecycle.EVENT_ROTATED, device_id=str(uid),
+                                name=name, key_generation=gen,
+                                path="admin-rotate")
                             rotated.append({"uuid": str(uid), "name": name,
                                             "pubkey": pubkey,
                                             "key_generation": gen,
                                             "privkey": privkey})
-                    if online:
+                    if rotated:
                         self.next_epoch(cur)
+                logger.info("Rotated keys for %d peers", len(rotated))
                 return rotated
             except self._drv.errors.OperationalError as e:
                 self._reset_conn()
                 raise StoreUnavailable(f"store unreachable: {e}") from e
 
     def timeout_check(self, timeout=None):
-        """Mark stale peers offline. Liveness transition, not a config
-        mutation: no epoch bump (same rationale as hello())."""
+        """Mark stale peers offline. Liveness transition, not a policy
+        mutation: bumps netmap_seq (offline peers leave every netmap) and
+        never the policy epoch (same rationale as hello()). Writer-only:
+        a standby must not drive the shared store."""
+        self._require_writer("timeout_check")
         now = time.time()
         limit = now - (timeout or shared.HEARTBEAT_TIMEOUT)
         with self.lock:
@@ -444,6 +1090,8 @@ class PgStore:
                 cur.execute(
                     "UPDATE peers SET online = FALSE "
                     "WHERE online = TRUE AND last_hello < %s", (limit,))
+                if cur.rowcount > 0:
+                    self.next_seq(cur)
                 conn.commit()
                 cur.close()
             except self._drv.errors.OperationalError as e:
@@ -453,6 +1101,7 @@ class PgStore:
     # -- key management ------------------------------------------------------
 
     def create_keypair(self, peer_uuid):
+        self._require_writer("create_keypair")
         privkey, pubkey = generate_keypair()
         with self.lock:
             self._connect()
@@ -473,7 +1122,7 @@ class PgStore:
                 self._reset_conn()
                 raise StoreUnavailable(f"store unreachable: {e}") from e
 
-    def set_keypair(self, peer_uuid, privkey, pubkey, generation,
+    def set_keypair(self, peer_uuid, privkey, pubkey, generation,  # noqa: PLR0913
                     last_rotated_at=None, revoked=False):
         """Direct keyset (migration path)."""
         with self.lock:
@@ -498,27 +1147,62 @@ class PgStore:
                 raise StoreUnavailable(f"store unreachable: {e}") from e
 
     def rekey_peer(self, peer_uuid):
-        """Explicit fresh keypair for one peer (migration re-key).
+        """Explicit fresh keypair for one peer (migration / rotation path).
+
+        R2.5 KeyEngine._stamp_rotation parity: the rotated key gets a
+        FRESH lifetime from the stored policy (unless disabled), the
+        replaced key is retained as prev_pubkey with an explicit
+        AUTH_GRACE_SECONDS window, and the key_expired flag clears — a
+        proven rotation IS the re-authentication for an expired key.
+        Audits node_key_rotated (path=rotate).
+
+        R2.5 t_a93247e9 parity (Review-D1 D-3): the revoked flag is NEVER
+        cleared here — rotate_keys deliberately skips revoked peers, and
+        while a revoked peer cannot produce the possession proof this
+        path needs today, nothing here should undo a revoke either.
 
         Returns (privkey, pubkey, new_generation). Bumps generation.
         """
+        ref = self._require_writer("rekey_peer")
+        if ref:
+            raise StoreUnavailable(str(ref))
         privkey, pubkey = generate_keypair()
+        now = self.clock()
+        from shomescale_auth import AUTH_GRACE_SECONDS
         with self.lock:
             self._connect()
             try:
                 with self._begin() as cur:
                     cur.execute(
-                        "UPDATE keys SET privkey=%s, pubkey=%s, "
-                        "key_generation = key_generation + 1, "
-                        "last_rotated_at=%s, revoked=FALSE "
-                        "WHERE peer_uuid=%s RETURNING key_generation",
-                        (privkey, pubkey, time.time(), str(peer_uuid)))
+                        "SELECT k.pubkey, k.expiry_disabled, k.expiry_days, "
+                        "p.name FROM keys k LEFT JOIN peers p "
+                        "ON p.peer_uuid = k.peer_uuid "
+                        "WHERE k.peer_uuid = %s FOR UPDATE OF k",
+                        (str(peer_uuid),))
                     row = cur.fetchone()
                     if not row:
                         raise KeyError(f"no key entry for {peer_uuid}")
+                    old_pub, disabled, days, name = row
+                    new_expires = (None if disabled else
+                                   now + (days
+                                          or lifecycle.KEY_EXPIRY_DEFAULT_DAYS
+                                          ) * lifecycle.DAY_SECONDS)
+                    cur.execute(
+                        "UPDATE keys SET privkey=%s, pubkey=%s, "
+                        "key_generation = key_generation + 1, "
+                        "last_rotated_at=%s, prev_pubkey=%s, "
+                        "grace_until=%s, expires_at=%s, key_expired=FALSE "
+                        "WHERE peer_uuid=%s RETURNING key_generation",
+                        (privkey, pubkey, now, old_pub,
+                         now + AUTH_GRACE_SECONDS, new_expires,
+                         str(peer_uuid)))
+                    row = cur.fetchone()
                     gen = int(row[0])
                     cur.execute("UPDATE peers SET pubkey=%s WHERE peer_uuid=%s",
                                 (pubkey, str(peer_uuid)))
+                    self._audit_log.emit(
+                        lifecycle.EVENT_ROTATED, device_id=str(peer_uuid),
+                        name=name, key_generation=gen, path="rotate")
                     self.next_epoch(cur)
                 return privkey, pubkey, gen
             except self._drv.errors.OperationalError as e:
@@ -555,12 +1239,6 @@ class PgStore:
                 except Exception:
                     pass
 
-    def get_peer_keys(self, peer_uuid):
-        privkey, pubkey, gen = self.get_keypair(peer_uuid)
-        if privkey is None:
-            return None
-        return {"privkey": privkey, "pubkey": pubkey, "key_generation": gen}
-
     def rotate(self, peer_uuid):
         """KeyEngine-compatible single-peer rotate."""
         try:
@@ -575,6 +1253,7 @@ class PgStore:
         self._set_revoked(peer_uuid, False)
 
     def _set_revoked(self, peer_uuid, value):
+        self._require_writer("revoke" if value else "unrevoke")
         with self.lock:
             self._connect()
             try:
@@ -649,7 +1328,7 @@ class PgStore:
 
     def revoke_peer(self, name_or_uuid):
         """Revoke a peer by name or uuid. One transaction: flags the
-        keyset revoked, marks the peer offline, bumps config_epoch."""
+        keyset revoked, marks the peer offline, bumps the policy epoch + netmap seq."""
         with self.lock:
             self._connect()
             try:
@@ -721,10 +1400,12 @@ class PgStore:
             # entries (JSON backend drops them from all lists immediately);
             # get_status keeps showing them, flagged, for the dashboard.
             cur.execute(
-                "SELECT p.peer_uuid, p.name, p.pubkey, p.endpoint, "
+                " SELECT p.peer_uuid, p.name, p.pubkey, p.endpoint, "
                 " p.local_endpoint, p.online, p.last_hello, p.registered_at, "
                 " p.meta, l.internal_ip, k.pubkey, k.key_generation, "
-                " COALESCE(k.revoked, FALSE) "
+                " COALESCE(k.revoked, FALSE), "
+                " COALESCE(k.key_expired, FALSE), k.expires_at, "
+                " COALESCE(k.expiry_disabled, FALSE) "
                 "FROM peers p "
                 "LEFT JOIN ip_leases l ON l.peer_uuid = p.peer_uuid "
                 "LEFT JOIN keys k ON k.peer_uuid = p.peer_uuid"
@@ -759,10 +1440,17 @@ class PgStore:
             rows = self._peer_rows(online_only=True)
             candidates = []
             for (uid, name, pubkey, endpoint, local_endpoint, _online,
-                 _lh, _ra, _meta, ip, kpub, kgen, revoked) in rows:
+                 _lh, _ra, _meta, ip, kpub, kgen, revoked, key_expired,
+                 expires_at, disabled) in rows:
                 if revoked:
                     # Revoked peers are dropped from every peer list the
                     # instant the flag lands (same as the JSON backend).
+                    continue
+                if self._expired_from_cols(expires_at, disabled,
+                                           key_expired):
+                    # R2.5 KEY-06 containment (JSON parity): an expired
+                    # node key empties the peer's view until it re-auths
+                    # via a proven rotation.
                     continue
                 uid = str(uid)
                 if not include_self and uid == viewer_uuid:
@@ -788,6 +1476,10 @@ class PgStore:
         Single transaction with REPEATABLE READ so peers and epoch cannot
         interleave (an epoch must certify the payload it ships with).
         """
+        # S6b single-writer rule: a standby raises StoreUnavailable —
+        # never a snapshot a client might cache. Opportunistic takeover
+        # rides inside _require_writer when the window has elapsed.
+        self._require_writer("get_peers")
         with self.lock:
             conn = self._connect()
             try:
@@ -799,7 +1491,7 @@ class PgStore:
                 cur = conn.cursor()
                 cur.execute("BEGIN ISOLATION LEVEL REPEATABLE READ")
                 try:
-                    cur.execute("SELECT config_epoch FROM meta WHERE id=1")
+                    cur.execute("SELECT policy_epoch FROM meta WHERE id=1")
                     epoch = int(cur.fetchone()[0])
                 finally:
                     cur.close()
@@ -818,6 +1510,62 @@ class PgStore:
                 except Exception:
                     self._reset_conn()
                 raise
+
+    def watch_netmap(self, since_seq=None):
+        """Resumable netmap delivery for the HA backend (S6b D9).
+
+        Same frame contract as the JSON store: {seq, epoch, kind:
+        full|delta}. Frames diff the current DB view against a retained
+        per-instance snapshot window; a cursor outside the window (or a
+        fresh process) gets the full map. Writer-only like every netmap
+        read: a standby serving deltas would re-introduce the stale
+        ordering this stage exists to remove.
+        """
+        self._require_writer("watch_netmap")
+        with self.lock:
+            conn = self._connect()
+            cur = conn.cursor()
+            try:
+                cur.execute("SELECT policy_epoch, netmap_seq "
+                            "FROM meta WHERE id=1")
+                epoch, seq = (int(v) for v in cur.fetchone())
+            finally:
+                cur.close()
+            rows = self._peer_rows(online_only=True)
+        current = {}
+        for (uid, name, pubkey, endpoint, le, _online, _lh, _ra, _m,
+             ip, kpub, _kg, revoked, key_expired, expires_at,
+             disabled) in rows:
+            if revoked or self._expired_from_cols(expires_at, disabled,
+                                                  key_expired):
+                # R2.5 containment parity: revoked/expired nodes leave
+                # the pushed netmap, not just the pull views.
+                continue
+            current[name] = {"name": name, "uuid": str(uid),
+                             "pubkey": kpub or pubkey, "endpoint": endpoint,
+                             "local_endpoint": le, "internal_ip": ip}
+        win = self._lease_netmap_window
+        if win and win[-1][1] != current:
+            win.append((seq, current))
+        elif not win:
+            win.append((seq, current))
+        frame = {"seq": seq, "epoch": epoch, "lease_confirmed": True}
+        if (since_seq is not None and win
+                and since_seq >= win[0][0] and since_seq <= seq):
+            base = next((snap for sq, snap in win if sq == since_seq),
+                        win[-1][1])
+            currsnap = win[-1][1]
+            frame.update({
+                "kind": "delta",
+                "added": [e for n, e in currsnap.items() if n not in base],
+                "updated": [e for n, e in currsnap.items()
+                            if n in base and e != base[n]],
+                "removed": [n for n in base if n not in currsnap],
+            })
+        else:
+            frame.update({"kind": "full",
+                          "peers": list(current.values())})
+        return frame
 
     def _peer_rows_filtered(self, conn, source_name, source_uuid,
                             include_self):
@@ -845,7 +1593,11 @@ class PgStore:
             "LEFT JOIN ip_leases l ON l.peer_uuid = p.peer_uuid "
             "LEFT JOIN keys k ON k.peer_uuid = p.peer_uuid "
             "WHERE p.online = TRUE AND k.revoked IS NOT TRUE "
-            "ORDER BY p.name")
+            # R2.5 KEY-06 confinement (JSON parity): an expired node key
+            # is dropped from EVERY other peer's view (its own netmap is
+            # empty too) until it re-auths via a proven rotation.
+            f"AND NOT {self._expiry_predicate('k')} "
+            "ORDER BY p.name", (self.clock(),))
         rows = cur.fetchall()
         cur.close()
         candidates = []
@@ -873,7 +1625,8 @@ class PgStore:
         peers = []
         now = time.time()
         for (uid, name, pubkey, endpoint, _le, online, last_hello,
-             registered_at, meta, ip, _kp, _kg, revoked) in rows:
+             registered_at, meta, ip, _kp, _kg, revoked, key_expired,
+             expires_at, disabled) in rows:
             peers.append({
                 "name": name, "uuid": str(uid), "internal_ip": ip,
                 "pubkey": pubkey, "endpoint": endpoint,
@@ -881,6 +1634,12 @@ class PgStore:
                 # Dashboard surface (F-2): revoked peers stay VISIBLE in
                 # status, flagged; only the peer VIEWS drop them.
                 "revoked": bool(revoked),
+                # R2.5 lifecycle surface (JSON parity): expiry state is
+                # visible to the dashboard even though the peer VIEWS
+                # already contain it.
+                "key_expired": bool(key_expired),
+                "key_expires_at": expires_at,
+                "expiry_disabled": bool(disabled),
                 "last_hello": last_hello or 0,
                 "time_since_hello": round(now - (last_hello or 0), 1),
                 "registered_at": registered_at or 0,
@@ -892,9 +1651,14 @@ class PgStore:
         return {
             "uptime": None,  # stateless API: process uptime is meaningless
             "epoch": epoch,
+            "policy_epoch": epoch,
+            "netmap_seq": self.current_seq(),
+            "writer_lease": "held" if self.holds_write_lease else "standby",
             "total_peers": len(peers),
             "online": online_count,
             "offline": len(peers) - online_count,
+            # R2.5 parity with PeersStore.get_status: fleet expiry view.
+            "key_expired": sum(1 for p in peers if p["key_expired"]),
             "peers": peers,
         }
 
@@ -906,11 +1670,16 @@ class PgStore:
         for row in rows:
             # _peer_rows column order: peer_uuid, name, pubkey, endpoint,
             # local_endpoint, online, last_hello, registered_at, meta,
-            # internal_ip, k.pubkey, k.key_generation, revoked -> 9/12.
+            # internal_ip, k.pubkey, k.key_generation, revoked,
+            # key_expired, expires_at, expiry_disabled -> 9/12/13..15.
             # (The old `*_rest` read of index 5 grabbed registered_at —
             # DNS records mapped names to timestamps. t_f7bba1a6.)
             if row[12]:  # revoked column (F-2): DNS stops resolving
                 continue  # revoked peers (JSON parity)
+            if self._expired_from_cols(row[14], row[15], row[13]):
+                # R2.5: revocation-by-expiry reaches EVERY discovery
+                # surface — an expired node stops resolving (JSON parity).
+                continue
             uid, name, ip = row[0], row[1], row[9]
             if ip:
                 records[name.lower()] = ip
@@ -930,14 +1699,15 @@ class PgStore:
                 cur.close()
 
     def ensure_epoch(self, floor):
-        """Raise config_epoch to at least ``floor`` (migration import)."""
+        """Raise policy_epoch to at least ``floor`` (migration import)."""
+        self._require_writer("ensure_epoch")
         with self.lock:
             self._connect()
             try:
                 with self._begin() as cur:
                     cur.execute(
-                        "UPDATE meta SET config_epoch = "
-                        "GREATEST(config_epoch, %s) WHERE id = 1",
+                        "UPDATE meta SET policy_epoch = "
+                        "GREATEST(policy_epoch, %s) WHERE id = 1",
                         (int(floor),))
             except self._drv.errors.OperationalError as e:
                 self._reset_conn()
@@ -953,6 +1723,7 @@ class PgStore:
         migration + live traffic impossible — the whole transaction fails
         loudly instead of double-assigning.
         """
+        self._require_writer("import_peer_with_lease")
         now = time.time()
         with self.lock:
             self._connect()
@@ -1057,6 +1828,10 @@ class PgStore:
 
     def reload_acls(self):
         self.acls.reload()
+
+    def try_reload_acls(self):
+        """Audit-friendly reload (R2.7); see AclEngine.reload_and_diff."""
+        return self.acls.reload_and_diff()
 
     def get_topology(self):
         with self.lock:

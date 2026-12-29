@@ -131,11 +131,28 @@ fixed and tested (see `docs/dashboard-security.md`, `tests/test_web_security.py`
 
 ## Residual / accepted risks (explicit)
 
-* **No transport encryption (TLS) yet.** Passive sniffing reveals: register
-  responses (new peer's private key!), peer metadata, admin challenge nonces.
-  Active MitM can impersonate the *server* to a peer during register.
-  Mitigation pending: TLS or SSH-tunnel the control port; enrollment token
-  limits rogue registrations. *This is the highest-value next hardening step.*
+* **Transport encryption: TLS 1.3 with pinned server identity (R2.1).**
+  The coordination port (TCP/10000) is TLS-only by default: TLS 1.3 minimum,
+  ALPN `shomescale/2`, self-signed certificate (SAN = server node name +
+  tailnet DNS name, or operator-supplied via `--tls-cert/--tls-key`) whose
+  sha256 fingerprint the client **pins** — TOFU-on-first-register, hard
+  reject (`pinned_cert_mismatch`) on mismatch, exactly like Tailscale's
+  client-verified/pinnable coordination certificate. The auth-v1
+  challenge/response runs INSIDE TLS (defence in depth). Residuals accepted
+  for one release:
+    * `--allow-plaintext` (server) + `--insecure-plaintext` (client) keep a
+      **deprecated, per-connection-logged** plaintext hatch so the existing
+      Pis can migrate; it is removed next release. Do not run with it on.
+    * **Register responses still carry the server-minted WireGuard private
+      key** (key escrow, next bullet). TLS now protects it from passive
+      sniffing and passive-MITM; the escrow itself is retired by R2.2
+      (client-generated keys). Every delivery emits an `AUDIT register
+      privkey-delivered` event, flagged when it went over deprecated
+      plaintext.
+    * Pinning is TOFU on first register: an attacker who already holds a
+      MITM position at the *first* registration can still substitute a
+      certificate. Out-of-band pinning (`--server-fingerprint`, printed by
+      `server cert show` at startup) closes this.
 * **Server is a key escrow by design**: it can sign as any peer. Compromise of
   the server host = full mesh compromise. Hardening `keystore.json` (0600)
   and host security are the compensating controls. Client-generated keypairs
@@ -166,6 +183,47 @@ fixed and tested (see `docs/dashboard-security.md`, `tests/test_web_security.py`
   per-identity limiter; a per-uuid/per-admin-id second bucket would be the
   upgrade if co-tenant lockout ever matters.
 * DoS on TCP/10000 (connection churn) unmitigated beyond message-size limit.
+
+## Tailnet lock (R2.6) — threat delta
+
+New surface: three peer actions (`lock_aum_publish`, `lock_aum_since`,
+`nodekey_sig_publish`), the `hello`/`get_peers` lock advertisement
+fields, the relay sidecar (`lock.json`, 0600, written via the
+O_EXCL path), node-local `state/locked_out.json` (0600), and the
+`client lock` CLI. The coordinator holds NO TLK private key; it is an
+opaque carrier (size cap + parsability only).
+
+* **Malicious/compromised coordinator cannot forge**: an AUM signed by
+  an untrusted TLK is stored opaquely but never applied by any node
+  (sig-first validation, white-paper order); a node-key signature under
+  a foreign TLK fails `verify_peer` at the current head; a rollback or
+  AUM-drop fails because nodes keep their own TKA and replay
+  monotonically. Node keys may rotate freely without TLK compromise
+  (rotation is device-signed enrollment, not a chain event).
+* **Oracle bounding**: `nodekey_sig_publish` refuses subjects that are
+  not a registered peer's CURRENT node key — the carrier cannot be
+  used to pre-vouch attacker keys. The sig VALUE remains node-verified
+  regardless; the gate only bounds storage.
+* **Coordinator CAN withhold** the chain/AUMs: DoS only (new nodes
+  cannot adopt; existing nodes keep enforcing their own head). Accepted
+  and documented (also in `docs/LOCK-DEMO.md`).
+* **TOFU at enablement** (accepted): a coordinator compromised BEFORE
+  a node's first-ever sync can bootstrap a fake chain that the node
+  adopts as first-sight. Mitigation: adoption is one-time, logged
+  loudly with the head hash, and `lock verify` exists precisely for
+  out-of-band comparison; after adoption, divergence is loud and never
+  silent.
+* **Lock vs device approval**: mutually exclusive in BOTH directions
+  (`set_require_approval(ON)` refused with `lock_active` while a live
+  chain exists; `lock init` refused while the gate is ON, enforced via
+  the `approval_gate` advertisement).
+* **Disablement**: secrets are Argon2id-checked locally; only digests
+  travel. The disable AUM still needs a trusted-TLK signature — the
+  secret alone is necessary, not sufficient. Local `local-disable` is
+  per-node, audited, and does not weaken other nodes.
+* **HA / Postgres backend carries no relay**: lock actions return an
+  explicit `not_supported` error (never a silent no-op) and the daemon
+  warns once that the chain cannot replicate on that backend.
 
 ## Out of scope (separate tracked findings)
 

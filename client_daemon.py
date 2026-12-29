@@ -11,20 +11,37 @@ import time
 import shared
 from shomescale_ha import (EpochGuard, FailoverManager, load_peer_cache,
                            save_peer_cache, servers_from_config)
-from client_wireguard import (ensure as ensure_wg, generate_conf, get_local_ip, is_up,
+from client_wireguard import (ensure as ensure_wg, generate_conf, get_local_ip, is_configured, is_up,
                                verify_listening_port, restart as wg_restart,
                                update as wg_update, wg_down)
-from client_dns import setup_dns, clean_dns, materialize_peer_dns
+from client_dns import (setup_dns, clean_dns, resync_dns,
+                        materialize_peer_dns,
+                        apply_dns_policy, load_dns_policy, PEER_HOSTS)
+import client_dns
+import client_stub
+import client_settings_ui
 from client_features import load_features, log_effective_features
 from client_routes import RouteManager
 from client_router import RouterApplier, enumerate_interfaces, \
     candidate_routes, filter_local_overlaps
-from client_path import PathManager
+from client_path import HYSTERESIS, PathManager
 import client_nat
+import shomescale_lock as lockmod
 
 logger = logging.getLogger("shomescale-daemon")
 
 _stop_requested = False
+
+# P4: device-local stub surface entry points as MODULE attributes (same
+# patchable convention as client_dns.STUB_PLACER): daemon-loop tests that
+# simulate a proven tunnel must never touch real host addressing.
+STUB_PLACER = client_stub.place
+STUB_UI_START = client_settings_ui.start
+STUB_UI_SHUTDOWN = client_settings_ui.shutdown
+
+# P3: how often the applied resolver state is re-asserted (DHCP-renew /
+# manager-restart drift recovery).
+DNS_RESYNC_INTERVAL = 60
 
 
 class PeerRevokedError(RuntimeError):
@@ -36,27 +53,105 @@ def _signal_handler(signum, frame):
     _stop_requested = True
     logger.info("Received signal %d, stopping gracefully.", signum)
 
+
+def _write_route_ha_diag(path, route_mgr, route_ha):
+    """S2b: persist the route-HA snapshot `shomescale diag` reads.
+
+    The hairpin line is the standby footgun made visible (R1 §2.8/D10):
+    a router that advertises a prefix AND sees it served via a peer is
+    suppressing the tunnel route instead of hairpinning its own LAN.
+    """
+    line = ("route-ha-hairpin: %s SUPPRESSED (own advertised prefix served "
+            "via tunnel — standby)" % ",".join(sorted(route_mgr.hairpin_suppressed))
+            if route_mgr.hairpin_suppressed else "route-ha-hairpin: clear")
+    doc = {"line": line,
+           "policy": route_ha.get("policy"),
+           "failover_s": route_ha.get("failover_s"),
+           "settle_s": route_ha.get("settle_s"),
+           "prefixes": route_ha.get("prefixes") or [],
+           "blackholes": sorted(route_mgr.blackholes),
+           "hairpin_events": route_mgr.hairpin_events}
+    try:
+        tmp = path + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(doc, f, sort_keys=True)
+        os.replace(tmp, path)
+    except OSError as e:
+        logger.warning("could not persist route-HA diag: %s", e)
+
+
 def load_config(config_file):
-    if os.path.exists(config_file):
-        with open(config_file) as f:
-            return json.load(f)
-    return None
+    import shomescale_state
+    obj, recovered = shomescale_state.read_json_with_fallback(config_file)
+    if recovered:
+        logger.warning("config %s missing/corrupt; recovered from %s",
+                       config_file, recovered)
+    return obj
+
+# R2.1 TLS transport options for the daemon: populated from config.json by
+# run() at daemon start; every send_request inherits them. An EMPTY dict
+# means the legacy plaintext harness mode used by embedded unit tests —
+# production daemons always go through run(), which sets these explicitly
+# (tls=True unless config.server_plaintext opted into the hatch).
+_TLS_OPTS: "dict[str, object]" = {}
+
+
+def _transport_from_config(config):
+    """Derive R2.1 transport kwargs from config.json (pin / plaintext)."""
+    global _TLS_OPTS
+    insecure = bool((config or {}).get("server_plaintext"))
+    _TLS_OPTS = {
+        "server_fingerprint": (config or {}).get("server_fingerprint"),
+        "insecure_plaintext": insecure,
+        "tls": not insecure,
+    }
+    if not (config or {}).get("server_fingerprint") and not insecure:
+        logger.warning(
+            "Server certificate is NOT pinned (TOFU). Re-register with "
+            "--server-fingerprint or copy server.crt's sha256 into "
+            "config.json['server_fingerprint'] to pin server identity.")
+    return _TLS_OPTS
+
 
 def send_request(server_host, server_port, req, timeout=10, peer_auth=None):
     """Send a JSON request to the server, transparently authenticating.
 
     peer_auth: {"uuid": ..., "privkey": ...} - proves possession of our
     WireGuard private key (shomescale-auth-v1 wg-keyproof). The key itself
-    is never sent.
+    is never sent. Transport: TLS 1.3 with pinned server identity per
+    _TLS_OPTS (R2.1).
+
+    S6b HA-03: failures are TYPED. A dead/unreachable control plane and a
+    503 store_unavailable response (standby without the write lease) both
+    raise StoreUnavailable instead of leaking a raw socket error — every
+    caller (add/remove/ACL-change/get_peers) rides this same clean-fail
+    contract, and the daemon loop treats it like a connection failure:
+    back off, fail over, stay on the cached peer set.
     """
     from shomescale_auth import authed_request
-    return authed_request(server_host, server_port, req,
-                          peer=peer_auth, timeout=timeout)
+    from shomescale_ha import StoreUnavailable
+    try:
+        resp = authed_request(server_host, server_port, req,
+                              peer=peer_auth, timeout=timeout, **_TLS_OPTS)
+    except StoreUnavailable:
+        raise
+    except OSError as e:
+        raise StoreUnavailable(
+            "control plane unreachable (%s:%s): %s" % (server_host,
+                                                       server_port, e)) from e
+    if isinstance(resp, dict) and resp.get("code") == 503:
+        raise StoreUnavailable(
+            "store_unavailable from %s:%s: %s" % (server_host, server_port,
+                                                  resp.get("msg", "")))
+    return resp
 
 def fetch_my_keys(server_host, server_port, node_id, peer_auth=None):
     """Fetch current keypair from server. Updates config if server gen is newer.
 
     Raises PeerRevokedError when the server reports this node revoked.
+    A v2 (client-generated key) peer gets no private material back: the
+    server answers `rotation_required` plus the current generation, and
+    the daemon must drive v2_key_sync() itself.
     """
     keys_resp = send_request(server_host, server_port, {
         "action": "get_keys", "uuid": node_id
@@ -65,20 +160,115 @@ def fetch_my_keys(server_host, server_port, node_id, peer_auth=None):
         raise PeerRevokedError(keys_resp.get("msg", "Peer revoked"))
     if keys_resp["status"] == "ok" and "keys" in keys_resp:
         return keys_resp["keys"]
+    if keys_resp.get("code") == "rotation_required":
+        return {"rotation_required": True,
+                "key_generation": keys_resp.get("key_generation", 0)}
+    if keys_resp.get("key_expired") or keys_resp.get("code") == "key_expired":
+        # R2.5: the node key is out of life. Credentials are NOT
+        # fetchable; the daemon must drive a proven rotate to
+        # re-authenticate (admin extend is the offline rescue).
+        return {"key_expired": True,
+                "key_generation": keys_resp.get("key_generation", 0)}
     return None
+
+
+def _save_config(config_file, config):
+    # G7 / QA-L DEP-01: route through the single crash-proof writer
+    # (tmp+fsync+os.replace, rotating .bak{1..5}); mode 0600 matches the
+    # old explicit chmod. The live path is never opened for direct write.
+    import shomescale_state
+    shomescale_state.write_json_atomic(config_file, config)
+
+
+def v2_key_sync(server_host, server_port, config, config_file, peer_auth,
+                migrate=False):
+    """Client-side node-key rotation for key hierarchy v2 (R2.2).
+
+    Generates a fresh node key and proves possession of BOTH keys, as
+    Tailscale does for key replacement: the CURRENT node key answers the
+    auth-v1 wg-keyproof challenge, and the DEVICE key signs the canonical
+    rotate message bound to this connection's server nonce.
+
+    migrate=True is the one-time hop off the legacy server escrow: the
+    auth envelope is answered with the old (server-minted) private key
+    still held in config.json and the rotate message carries device_pub
+    for the first device binding; the server then DELETES its quarantined
+    private key. The node keeps its uuid, IP, name and ACL position.
+
+    Returns True when the server accepted the new node key and local
+    state was updated.
+    """
+    import shomescale_identity as ident
+    from shomescale_auth import authed_request
+    state_dir = os.path.dirname(config_file) or "."
+    device_pub, device_seed = ident.load_or_create_device_key(state_dir)
+    if migrate:
+        # The current (server-minted) key rides the auth envelope from
+        # config.json; our fresh node key is only PERSISTED once the
+        # server accepts it — a half-written node.key the server has
+        # never seen would poison the next boot.
+        old_pub = config.get("pubkey") or ident.node_pub_for(
+            config["privkey"])
+    else:
+        _old_priv, old_pub = ident.load_or_create_node_key(state_dir)
+    new_priv = ident.new_node_key()
+    new_pub = ident.node_pub_for(new_priv)
+    uid = config["uuid"]
+
+    def proof_fields(server_nonce):
+        msg, sig = ident.sign_rotate(device_seed, uid, old_pub, new_pub,
+                                     server_nonce)
+        fields = {"new_node_pub": new_pub, "rotate": msg,
+                  "device_sig": sig}
+        if migrate:
+            fields["device_pub"] = device_pub
+        return fields
+
+    try:
+        resp = authed_request(server_host, server_port,
+                              {"action": "rotate", "uuid": uid},
+                              peer=peer_auth, proof_fields=proof_fields)
+    except Exception as e:
+        # Coordinator unreachable / protocol too old to even answer /
+        # unusable local state: migration is opportunistic, the node
+        # keeps its current keys and retries next boot.
+        logger.info("v2 migration attempt failed (continuing as-is): %s", e)
+        return False
+    if resp.get("status") != "ok":
+        logger.warning("v2 node-key rotation not accepted (%s): %s",
+                       resp.get("code") or resp.get("status"),
+                       resp.get("msg", ""))
+        return False
+    ident.save_node_key(state_dir, new_priv)
+    config["pubkey"] = new_pub
+    config["key_generation"] = resp.get("key_generation",
+                                        config.get("key_generation", 0) + 1)
+    config["key_schema"] = 2
+    if resp.get("device_id"):
+        config["device_id"] = resp["device_id"]
+    if config.get("privkey"):
+        config["privkey"] = ""  # drop the local copy of the old escrowed key
+    _save_config(config_file, config)
+    peer_auth["privkey"] = new_priv
+    logger.info("Node key rotated client-side (gen %s, device %s)",
+                config["key_generation"], config.get("device_id", uid))
+    return True
 
 
 def handle_revocation(config_file, wg_conf_file=None):
     """This node was revoked: remove local WireGuard state.
 
     Brings the interface down (which removes keys/routes from the kernel),
-    deletes the WG config file, and wipes the private key from config.json.
+    deletes the WG config file, wipes the private key from config.json AND
+    destroys the durable peer cache + epoch file (S6b KEY-05: a revoked
+    node's cached mesh must not survive to be advertised on a later boot —
+    the durable cache can never outlive the key that certified it).
     """
     logger.error("REVOKED by server: tearing down local WireGuard state.")
     if wg_conf_file is None:
         wg_conf_file = os.path.join(os.path.dirname(config_file), "wg0.conf")
     try:
-        if is_up():
+        if is_configured():
             wg_down(wg_conf_file)
     except Exception as e:
         logger.warning("WireGuard teardown failed: %s", e)
@@ -86,29 +276,227 @@ def handle_revocation(config_file, wg_conf_file=None):
         clean_dns()
     except Exception as e:
         logger.warning("DNS cleanup failed: %s", e)
-    for path in (wg_conf_file,):
+    state_dir = os.path.dirname(config_file)
+    for path in (wg_conf_file,
+                 os.path.join(state_dir, "peers_cache.json"),
+                 os.path.join(state_dir, "epoch.json")):
         try:
             if os.path.exists(path):
                 os.remove(path)
         except OSError:
             pass
+    logger.error("Durable peer cache and epoch file destroyed with the "
+                 "revoked identity (they must never outlive the key).")
+    # Key hierarchy v2: the node identity lives in state files — a
+    # revoked node must lose them too, or revocation is decorative.
+    # Re-enrollment mints fresh device/node keys (the server refuses the
+    # revoked device record anyway).
+    try:
+        import shomescale_identity as ident
+        for name in (ident.NODE_KEY_FILE, ident.DEVICE_KEY_FILE):
+            p = os.path.join(state_dir, name)
+            if os.path.exists(p):
+                os.remove(p)
+    except Exception as e:
+        logger.warning("Could not remove local key files: %s", e)
     try:
         config = load_config(config_file)
         if config:
             config["privkey"] = ""
-            with open(config_file, "w") as f:
-                json.dump(config, f, indent=2)
-                os.chmod(config_file, 0o600)
+            _persist_config(config, config_file)
     except Exception as e:
         logger.warning("Could not wipe private key from config: %s", e)
 
+def lock_filter_peers(engine, peers, state_dir):
+    """R2.6 data-path enforcement: split the netmap by node-key sig.
+
+    A peer whose node key does NOT carry a valid approval signature from
+    a TLK trusted at OUR local head never reaches wg0, dnsmasq or the
+    peer cache. Dropped peers are written to state/locked_out.json with
+    the EXACT approval command an operator must run on a signing node.
+    Pure over `peers`; the only side effect is the locked_out report.
+    """
+    kept, dropped = [], []
+    for p in peers:
+        (kept if engine.verify_peer(p) else dropped).append(p)
+    locked_out = [{"pubkey": p.get("pubkey"), "name": p.get("name"),
+                   "cmd": "client lock sign nodekey:%s tlpub:%s"
+                          % (p.get("pubkey"), engine.tlpub)}
+                  for p in dropped]
+    shared.write_private_json(
+        os.path.join(state_dir, lockmod.LOCKED_OUT_FILE),
+        {"updated": time.time(), "head": engine.head(),
+         "peers": locked_out})
+    return kept, locked_out
+
+
 def _persist_config(config, config_file):
-    with open(config_file, "w") as f:
-        json.dump(config, f, indent=2)
-    os.chmod(config_file, 0o600)
+    # G7 / QA-L DEP-01: single crash-proof writer (tmp+fsync+os.replace,
+    # rotating .bak{1..5}). The live path is never opened for direct write.
+    import shomescale_state
+    shomescale_state.write_json_atomic(config_file, config)
+
+
+def _write_path_state(nat_mgr, config_file, force=False):
+    """Persist the ladder snapshot for ``shomescale diag`` (D12: surface the
+    per-peer tier + evidence locally, not just to the control plane).
+
+    Best-effort and throttled: diagnostics must never take the data plane
+    down. A temp-file-plus-rename keeps readers off half-written JSON.
+    """
+    now = time.time()
+    if not force and now - getattr(nat_mgr, "_s4b_last_write", 0.0) < 5.0:
+        return
+    nat_mgr._s4b_last_write = now
+    try:
+        payload = {"thresholds": dict(HYSTERESIS), "updated": now,
+                   "peers": nat_mgr.state_snapshot()}
+        dst = os.path.join(os.path.dirname(config_file), "path_state.json")
+        tmp = dst + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(payload, f, indent=1, sort_keys=True)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, dst)
+    except OSError as e:
+        logger.warning("path_state write failed: %s", e)
 
 
 def run(config, config_file, server_host=None, server_port=None):
+    """Public entry: scope the R2.1 transport policy to this run().
+
+    _TLS_OPTS is process-global so that every helper in the daemon loop
+    inherits the pin/plaintext policy; scoping it to run()'s lifetime (and
+    resetting to the legacy-harness default on exit) keeps embedded tests
+    that call fetch_my_keys/send_request directly unaffected by a
+    previously-executed run().
+    """
+    try:
+        return _run_daemon(config, config_file, server_host, server_port)
+    finally:
+        global _TLS_OPTS
+        _TLS_OPTS = {}
+
+
+# ---------------------------------------------------------------------------
+# P7 observability: /metrics endpoint, health object, snapshot files
+# ---------------------------------------------------------------------------
+
+def _state_dir(config_file):
+    return os.path.dirname(os.path.abspath(config_file)) or "."
+
+
+def _wg_transfer_snapshot(interface):
+    """{pubkey: (rx, tx)} from `wg show` — empty when wg is absent/down."""
+    import client_path
+    rc, text = client_path.default_runner(
+        ["wg", "show", interface, "transfer"])
+    if rc != 0:
+        return {}
+    return client_path.parse_transfer(text)
+
+
+def _init_observability(config, config_file):
+    """Build the P7 registries and (when configured) start /metrics.
+
+    ``metrics_port`` in config.json enables the scrape endpoint; the bind
+    is guarded to loopback or the reserved CGNAT range (G4) — a bad bind
+    disables metrics with an error, never kills the mesh. Health is
+    restored from the last snapshot so a restart does not erase an
+    active condition.
+    """
+    import shomescale_health
+    import shomescale_metrics
+    metrics = shomescale_metrics.get_default_registry()
+    health = shomescale_health.HealthRegistry()
+    state = _state_dir(config_file)
+    paths = {
+        "health": os.path.join(state, "health.json"),
+        "metrics": os.path.join(state, "metrics.prom"),
+    }
+    health.load(paths["health"])
+    port = int(config.get("metrics_port") or 0)
+    if port > 0:
+        try:
+            bind = config.get("metrics_bind", "127.0.0.1")
+            shomescale_metrics.MetricsHTTPServer(
+                metrics, host=bind, port=port).serve_in_thread()
+            logger.info("P7 /metrics listening on http://%s:%d%s",
+                        bind, port, shomescale_metrics.METRICS_PATH)
+        except ValueError as e:
+            logger.error("metrics endpoint disabled: %s", e)
+    # P8: flow visibility is OFF by default — the store is not even
+    # constructed unless flows_enabled is true, so a disabled node pays
+    # zero (no file, no rows, no per-packet call site active).
+    flows = None
+    if config.get("flows_enabled"):
+        import shomescale_flows
+        try:
+            flows = shomescale_flows.FlowStore(
+                os.path.join(state, "flows.db"),
+                node=str(config.get("uuid") or "local"),
+                retention_days=float(config.get(
+                    "flows_retention_days",
+                    shomescale_flows.DEFAULT_RETENTION_DAYS)),
+                max_rows=int(config.get(
+                    "flows_max_rows", shomescale_flows.DEFAULT_MAX_ROWS)),
+                exit_fields=bool(config.get("flows_exit_fields", False)))
+            logger.info("P8 flow visibility ON (retention %.1fd, cap %d, "
+                        "exit fields %s)", flows.retention_days,
+                        flows.max_rows, flows.exit_fields)
+        except (shomescale_flows.FlowError, ValueError, OSError) as e:
+            logger.error("flow visibility disabled: %s", e)
+    return metrics, health, paths, flows
+
+
+def _obs_tick(metrics, health, paths, nat_mgr, apply_state, flows=None):
+    """One observability refresh: gauges, health sync, snapshot files."""
+    import shomescale_metrics
+    if is_up():
+        health.clear_code("interface_down")
+    else:
+        health.add("interface_down")
+    try:
+        transfer = _wg_transfer_snapshot(shared.WG_INTERFACE)
+        if nat_mgr is not None:
+            path_of = nat_mgr.path_labels()
+        else:
+            path_of = {pub: "direct_ipv4" for pub in transfer}
+        metrics.update_transfer(transfer, path_of)
+    except Exception as e:
+        logger.debug("wg transfer snapshot failed: %s", e)
+    peers = apply_state.get("peers")
+    if peers is not None:
+        blocked = 0
+        if nat_mgr is not None:
+            try:
+                blocked = sum(
+                    1 for s in nat_mgr.state_snapshot().values()
+                    if s.get("state") == "blocked")
+            except Exception:
+                blocked = 0
+        online = max(0, len(peers) - blocked)
+        metrics.set("shomescaled_peer_connections", online,
+                    {"state": "online"})
+        metrics.set("shomescaled_peer_connections", blocked,
+                    {"state": "offline"})
+    health.publish_to(metrics)
+    try:
+        shomescale_metrics.write_textfile(paths["metrics"],
+                                          metrics.render())
+        health.save(paths["health"])
+    except OSError as e:
+        logger.warning("observability snapshot write failed: %s", e)
+    if flows is not None:
+        # P8: flush the accumulator and enforce retention every tick —
+        # both are indexed deletes, negligible next to the wg snapshot.
+        try:
+            flows.flush()
+            flows.prune()
+        except Exception as e:
+            logger.warning("flow retention/prune failed: %s", e)
+
+
+def _run_daemon(config, config_file, server_host=None, server_port=None):
     """Main daemon: heartbeat + peer sync + DNS + key rotation, with HA.
 
     HA behaviour (design §4.6.3–4.6.5):
@@ -122,6 +510,9 @@ def run(config, config_file, server_host=None, server_port=None):
         *.shomescale resolution.
     Identifies to server via UUID for collision-proof tracking.
     """
+    # R2.1: transport policy (TLS + pin, or the explicit plaintext hatch)
+    # comes from config.json and applies to every request this daemon makes.
+    _transport_from_config(config)
     ensure_wg()
 
     signal.signal(signal.SIGTERM, _signal_handler)
@@ -129,18 +520,36 @@ def run(config, config_file, server_host=None, server_port=None):
 
     # Use UUID for identity if available (newer servers), fall back to name
     node_id = config.get("uuid") or config["name"]
-    # Authenticated identity for every coordination request (shomescale-auth-v1).
-    if not (config.get("uuid") and config.get("privkey")):
-        logger.error("config.json lacks uuid/privkey; server now requires "
-                     "authenticated requests. If this node was revoked, "
-                     "unrevoking it on the server does NOT restore local "
-                     "credentials — the daemon never re-registers itself. "
-                     "Recover manually (README 'Recovering a revoked node'): "
-                     "restore the escrowed keypair into config.json, or "
-                     "re-enroll this node via 'register' behind the "
-                     "enrollment gate.")
+    # Authenticated identity for every coordination request
+    # (shomescale-auth-v1). Key hierarchy v2 (R2.2): the node key comes
+    # from the local state/node.key, NEVER from the server. A legacy node
+    # whose config still holds the server-minted private key makes a
+    # one-time migration attempt now (proving BOTH the old node key and a
+    # fresh device key); if that cannot complete this run the node keeps
+    # operating on the legacy dual-accept path.
+    import shomescale_identity as ident
+    state_dir = os.path.dirname(config_file) or "."
+    has_node_key = os.path.exists(os.path.join(state_dir,
+                                               ident.NODE_KEY_FILE))
+    if config.get("uuid") and config.get("privkey") and not has_node_key:
+        peer_auth = {"uuid": config["uuid"], "privkey": config["privkey"]}
+        if v2_key_sync(server_host, server_port, config, config_file,
+                       peer_auth, migrate=True):
+            config = load_config(config_file)
+            logger.info("Migrated to client-generated keys; the server "
+                        "deleted its quarantined private key for this node")
+    elif has_node_key or config.get("key_schema") == 2:
+        node_priv, _node_pub = ident.load_or_create_node_key(state_dir)
+        peer_auth = {"uuid": config["uuid"], "privkey": node_priv}
+    else:
+        logger.error("config.json lacks uuid/privkey and no local node.key "
+                     "exists; server requires authenticated requests. If "
+                     "this node was revoked, unrevoking it on the server "
+                     "does NOT restore local credentials — the daemon "
+                     "never re-registers itself. Recover manually (README "
+                     "'Recovering a revoked node') or re-enroll via "
+                     "'register'.")
         return
-    peer_auth = {"uuid": config["uuid"], "privkey": config["privkey"]}
 
     # Detect local LAN IP for local mesh (direct LAN connections)
     local_ip = get_local_ip()
@@ -160,6 +569,9 @@ def run(config, config_file, server_host=None, server_port=None):
     state_dir = os.path.dirname(config_file) or "."
     epoch_file = os.path.join(state_dir, "epoch.json")
     peer_cache_file = os.path.join(state_dir, "peers_cache.json")
+    # S2b: route-HA snapshot `shomescale diag` reads (daemon writes,
+    # CLI read-only — same pattern as peers_cache.json).
+    route_ha_diag_file = os.path.join(state_dir, "route_ha.json")
 
     last_good_epoch = config.get("last_good_epoch")
     if last_good_epoch is None and os.path.exists(epoch_file):
@@ -174,7 +586,11 @@ def run(config, config_file, server_host=None, server_port=None):
     # candidates must verify their pinned identity before their epoch counts.
     failover = FailoverManager(servers_from_config(config), guard=guard)
 
-    cached = load_peer_cache(peer_cache_file)
+    # S6b: the cache is SEALED under our node key (HMAC integrity) — a
+    # local write-access attacker cannot edit the cached mesh and re-grant
+    # revoked peers without breaking the tag, and a cache can never be
+    # certified past our key's own expiry.
+    cached = load_peer_cache(peer_cache_file, node_key=config.get("privkey"))
     cached_peers = cached["peers"] if cached else []
     if cached and cached.get("epoch") is not None:
         if guard.last_good_epoch is None:
@@ -186,6 +602,17 @@ def run(config, config_file, server_host=None, server_port=None):
         materialize_peer_dns(cached_peers)
         logger.info("HA: restored %d cached peers (epoch %s) from disk",
                     len(cached_peers), cached.get("epoch"))
+    # P2: re-apply the CACHED dns policy at boot. DNS state lives in the
+    # netmap, but the rendered config and the policy cache are local —
+    # so a directory-server outage costs neither resolution nor policy
+    # (client-side materialisation decision, design §4.6.5).
+    cached_dns_policy = load_dns_policy()
+    if cached_dns_policy is not None:
+        apply_dns_policy(cached_dns_policy,
+                         accept_dns=config.get("accept_dns", True),
+                         hosts_file=PEER_HOSTS,
+                         zone_server=(servers_from_config(config) or
+                                      [{"host": None}])[0]["host"])
 
     def _server():
         s = failover.active_server
@@ -193,20 +620,156 @@ def run(config, config_file, server_host=None, server_port=None):
 
     def _persist_epoch():
         try:
-            with open(epoch_file, "w") as f:
-                json.dump({"last_good_epoch": guard.last_good_epoch}, f)
+            import shomescale_state
+            shomescale_state.write_json_atomic(
+                epoch_file, {"last_good_epoch": guard.last_good_epoch},
+                rotate=False)
         except OSError as e:
             logger.warning("Could not persist epoch: %s", e)
 
-    # Set up DNS forwarding (dnsmasq + resolv.conf). Materialised records
-    # answer first; the directory server is the fallback only.
-    active_host, active_port = _server()
-    setup_dns(active_host, server_dns_port=53)
+    # P3 (t_58bbde0e): DNS is applied ONLY once the session is proven:
+    # tunnel up AND at least one guard-accepted server payload. A daemon
+    # start against an unreachable directory server therefore leaves the
+    # host resolver state byte-unchanged and never starts dnsmasq
+    # (QA-L DNS-14). resync re-asserts the resolver after network
+    # changes (DHCP renew) via the active adapter.
+    payload_proven = {"ok": False}
+    dns_gate = {"applied": None, "resync_at": 0.0}
 
-    # Fetch current keypair from server (handles key rotation recovery).
+    def _dns_apply_once():
+        if dns_gate["applied"] is not None:
+            return
+        if not config.get("accept_dns", True):
+            dns_gate["applied"] = False
+            logger.info("accept_dns=false: device opted out of DNS "
+                        "management; nothing applied (rollback-only)")
+            try:
+                clean_dns()
+            except Exception as e:
+                logger.warning("declined-DNS cleanup pass failed: %s", e)
+            return
+        if not payload_proven["ok"]:
+            return
+        try:
+            up = is_up()
+        except Exception:
+            up = False
+        if not up:
+            logger.info("DNS apply deferred: tunnel not up yet")
+            return
+        try:
+            st = setup_dns(_server()[0], server_dns_port=53,
+                           accept_dns=True)
+        except Exception as e:
+            logger.error("DNS setup failed: %s", e)
+            return
+        dns_gate["applied"] = bool(st.get("applied"))
+        if st.get("applied"):
+            logger.info("DNS applied via %s adapter", st.get("adapter"))
+        else:
+            logger.warning("DNS not applied: %s", st.get("reason"))
+
+    def _dns_resync():
+        now = time.time()
+        if dns_gate["applied"] and now >= dns_gate["resync_at"]:
+            dns_gate["resync_at"] = now + DNS_RESYNC_INTERVAL
+            try:
+                resync_dns(_server()[0])
+            except Exception as e:
+                logger.warning("dns resync failed: %s", e)
+
+    # --- P4: device-local stub surface (reserved Quad100 address) --------
+    # The stub address + settings UI are the mesh-address/settings plane,
+    # NOT the DNS-management plane: they run even when the device
+    # declined accept_dns (the UI is where the flip happens). They still
+    # ride the P3 connectivity gate — a daemon against an unreachable
+    # control plane mutates NOTHING on the host.
+    stub_gate = {"placed": None, "ui": None, "ui_retry_at": 0.0}
+
+    def _stub_state():
+        """State document for the settings UI (never raises)."""
+        st = {"device": {"name": config.get("name"),
+                         "uuid": (config.get("uuid") or "")[:8],
+                         "internal_ip": config.get("internal_ip")},
+              "accept_dns": bool(config.get("accept_dns", True)),
+              "last_good_epoch": guard.last_good_epoch}
+        for key, fn in (
+            ("tunnel_up", lambda: is_up()),
+            ("dns_applied", lambda: dns_gate["applied"]),
+            ("dns_adapter", lambda: (client_dns._adapter_state_snapshot()
+                                     or {}).get("adapter")),
+            ("dns_policy", lambda: (lambda d: {
+                "epoch": d.get("epoch"), "zone": d.get("zone"),
+                "magicdns": d.get("magicdns")} if d else None)(
+                    load_dns_policy())),
+            ("stub", lambda: {"address": shared.STUB_ADDRESS,
+                              "interface": client_stub.STUB_INTERFACE,
+                              "placed": client_stub.is_placed(),
+                              "ui_port": shared.STUB_UI_PORT,
+                              "ui_bound": (stub_gate["ui"] or {}).get(
+                                  "bound", [])}),
+        ):
+            try:
+                st[key] = fn()
+            except Exception as e:
+                st[key] = {"error": str(e)}
+        try:
+            with open(PEER_HOSTS) as f:
+                st["peers_resolvable"] = sum(
+                    1 for line in f if line.strip()
+                    and not line.startswith("#"))
+        except OSError:
+            st["peers_resolvable"] = 0
+        return st
+
+    def _ensure_stub_surface():
+        if stub_gate["placed"] is None:
+            if not payload_proven["ok"]:
+                return
+            try:
+                up = is_up()
+            except Exception:
+                up = False
+            if not up:
+                return
+            stub_gate["placed"] = bool(
+                STUB_PLACER().get("ok"))
+        if stub_gate["placed"] and stub_gate["ui"] is None:
+            now = time.time()
+            if now >= stub_gate["ui_retry_at"]:
+                stub_gate["ui_retry_at"] = now + DNS_RESYNC_INTERVAL
+                handle = STUB_UI_START(_stub_state, config_file)
+                if handle:
+                    stub_gate["ui"] = handle
+                else:
+                    logger.warning("stub settings UI start refused; retrying "
+                                   "in %ds", DNS_RESYNC_INTERVAL)
+
+    # A device that DECLINED DNS management runs its rollback-only pass at
+    # boot even if the server is never reached (cleanup never needs the
+    # control plane; application does).
+    if not config.get("accept_dns", True):
+        _dns_apply_once()
+
+    # Reconcile our key generation with the server (handles rotation
+    # recovery). v2 peers drive their own client-side rotation; legacy
+    # escrowed peers fetch the server-minted keypair.
     # A PeerRevokedError here is fatal-by-design: it propagates.
     keys = fetch_my_keys(*_server(), node_id, peer_auth=peer_auth)
-    if keys:
+    if keys and keys.get("key_expired"):
+        # R2.5 self-recovery: expired key + both keys still on disk =
+        # rotate to re-authenticate. This is exactly what an ONLINE
+        # expired node is supposed to do without operator help.
+        logger.warning("Node key expired at boot; driving client-side "
+                       "rotation to re-authenticate...")
+        if v2_key_sync(*_server(), config, config_file, peer_auth):
+            config = load_config(config_file)
+    elif keys and keys.get("rotation_required"):
+        if keys["key_generation"] > config.get("key_generation", 0) or \
+                config.get("key_schema") != 2:
+            v2_key_sync(*_server(), config, config_file, peer_auth)
+            config = load_config(config_file)
+    elif keys:
         local_gen = config.get("key_generation", 0)
         server_gen = keys["key_generation"]
         if server_gen > local_gen:
@@ -221,7 +784,15 @@ def run(config, config_file, server_host=None, server_port=None):
     last_key_gen = config.get("key_generation", 0)
     last_peer_check = 0
     consecutive_failures = 0
+    # S6b: certification bound for the durable cache — the node key's own
+    # expiry, when the control plane reports one (get_keys.expires_at);
+    # None means "no server-side expiry known" (config TTL only).
+    my_key_expires = keys.get("expires_at") if keys else None
     wg_conf_file = os.path.join(os.path.dirname(config_file), "wg0.conf")
+    # P7: registries + (optional) /metrics server + snapshot file paths.
+    obs_metrics, obs_health, obs_paths, obs_flows = _init_observability(
+        config, config_file)
+    obs_apply = {"peers": None}
 
     def _apply_peers(peers, nat=None, apply_epoch=True):
         """Push a peer set into WireGuard + dnsmasq + disk cache.
@@ -255,7 +826,15 @@ def run(config, config_file, server_host=None, server_port=None):
             logger.info("WireGuard updated. DNS auto-resolves new peers.")
             last_peers_hash = peers_hash
         save_peer_cache(peer_cache_file, peers,
-                        epoch=guard.last_good_epoch)
+                        epoch=guard.last_good_epoch,
+                        # S6b certification: seal under our node key and
+                        # bind the usable window to min(config TTL, our
+                        # key's expiry). Peers added after this write are
+                        # unreachable until a map refresh — that is the
+                        # documented control-plane-outage bound (HA-03).
+                        node_key=config.get("privkey"),
+                        key_expires_at=my_key_expires,
+                        config_ttl=config.get("peer_cache_ttl_seconds"))
         if apply_epoch:
             _persist_epoch()
         last_peer_check = time.time()
@@ -285,6 +864,7 @@ def run(config, config_file, server_host=None, server_port=None):
     nat_mgr = None
     nat_type = None
     beacon_endpoint = None
+    responders = []
     if features.get("nat_traversal"):
         responders = config.get("stun_responders") or []
         if responders:
@@ -311,8 +891,99 @@ def run(config, config_file, server_host=None, server_port=None):
         beacon_endpoint = canon_beacon
         nat_mgr = PathManager(interface=shared.WG_INTERFACE)
 
+    # --- R2.6 tailnet lock ------------------------------------------------
+    # The TLK is ALWAYS load-or-create (LockEngine ctor does it even when
+    # the lock is off) so this node can sign the moment a chain appears.
+    # Enforcement state lives in our own tka.json: the coordinator only
+    # relays opaque bytes. Adoption of a coordinator-advertised chain is
+    # TOFU-at-enablement (documented limitation, docs/THREAT_MODEL.md).
+    lock_engine = lockmod.LockEngine(state_dir,
+                                     no_state=bool(
+                                         config.get("lock_no_state")))
+    if lock_engine.enabled:
+        logger.info("lock: ENFORCING (head %s, %d signing key(s), "
+                    "can_sign=%s)", str(lock_engine.head())[:12],
+                    lock_engine.key_count(), lock_engine.can_sign())
+    lock_warned = set()   # log-once discipline per warning key
+
+    def _lock_warn_once(key, msg, *args):
+        if key not in lock_warned:
+            lock_warned.add(key)
+            logger.warning(msg, *args)
+    # --- R2.8 Serve: TLS material lifecycle + publisher -----------------
+    # CA pin (TOFU) at daemon start; node-cert renewal at 2/3 lifetime on
+    # the peer-check interval; live listeners reconciled against serve.json
+    # every loop tick. Bind address comes STRICTLY from the netmap-issued
+    # tailnet IP (config['internal_ip']) — never from an operator flag.
+    import shomescale_serve as serve
+    serve_mgr = None
+    try:
+        fp = serve.fetch_ca(state_dir, server_host, server_port, peer_auth)
+        if fp:
+            logger.info("Serve: CA pinned sha256:%s…", fp[:12])
+    except Exception as e:
+        logger.error("Serve: CA fetch failed: %s", e)
+    try:
+        def _gate_factory(spec, _auth=peer_auth, _host=server_host,
+                          _port=server_port, _name=config["name"]):
+            provider = serve.make_coordinator_policy_provider(
+                _host, _port, _auth)
+            return serve.PolicyGate(_name, provider)
+        serve_mgr = serve.ServeManager(
+            state_dir, lambda: config["internal_ip"], _gate_factory)
+        if serve.load_serve_config(state_dir)["services"]:
+            serve_mgr.tick()
+    except Exception as e:
+        logger.error("Serve manager init failed: %s", e)
+        serve_mgr = None
+
+    # S4c (R1 D7): router port mapping for the WireGuard listen port.
+    # port_mapping.enabled defaults OFF — the router protocols it drives
+    # "can allow in and forward all traffic" — and with it off no
+    # PortMapper object exists at all, so nothing can touch UDP 5351/1900.
+    # The mapping is recorded as a CANDIDATE endpoint for a stable direct
+    # path; path evidence remains the WireGuard handshake.
+    port_mapper = None
+    netcheck_report = None
+    pm_features = features.get("port_mapping") or {}
+    if pm_features.get("enabled"):
+        from client_portmap import PortMapper
+        port_mapper = PortMapper.from_features(
+            pm_features, wg_listen_port=config["listen_port"])
+        if port_mapper is not None:
+            port_mapper.map_internal(internal_port=config["listen_port"],
+                                     external_port=config["listen_port"])
+            logger.info("port_mapping on: PCP/NAT-PMP MAP requested for WG "
+                        "listen port %d (candidate endpoint only)",
+                        config["listen_port"])
+
+    # S4c (R1 D6): one netcheck-equivalent report per daemon start. The
+    # control plane records it (hello.netcheck) for diagnosis ONLY.
+    if responders or port_mapper is not None:
+        try:
+            import shomescale_netcheck
+            netcheck_report = shomescale_netcheck.netcheck(
+                servers=responders, timeout=1.5, source_ip=local_ip,
+                port_mapper=port_mapper)
+            _cache_netcheck(config_file, netcheck_report)
+            logger.info("netcheck: %s", netcheck_report)
+        except Exception as e:  # diagnostics must never gate the daemon
+            logger.warning("netcheck failed: %s", e)
+
     while not _stop_requested:
         active_host, active_port = _server()
+        # P4: the settings UI flips accept_dns by rewriting config.json;
+        # notice it here and re-run the standard apply/rollback pass
+        # (resetting the applied gate is the ONLY re-entry point — no
+        # second DNS code path exists).
+        disk = load_config(config_file) or {}
+        if "accept_dns" in disk and bool(disk["accept_dns"]) != \
+                bool(config.get("accept_dns", True)):
+            logger.info("accept_dns changed on disk (%s -> %s, settings UI); "
+                        "re-evaluating DNS state",
+                        config.get("accept_dns", True), disk["accept_dns"])
+            config["accept_dns"] = bool(disk["accept_dns"])
+            dns_gate["applied"] = None
         try:
             req = {"action": "hello", "uuid": node_id,
                    "port": config["listen_port"]}
@@ -321,15 +992,46 @@ def run(config, config_file, server_host=None, server_port=None):
                 req["local_endpoint"] = f"{local_ip}:{config['listen_port']}"
             # S2: advertise LAN prefixes as REQUESTS (T3: approval gates them).
             if router_applier is not None:
-                req["advertised_routes"] = [
-                    c["cidr"] for c in candidate_routes(enumerate_interfaces())]
+                prefixes = [c["cidr"] for c in
+                            candidate_routes(enumerate_interfaces())]
+                # S2b presence gate: with wg0 down this node CANNOT serve a
+                # prefix, so it withdraws its advertisements instead of
+                # staying electable. Withdraw is the fast failover trigger
+                # (ROUTE_FAILOVER_WITHDRAW_S path, client_routes.py); the
+                # FailoverRig mirrors this exact gate.
+                if prefixes and not is_up():
+                    logger.info("wg0 not up: withdrawing advertised routes "
+                                "(S2b HA presence gate)")
+                    prefixes = []
+                req["advertised_routes"] = prefixes
             if nat_mgr:
                 req["nat_type"] = nat_type
+            # S4c (R1 D6): diagnostic SELF-REPORT. The server records it;
+            # path selection is driven by handshake evidence elsewhere.
+            if netcheck_report is not None:
+                req["netcheck"] = netcheck_report.to_dict()
             response = send_request(active_host, active_port, req,
                                     peer_auth=peer_auth)
             if response.get("revoked"):
                 raise PeerRevokedError("server rejected heartbeat: peer revoked")
-
+            if response.get("key_expired"):
+                # R2.5: our node key expired while running. The server
+                # still accepts our proofs but confines us to the re-auth
+                # path; rotate NOW (both keys are on disk) to rejoin in
+                # the same heartbeat cycle. NOT a teardown: keep wg0.
+                logger.warning("Node key EXPIRED (server heartbeat). "
+                               "Driving client-side rotation to "
+                               "re-authenticate...")
+                if v2_key_sync(*_server(), config, config_file, peer_auth):
+                    config = load_config(config_file)
+                    last_key_gen = config.get("key_generation",
+                                              last_key_gen)
+                    last_peers_hash = None
+                else:
+                    logger.error("Re-auth rotation failed; staying out of "
+                                 "the mesh. Offline rescue: admin runs "
+                                 "'server extend %s --minutes 30' (see "
+                                 "docs/KEY-LIFECYCLE.md).", node_id)
             if response["status"] != "ok":
                 logger.warning("Heartbeat failed: %s", response.get("msg"))
                 consecutive_failures += 1
@@ -340,13 +1042,61 @@ def run(config, config_file, server_host=None, server_port=None):
 
             failover.mark_success(response)  # keeps epoch bookkeeping warm
             consecutive_failures = 0
+            obs_health.remove("coordination_unreachable",
+                              {"server": active_host})
+            obs_metrics.set("shomescaled_advertised_routes",
+                            len(req.get("advertised_routes", [])))
+
+            # R2.8 Serve: listeners follow serve.json every tick (cheap
+            # content hash; per-service errors are retried here).
+            if serve_mgr is not None:
+                try:
+                    serve_mgr.tick()
+                except Exception as e:
+                    logger.error("Serve tick failed: %s", e)
+
+            # R2.8 Serve: renew the node cert at 2/3 lifetime. Independent
+            # of serve.json: renew whenever a cert exists, so a cert stays
+            # valid even if services come and go.
+            try:
+                if serve.renew_node_cert_if_needed(
+                        state_dir, active_host, active_port, peer_auth):
+                    logger.info("Serve: node TLS cert renewed (2/3 "
+                                "lifetime reached)")
+            except Exception as e:
+                logger.warning("Serve cert renewal failed: %s", e)
 
             now = time.time()
             if now - last_peer_check > shared.PEER_CHECK_INTERVAL:
-                # Fetch my latest keys from server
+                # Reconcile our keys with the server: legacy escrowed
+                # peers FETCH the server-minted keypair; v2 peers answer
+                # a generation bump with their own proven client-side
+                # rotation (the server cannot mint keys for them).
                 keys = fetch_my_keys(active_host, active_port, node_id,
                                      peer_auth=peer_auth)
-                if keys:
+                if keys and keys.get("key_expired"):
+                    logger.info("Server reports our key expired "
+                                "(gen %s): rotating client-side to "
+                                "re-authenticate",
+                                keys.get("key_generation"))
+                    if v2_key_sync(active_host, active_port, config,
+                                   config_file, peer_auth):
+                        config = load_config(config_file)
+                        last_key_gen = config.get("key_generation",
+                                                  last_key_gen)
+                        last_peers_hash = None
+                elif keys and keys.get("rotation_required"):
+                    if keys["key_generation"] > last_key_gen:
+                        logger.info("Forced rotation requested by server: "
+                                    "gen %d -> %d (client-side)",
+                                    last_key_gen, keys["key_generation"])
+                        if v2_key_sync(server_host, server_port, config,
+                                       config_file, peer_auth):
+                            config = load_config(config_file)
+                            last_key_gen = config.get("key_generation",
+                                                      keys["key_generation"])
+                            last_peers_hash = None
+                elif keys:
                     server_gen = keys["key_generation"]
                     if server_gen > last_key_gen:
                         logger.info("Key rotation detected: gen %d -> %d",
@@ -360,6 +1110,93 @@ def run(config, config_file, server_host=None, server_port=None):
                         last_key_gen = server_gen
                         # Force WG update regardless of peer hash
                         last_peers_hash = None
+                        # Fresh key material may carry a fresh expiry —
+                        # re-bind the cache certification to it (S6b).
+                        my_key_expires = keys.get("expires_at")
+
+                # --- R2.6 lock: replicate chain + self-approval ----------
+                # Fetch (and TOFU-adopt) the AUM chain BEFORE enforcing,
+                # so verification runs against the freshest head we know.
+                if lock_engine.enabled or response.get("lock_head"):
+                    try:
+                        cs = send_request(active_host, active_port,
+                                          {"action": "lock_aum_since",
+                                           "head": lock_engine.head()},
+                                          peer_auth=peer_auth)
+                        if cs.get("status") == "ok":
+                            old_head = lock_engine.head()
+                            adopting = (old_head is None
+                                        and bool(cs.get("aums")))
+                            if cs.get("aums"):
+                                lock_engine.ingest(cs["aums"])
+                            if lock_engine.head() != old_head:
+                                logger.info("lock: chain head -> %s (%d "
+                                            "signing key(s))",
+                                            str(lock_engine.head())[:12],
+                                            lock_engine.key_count())
+                                if adopting:
+                                    logger.warning(
+                                        "lock: ADOPTED the coordinator's "
+                                        "chain (head %s) — first sight is "
+                                        "TOFU. Verify the hash out-of-band: "
+                                        "`client lock verify`",
+                                        str(lock_engine.head())[:12])
+                                # Head move can change who verifies: force
+                                # a wg0 re-sync this tick.
+                                last_peers_hash = None
+                        elif cs.get("code") == "not_supported":
+                            _lock_warn_once(
+                                "backend",
+                                "lock is ON locally but this coordinator's "
+                                "store backend carries no lock relay; the "
+                                "chain cannot replicate — nodes will "
+                                "diverge")
+                    except (ConnectionError, OSError, RuntimeError) as e:
+                        logger.warning("lock chain fetch failed (%s); "
+                                       "enforcing on local TKA state", e)
+                    # Our OWN node key must carry a valid sig too, else WE
+                    # are the peer everyone locks out. Auto self-approve
+                    # iff our TLK is trusted (covers post-rotation re-sig).
+                    if lock_engine.enforcing:
+                        own = config.get("pubkey", "")
+                        own_ok = lock_engine.verify_peer(
+                            {"pubkey": own,
+                             "node_key_sig":
+                                 response.get("own_node_key_sig") or {}})
+                        if not own_ok:
+                            own_sig = lock_engine.sign_own_node_key(own)
+                            if own_sig:
+                                try:
+                                    sig_resp = send_request(
+                                        active_host, active_port,
+                                        {"action": "nodekey_sig_publish",
+                                         "node_pub": own,
+                                         "tlpub": own_sig["tlpub"],
+                                         "sig": own_sig["sig"]},
+                                        peer_auth=peer_auth)
+                                    if sig_resp.get("status") == "ok":
+                                        logger.info(
+                                            "lock: self-approved own node "
+                                            "key under TLK %s",
+                                            own_sig["tlpub"][:24])
+                                    else:
+                                        logger.warning(
+                                            "lock: self-approval publish "
+                                            "failed: %s",
+                                            sig_resp.get("msg"))
+                                except (ConnectionError, OSError,
+                                        RuntimeError) as e:
+                                    logger.warning(
+                                        "lock: self-approval publish error:"
+                                        " %s", e)
+                            else:
+                                _lock_warn_once(
+                                    "own-unsigned",
+                                    "lock: own node key %s… is NOT approved "
+                                    "and local TLK %s… is not in the "
+                                    "signing set. On a signing node run: "
+                                    "`client lock sign nodekey:%s`",
+                                    own[:12], lock_engine.tlpub[:24], own)
 
                 # Fetch peer list. Identity rides the AUTH ENVELOPE
                 # (security-train wg-keyproof), so the server can compute
@@ -373,9 +1210,17 @@ def run(config, config_file, server_host=None, server_port=None):
                                           peer_auth=peer_auth)
                 if peers_resp.get("revoked"):
                     raise PeerRevokedError("server denied peer list: peer revoked")
-                if peers_resp.get("code") == 503:
-                    logger.warning("Active server is store-unavailable; "
-                                   "keeping cached peer set")
+                # (A 503 standby never reaches here: send_request raises
+                # StoreUnavailable — the loop's failover handler rotates
+                # to the next server and the cached peer set stands.)
+                if peers_resp.get("status") == "pending_approval":
+                    # R2.4: enrolled but awaiting operator approval — the
+                    # server refuses every netmap until `server approve`.
+                    logger.warning(
+                        "Device %s awaits approval (operator: shomescale "
+                        "server approve %s); no peers served yet.",
+                        config.get("name"),
+                        config.get("device_id") or config.get("uuid", "?"))
                 elif peers_resp.get("status") == "ok":
                     accept, reason = guard.consider(peers_resp)
                     if not accept:
@@ -387,6 +1232,23 @@ def run(config, config_file, server_host=None, server_port=None):
                             len(cached_peers), guard.last_good_epoch)
                     else:
                         peers = peers_resp["peers"]
+                        # R2.6 data-path enforcement BEFORE wg0/DNS/cache:
+                        # a peer without a valid node-key approval sig is
+                        # dropped into state/locked_out.json (with the
+                        # exact sign command) and never touches wg0.
+                        if lock_engine.enabled:
+                            peers, locked_out = lock_filter_peers(
+                                lock_engine, peers, state_dir)
+                            if lock_engine.enforcing:
+                                for ent in locked_out:
+                                    _lock_warn_once(
+                                        "drop:" + str(ent["pubkey"]),
+                                        "lock: dropped peer %s (%s…): node "
+                                        "key has no valid approval "
+                                        "signature. Approve it on a signing "
+                                        "node: %s",
+                                        ent["name"],
+                                        str(ent["pubkey"])[:12], ent["cmd"])
                         if features.get("subnet_routing"):
                             # Prefix-collision guard at APPLY time (two homes
                             # both on 192.168.1.0/24 must never install the
@@ -394,17 +1256,63 @@ def run(config, config_file, server_host=None, server_port=None):
                             peers, _skipped = filter_local_overlaps(
                                 peers, enumerate_interfaces())
 
+                        # S2b route-HA wiring. Only when the server actually
+                        # ships route_ha (a pre-S2b server keeps the old
+                        # code path untouched): own approved prefixes arm
+                        # the hairpin guard (warning + diag line), and the
+                        # per-prefix blackhole pins carry the no-fallback
+                        # rule (R1 D10).
+                        route_ha = peers_resp.get("route_ha")
+                        if route_mgr is not None and route_ha is not None:
+                            own = sorted({
+                                r["cidr"] for r in
+                                (peers_resp.get("routes_self") or [])
+                                if r.get("approved") and r.get("present")})
+                            route_mgr.set_own_prefixes(own)
+                            route_mgr.set_blackholes(
+                                route_ha.get("blackholes") or [])
+
                         nat = None
                         if nat_mgr:
                             contexts = nat_mgr.peer_contexts(
                                 peers, local_subnet=local_subnet,
                                 my_nat=nat_type, local_ip=local_ip,
-                                exclude_name=config["name"])
+                                exclude_name=config["name"],
+                                peer_relay=bool(features.get("relay")))
                             nat_mgr.sync(contexts)
                             nat = {"beacon_endpoint": beacon_endpoint,
                                    "aims": nat_mgr.aims()}
 
                         _apply_peers(peers, nat=nat)
+                        obs_apply["peers"] = peers
+                        obs_metrics.set(
+                            "shomescaled_approved_routes",
+                            len(peers_resp.get("routes_self") or []))
+
+                        # P2: the DNS policy document rides the SAME
+                        # accepted payload as the peers (DNS is state, not
+                        # config files). A rejected epoch never moves DNS
+                        # either — this sits inside the guard-approved
+                        # branch. apply_dns_policy materialises the doc to
+                        # the local cache itself, so everything after this
+                        # point (rendering, `dns status`, `dns query`)
+                        # reads local state; a directory-server outage
+                        # strands nothing. Idempotent: identical bytes are
+                        # not rewritten, so sequential updates never flap
+                        # the resolver and nothing is ever restarted.
+                        dns_doc = peers_resp.get("dns")
+                        if dns_doc is not None:
+                            try:
+                                st = apply_dns_policy(
+                                    dns_doc,
+                                    accept_dns=config.get("accept_dns", True),
+                                    hosts_file=PEER_HOSTS,
+                                    zone_server=active_host)
+                                if not st.get("applied"):
+                                    logger.warning("dns policy not applied: %s",
+                                                   st.get("reason"))
+                            except Exception as e:
+                                logger.error("dns policy apply failed: %s", e)
 
                         # Router-role reconcile runs EVERY peer check: a
                         # revocation changes routes_self without necessarily
@@ -423,15 +1331,40 @@ def run(config, config_file, server_host=None, server_port=None):
                                                    ref["cidr"], ref["reason"])
                             except Exception as e:
                                 logger.error("router apply failed: %s", e)
+
+                        # P3: a guard-ACCEPTED payload is the connectivity
+                        # proof. DNS may now be applied (if the tunnel is
+                        # up too). Rejected epochs never reach this line.
+                        payload_proven["ok"] = True
+                        _dns_apply_once()
+                        # S2b: the HA selection state (which router is
+                        # primary, which prefixes are blackholed) can change
+                        # without the peer hash changing — with route_ha in
+                        # the netmap, routes reconcile EVERY peer check,
+                        # the same rollback contract as the router role
+                        # (§7.4: "<= 1 peer-check interval"). The diag
+                        # snapshot feeds `shomescale diag` (hairpin line +
+                        # per-prefix primary visibility).
+                        if route_mgr is not None and route_ha is not None:
+                            try:
+                                route_mgr.tick(peers, features,
+                                               me=config["name"])
+                                _write_route_ha_diag(route_ha_diag_file,
+                                                     route_mgr, route_ha)
+                            except Exception as e:
+                                logger.error("route HA reconcile failed: %s",
+                                             e)
                     last_peer_check = now
                 else:
                     logger.error("Peer fetch rejected: %s", peers_resp.get("msg"))
 
-            # S4: per-peer path state machine. Health evidence is read-only
+            # S4b: per-peer connection ladder. Health evidence is read-only
             # wg-show output; 10 s probe spacing is enforced inside tick().
             if nat_mgr:
                 try:
                     transitions = nat_mgr.tick()
+                    _write_path_state(nat_mgr, config_file,
+                                      force=bool(transitions))
                     if transitions:
                         for t in transitions:
                             logger.info("PATH %s: %s -> %s kind=%s evidence=%s",
@@ -461,6 +1394,8 @@ def run(config, config_file, server_host=None, server_port=None):
         except (ConnectionRefusedError, ConnectionError, OSError, RuntimeError) as e:
             consecutive_failures += 1
             idx, delay = failover.mark_failure()
+            obs_health.add("coordination_unreachable",
+                           {"server": active_host})
             logger.warning("Connection to server failed (%s). Trying server "
                            "%d/%d in %.1fs...", e, idx + 1,
                            len(failover.servers), delay)
@@ -473,13 +1408,44 @@ def run(config, config_file, server_host=None, server_port=None):
             logger.exception("Unexpected daemon error: %s", e)
             consecutive_failures += 1
 
+        _dns_resync()
+        _ensure_stub_surface()
+        try:
+            _obs_tick(obs_metrics, obs_health, obs_paths, nat_mgr,
+                      obs_apply, obs_flows)
+        except Exception as e:
+            logger.debug("observability tick failed: %s", e)
+
         time.sleep(shared.HEARTBEAT_INTERVAL)
 
+    if port_mapper is not None:
+        try:
+            port_mapper.close()
+        except Exception as e:
+            logger.warning("port_mapper close failed: %s", e)
+    if serve_mgr is not None:
+        try:
+            serve_mgr.stop_all()
+            logger.info("Serve: listeners stopped.")
+        except Exception as e:
+            logger.error("Serve shutdown failed: %s", e)
+    STUB_UI_SHUTDOWN(stub_gate["ui"])
     logger.info("Daemon loop exited.")
+
+
+def _cache_netcheck(config_file, report):
+    """Persist the latest NetcheckReport next to the client config so
+    `shomescale diag` is a read-only operation (no live probes needed)."""
+    path = os.path.join(os.path.dirname(config_file), "netcheck.json")
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(report.to_dict(), f, sort_keys=True)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
 
 def stop(config_file):
     """Bring down WireGuard, clean DNS config."""
-    if is_up():
+    if is_configured():
         wg_conf_file = os.path.join(os.path.dirname(config_file), "wg0.conf")
         wg_down(wg_conf_file)
     clean_dns()

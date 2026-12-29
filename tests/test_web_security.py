@@ -1,32 +1,34 @@
-"""shomescale test suite - dashboard security tests.
+"""shomescale test suite - console security tests (P6 contract).
 
-Covers the review findings for the web dashboard:
-  * public bind without explicit opt-in (refused)
-  * public bind without token (refused)
-  * unauthorized access to API / assets when token auth is on
+Covers the review findings re-verified against the P6 authenticated
+console:
+  * tokenless console refused at construction (P6: auth is unconditional)
+  * public bind without explicit opt-in refused; public bind without TLS
+    refused
+  * unauthorized access to API / shell / assets when auth is on
   * login cookie flags and forged/expired session rejection
   * security headers on all responses
-  * stored-XSS: no innerHTML sink in the client, static page never embeds
-    peer-controlled data
+  * stored-XSS: no innerHTML sink in the client bundles, static pages
+    never embed peer-controlled data
 """
 
-import json
-import sys
+import http.client
 import os
+import sys
 import threading
 import time
 import unittest
-
-import urllib.error
-import urllib.request
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 import shomescale_web
 from shomescale_web import (
-    DASHBOARD_CSS,
-    DASHBOARD_HTML,
-    DASHBOARD_JS,
+    CONSOLE_CSS,
+    CONSOLE_HTML,
+    CONSOLE_JS,
+    COOKIE_NAME,
+    LOGIN_HTML,
+    LOGIN_JS,
     SESSION_TTL_SECONDS,
     is_loopback,
     make_server,
@@ -39,46 +41,11 @@ XSS_NAME = '<img src=x onerror="alert(\'xss\')">'
 XSS_ENDPOINT = '"><script>alert(1)</script>'
 
 
-class EvilStore:
-    """Store whose peer/ACL data is attacker-controlled (stored-XSS payload)."""
-
-    def __init__(self):
-        self.now = time.time()
-
-    def get_status(self):
-        return {
-            "uptime": 10, "total_peers": 1, "online": 1, "offline": 0,
-            "peers": [{
-                "name": XSS_NAME, "uuid": "u1", "internal_ip": "100.64.0.9",
-                "endpoint": XSS_ENDPOINT, "online": True,
-                "last_hello": self.now,
-            }],
-        }
-
-    def get_topology(self):
-        return {
-            "nodes": [{"_k": "u1", "name": XSS_NAME, "uuid": "u1",
-                       "internal_ip": "100.64.0.9", "online": True}],
-            "edges": [],
-            "rules": {
-                "groups": {XSS_NAME: [XSS_ENDPOINT]},
-                "isolations": [{
-                    "group_a": XSS_NAME, "group_b": XSS_ENDPOINT,
-                    "members_a": [XSS_NAME], "members_b": [XSS_ENDPOINT],
-                }],
-            },
-        }
-
-
 class _ServerCase(unittest.TestCase):
-    """Helper: start a real dashboard server on loopback, random port."""
+    """Helper: start a real console server on loopback, random port."""
 
-    token = None
-    store = None
-
-    def start(self, token=None, store=None):
-        self.srv = make_server(store or EvilStore(), port=0,
-                               host="127.0.0.1", token=token)
+    def start(self, token=TOKEN):
+        self.srv = make_server(None, port=0, host="127.0.0.1", token=token)
         self.port = self.srv.server_address[1]
         self.thread = threading.Thread(target=self.srv.serve_forever,
                                        daemon=True)
@@ -89,20 +56,24 @@ class _ServerCase(unittest.TestCase):
         self.srv.shutdown()
         self.srv.server_close()
 
-    def req(self, path, headers=None, expect_error=False):
-        url = f"http://127.0.0.1:{self.port}{path}"
-        r = urllib.request.Request(url, headers=headers or {})
+    def req(self, path, headers=None):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
         try:
-            resp = urllib.request.urlopen(r, timeout=5)
-            return resp.status, dict(resp.headers), resp.read().decode()
-        except urllib.error.HTTPError as e:
-            if not expect_error:
-                raise
-            return e.code, dict(e.headers), e.read().decode()
+            conn.request("GET", path, headers=headers or {})
+            resp = conn.getresponse()
+            return resp.status, dict(resp.headers), resp.read().decode(
+                errors="replace")
+        finally:
+            conn.close()
+
+    def login(self):
+        code, hdrs, _ = self.req(f"/login?token={TOKEN}")
+        assert code == 200, code
+        return hdrs["Set-Cookie"].split(";")[0]
 
 
 # ---------------------------------------------------------------------------
-# Bind policy
+# Bind / construction policy
 # ---------------------------------------------------------------------------
 
 class TestBindPolicy(unittest.TestCase):
@@ -117,17 +88,23 @@ class TestBindPolicy(unittest.TestCase):
         sig2 = inspect.signature(shomescale_web.make_server)
         self.assertEqual(sig2.parameters["host"].default, "127.0.0.1")
 
+    def test_tokenless_console_refused(self):
+        # P6 rule replacing the legacy "loopback without token is open":
+        # a console without a token cannot even be constructed.
+        with self.assertRaises(ValueError):
+            make_server(None, port=0, host="127.0.0.1")
+
     def test_public_bind_refused_without_flag(self):
         with self.assertRaises(ValueError):
-            make_server(EvilStore(), port=0, host="0.0.0.0")
+            make_server(None, port=0, host="0.0.0.0", token=TOKEN)
 
-    def test_public_bind_refused_without_token(self):
+    def test_public_bind_refused_without_tls(self):
         with self.assertRaises(ValueError):
-            make_server(EvilStore(), port=0, host="0.0.0.0",
+            make_server(None, port=0, host="0.0.0.0", token=TOKEN,
                         allow_public=True)
 
     def test_loopback_needs_no_flag(self):
-        srv = make_server(EvilStore(), port=0, host="127.0.0.1")
+        srv = make_server(None, port=0, host="127.0.0.1", token=TOKEN)
         try:
             self.assertEqual(srv.server_address[0], "127.0.0.1")
         finally:
@@ -146,92 +123,82 @@ class TestBindPolicy(unittest.TestCase):
 
 class TestUnauthorizedAccess(_ServerCase):
 
-    def start_secured(self):
-        self.start(token=TOKEN)
+    def setUp(self):
+        self.start()
 
     def test_api_requires_auth(self):
-        self.start_secured()
-        for path in ("/api/status", "/api/topology"):
-            code, hdrs, body = self.req(path, expect_error=True)
+        for path in ("/api/v1/devices", "/api/v1/logs"):
+            code, hdrs, _ = self.req(path)
             self.assertEqual(code, 401, path)
             self.assertIn("WWW-Authenticate", hdrs)
 
-    def test_page_and_assets_require_auth(self):
-        self.start_secured()
-        for path in ("/", "/app.js", "/style.css"):
-            code, _, body = self.req(path, expect_error=True)
+    def test_shell_and_assets_require_auth(self):
+        for path in ("/", "/app.js"):
+            code, _, body = self.req(path)
             self.assertEqual(code, 401, path)
-            self.assertNotIn("shomescale</h1>", body)
+            self.assertNotIn("<h1>shomescale console</h1>", body)
 
-    def test_bearer_token_grants_access(self):
-        self.start_secured()
-        code, _, body = self.req(
-            "/api/status", headers={"Authorization": f"Bearer {TOKEN}"})
+    def test_login_page_is_public(self):
+        code, hdrs, body = self.req("/login")
         self.assertEqual(code, 200)
-        self.assertEqual(json.loads(body)["total_peers"], 1)
-
-    def test_wrong_bearer_token_rejected(self):
-        self.start_secured()
-        code, _, _ = self.req(
-            "/api/status", headers={"Authorization": "***"},
-            expect_error=True)
-        self.assertEqual(code, 401)
+        self.assertIn("Console token", body)
+        self.assertTrue(hdrs["Content-Type"].startswith("text/html"))
 
     def test_login_wrong_token_no_cookie(self):
-        self.start_secured()
-        code, hdrs, _ = self.req("/login?token=***", expect_error=True)
+        code, hdrs, _ = self.req("/login?token=***")
         self.assertEqual(code, 401)
         self.assertNotIn("Set-Cookie", hdrs)
 
     def test_login_sets_hardened_cookie(self):
-        self.start_secured()
         code, hdrs, _ = self.req(f"/login?token={TOKEN}")
         self.assertEqual(code, 200)
         cookie = hdrs["Set-Cookie"]
         self.assertIn("HttpOnly", cookie)
         self.assertIn("SameSite=Strict", cookie)
         self.assertIn("Path=/", cookie)
+        self.assertIn(f"Max-Age={SESSION_TTL_SECONDS}", cookie)
         # Cookie value works on subsequent API calls
         value = cookie.split(";")[0]
-        code2, _, body2 = self.req("/api/status", headers={"Cookie": value})
+        code2, _, _ = self.req("/app.js", headers={"Cookie": value})
         self.assertEqual(code2, 200)
 
+    def test_bearer_token_grants_console_asset_access(self):
+        # Dashboard-token Bearer authenticates the console shell/assets.
+        code, _, js = self.req("/app.js",
+                               headers={"Authorization": f"Bearer {TOKEN}"})
+        self.assertEqual(code, 200)
+        self.assertIn("function el(", js)
+
+    def test_wrong_bearer_token_rejected(self):
+        code, _, _ = self.req(
+            "/app.js",
+            headers={"Authorization": "***"},
+        )
+        self.assertEqual(code, 401)
+
     def test_forged_cookie_rejected(self):
-        self.start_secured()
         exp = int(time.time()) + SESSION_TTL_SECONDS
         forged = f"{exp}.{'0' * 64}"
-        code, _, _ = self.req("/api/status",
-                              headers={"Cookie": f"shomescale_session={forged}"},
-                              expect_error=True)
+        code, _, _ = self.req("/api/v1/devices",
+                              headers={"Cookie": f"{COOKIE_NAME}={forged}"})
         self.assertEqual(code, 401)
 
     def test_expired_cookie_rejected(self):
-        self.start_secured()
         # A cookie signed with the right algorithm but a past expiry.
         past = int(time.time()) - 10
         mac = shomescale_web._session_mac(TOKEN, past)
         code, _, _ = self.req(
-            "/api/status",
-            headers={"Cookie": f"shomescale_session={past}.{mac}"},
-            expect_error=True)
+            "/api/v1/devices",
+            headers={"Cookie": f"{COOKIE_NAME}={past}.{mac}"})
         self.assertEqual(code, 401)
 
     def test_non_ascii_credentials_rejected_not_crash(self):
         # compare_digest rejects non-ASCII str; handler must 401 cleanly.
-        self.start_secured()
-        code, _, _ = self.req(
-            "/login?token=token-with-%C3%A9%C3%A8", expect_error=True)
+        code, _, _ = self.req("/login?token=token-with-%C3%A9%C3%A8")
         self.assertEqual(code, 401)
-        code, _, _ = self.req("/api/status",
-                              headers={"Authorization": "Bearer éè"},
-                              expect_error=True)
+        code, _, _ = self.req("/app.js",
+                              headers={"Authorization": "***"})
         self.assertEqual(code, 401)
-
-    def test_loopback_without_token_is_open(self):
-        # Documented default: loopback bind with no token => local operator.
-        self.start(token=None)
-        code, _, body = self.req("/api/status")
-        self.assertEqual(code, 200)
 
     def test_session_cookie_crypto(self):
         cookie = make_session_cookie(TOKEN)
@@ -249,10 +216,10 @@ class TestUnauthorizedAccess(_ServerCase):
 class TestSecurityHeaders(_ServerCase):
 
     def setUp(self):
-        self.start(token=None)
+        self.start()
 
-    def _check(self, path, headers=None, expect_error=False):
-        code, hdrs, _ = self.req(path, headers, expect_error)
+    def _check(self, path, headers=None):
+        code, hdrs, _ = self.req(path, headers)
         self.assertIn("X-Content-Type-Options", hdrs)
         self.assertEqual(hdrs["X-Content-Type-Options"], "nosniff")
         self.assertEqual(hdrs.get("X-Frame-Options"), "DENY")
@@ -264,20 +231,17 @@ class TestSecurityHeaders(_ServerCase):
         self.assertIn("frame-ancestors 'none'", csp)
         return code
 
-    def test_headers_on_page(self):
-        self._check("/")
+    def test_headers_on_login_page(self):
+        self._check("/login")
 
-    def test_headers_on_api(self):
-        self._check("/api/status")
+    def test_headers_on_console_page(self):
+        self.assertEqual(self._check("/", {"Cookie": self.login()}), 200)
 
     def test_headers_on_404(self):
-        self._check("/nope", expect_error=True)
+        self.assertEqual(self._check("/nope", {"Cookie": self.login()}), 404)
 
     def test_headers_on_401(self):
-        self.start_secured = None  # clarity only
-        self.stop()
-        self.start(token=TOKEN)
-        self._check("/api/status", expect_error=True)
+        self.assertEqual(self._check("/api/v1/devices"), 401)
 
 
 # ---------------------------------------------------------------------------
@@ -287,44 +251,34 @@ class TestSecurityHeaders(_ServerCase):
 class TestStoredXss(unittest.TestCase):
 
     def test_client_js_has_no_html_sinks(self):
-        for sink in ("innerHTML", "outerHTML", "document.write",
-                     "insertAdjacentHTML", "eval("):
-            self.assertNotIn(sink, DASHBOARD_JS, f"client JS uses {sink}")
-        self.assertNotIn("onclick", DASHBOARD_HTML.lower())
+        for bundle in (CONSOLE_JS, LOGIN_JS):
+            for sink in ("innerHTML", "outerHTML", "document.write",
+                         "insertAdjacentHTML", "eval("):
+                self.assertNotIn(sink, bundle, f"client JS uses {sink}")
 
-    def test_page_is_static_no_inline_script(self):
-        low = DASHBOARD_HTML.lower()
-        self.assertNotIn("<script>", low)          # only <script src=...>
-        self.assertIn('<script src="/app.js"', low)
-        self.assertNotIn("onerror", low)
-        self.assertNotIn("javascript:", low)
+    def test_pages_have_no_inline_handlers_or_scripts(self):
+        for page in (CONSOLE_HTML, LOGIN_HTML):
+            low = page.lower()
+            self.assertNotIn("<script>", low)      # only <script src=...>
+            self.assertNotIn("onclick", low)
+            self.assertNotIn("onerror", low)
+            self.assertNotIn("javascript:", low)
+        self.assertIn('<script src="/app.js"', CONSOLE_HTML.lower())
+        self.assertIn('<script src="/login.js"', LOGIN_HTML.lower())
 
-    def test_server_never_interpolates_peer_data_into_html(self):
-        # The page is a constant; peer-controlled strings can only arrive via
-        # the JSON API (application/json) and are rendered via textContent.
-        self.assertNotIn(XSS_NAME, DASHBOARD_HTML)
-        self.assertNotIn(XSS_NAME, DASHBOARD_CSS)
-        self.assertNotIn(XSS_NAME, DASHBOARD_JS)
-
-    def test_api_payloads_are_json_content_type(self):
-        srv_case = _ServerCase()
-        srv_case.start(token=None)
-        try:
-            for path in ("/api/status", "/api/topology"):
-                code, hdrs, body = srv_case.req(path)
-                self.assertEqual(code, 200)
-                self.assertTrue(
-                    hdrs["Content-Type"].startswith("application/json"),
-                    hdrs["Content-Type"])
-                json.loads(body)  # well-formed JSON, not HTML
-        finally:
-            srv_case.stop()
+    def test_server_never_interpolates_peer_data_into_markup(self):
+        # The shells are constants; peer-controlled strings can only
+        # arrive via the JSON API and are rendered via textContent.
+        for blob in (CONSOLE_HTML, CONSOLE_CSS, CONSOLE_JS,
+                     LOGIN_HTML, LOGIN_JS):
+            self.assertNotIn(XSS_NAME, blob)
+            self.assertNotIn(XSS_ENDPOINT, blob)
 
     def test_client_uses_textcontent_for_dynamic_fields(self):
-        # The row/ACL renderers must go through el()/textContent, not string
-        # HTML concatenation.
-        self.assertIn("function el(tag,cls,text)", DASHBOARD_JS)
-        self.assertIn("e.textContent=String(text)", DASHBOARD_JS)
+        # The row/audit/token renderers must go through el()/textContent,
+        # not string HTML concatenation.
+        self.assertIn("function el(tag,cls,text)", CONSOLE_JS)
+        self.assertIn("e.textContent=String(text)", CONSOLE_JS)
 
 
 if __name__ == "__main__":
