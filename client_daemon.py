@@ -26,6 +26,7 @@ from client_router import RouterApplier, enumerate_interfaces, \
     candidate_routes, filter_local_overlaps
 from client_path import HYSTERESIS, PathManager
 import client_nat
+import client_telemetry
 import shomescale_lock as lockmod
 
 logger = logging.getLogger("shomescale-daemon")
@@ -970,6 +971,16 @@ def _run_daemon(config, config_file, server_host=None, server_port=None):
         except Exception as e:  # diagnostics must never gate the daemon
             logger.warning("netcheck failed: %s", e)
 
+    # R7-T5: hello telemetry state (diagnosis only, v1 schema). Built from
+    # feature NAMES and applied-state facts — config secrets are never an
+    # input. A construction failure simply disables emission (telemetry
+    # must never affect connectivity or heartbeats).
+    try:
+        telemetry = client_telemetry.ClientTelemetry(features=features)
+    except Exception as e:
+        logger.debug("telemetry disabled: %s", e)
+        telemetry = None
+
     while not _stop_requested:
         active_host, active_port = _server()
         # P4: the settings UI flips accept_dns by rewriting config.json;
@@ -1010,6 +1021,17 @@ def _run_daemon(config, config_file, server_host=None, server_port=None):
             # path selection is driven by handshake evidence elsewhere.
             if netcheck_report is not None:
                 req["netcheck"] = netcheck_report.to_dict()
+            # R7-T5: v1 telemetry self-report. attach NEVER raises; when
+            # telemetry is unavailable the key is simply absent (the pre-T5
+            # hello, byte-for-byte) and an old server is unaffected. The
+            # belt-and-braces guard keeps that promise even if attach itself
+            # regressed: telemetry must never affect a heartbeat.
+            try:
+                client_telemetry.attach_telemetry(
+                    req, telemetry, now=time.time(),
+                    coordinator=(active_host, active_port))
+            except Exception as e:
+                logger.debug("telemetry attach skipped: %s", e)
             response = send_request(active_host, active_port, req,
                                     peer_auth=peer_auth)
             if response.get("revoked"):
@@ -1041,6 +1063,12 @@ def _run_daemon(config, config_file, server_host=None, server_port=None):
                 continue
 
             failover.mark_success(response)  # keeps epoch bookkeeping warm
+            # R7-T5: control-plane health facts. A success that follows any
+            # failed exchange is one reconnect (recovery event).
+            if telemetry is not None:
+                if consecutive_failures:
+                    telemetry.note_reconnect()
+                telemetry.note_control_ok()
             consecutive_failures = 0
             obs_health.remove("coordination_unreachable",
                               {"server": active_host})
@@ -1284,6 +1312,11 @@ def _run_daemon(config, config_file, server_host=None, server_port=None):
                                    "aims": nat_mgr.aims()}
 
                         _apply_peers(peers, nat=nat)
+                        # R7-T5: remember the netmap seq/epoch we actually
+                        # run on (guard-ACCEPTED + applied only — a refused
+                        # payload never moves this number).
+                        if telemetry is not None:
+                            telemetry.note_netmap(peers_resp.get("epoch"))
                         obs_apply["peers"] = peers
                         obs_metrics.set(
                             "shomescaled_approved_routes",
@@ -1311,6 +1344,10 @@ def _run_daemon(config, config_file, server_host=None, server_port=None):
                                 if not st.get("applied"):
                                     logger.warning("dns policy not applied: %s",
                                                    st.get("reason"))
+                                elif telemetry is not None:
+                                    # R7-T5: the last policy epoch actually
+                                    # applied locally (P2 policy plane).
+                                    telemetry.note_policy(st.get("epoch"))
                             except Exception as e:
                                 logger.error("dns policy apply failed: %s", e)
 
