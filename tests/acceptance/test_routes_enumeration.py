@@ -71,6 +71,12 @@ ALLOWLIST = {
         "the isolated s4c_gw network namespace and is torn down with it "
         "(never a host listener); same pattern as test_netns_s2.py; "
         "S4c t_1cbfe699",
+    "test_netns_exit_s3c.py": "S3-C exit-node netns rows: bind() appears "
+        "only inside quoted python -c control/HTTP listener scripts "
+        "executed INSIDE the isolated s3c-* network namespaces and torn "
+        "down with them (never a host listener) — those listeners ARE the "
+        "probe targets the bypass/kill-switch rows assert egress through; "
+        "same pattern as test_netns_s2.py; S3-C2 t_db399ae0",
     "shomescale_relay.py": "S5a relay dataplane (t_8cf58e0d): bind() takes "
         "operator host:port — default is loopback (tests), deployment "
         "binds the relay's routable address (one relay per IP, no load "
