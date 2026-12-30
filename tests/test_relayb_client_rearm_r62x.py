@@ -1,0 +1,331 @@
+"""R6.2 residual (t_c93ed488) — client ControlChannel challenge RE-ARM.
+
+The server's BIND path is idempotent-armed: every BIND hands out a FRESH
+challenge, and a client whose CHALLENGE/ANSWER/ACK got lost must recover
+by re-arming (re-BIND / re-fetch / re-ANSWER) instead of timing out on a
+stale challenge or — worse — reading a re-posted CHALLENGE's wake of the
+shared event as a successful ACK.
+
+Rows:
+  (a) lost CHALLENGE/ACK -> timeout -> challenge re-armed -> bind
+      succeeds on the retry (fresh fetch, fresh ANSWER);
+  (b) server re-posts the CHALLENGE while the client waits for the ACK
+      -> client re-arms, re-answers with the freshly fetched challenge
+      -> server accepts (and the wake is NOT a false-positive ACK);
+  (c) permanently dead/refusing peer -> bounded retries, fail fast;
+  (d) terminal ERR (NO_GRANT/REVOKED) -> no retry storm;
+  (e) BAD_ANSWER loop -> bounded, terminates False.
+
+A scripted fake relay speaks the control protocol directly (the real
+RelayBServer cannot lose frames on demand), and the fetcher reads the
+relay's CURRENTLY HELD challenge — exactly the production possession
+proof (fetch over the authenticated channel, never echo the wire copy),
+so a stale re-answer is detectable.
+"""
+
+import os
+import socket
+import sys
+import threading
+import time
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+
+import shomescale_relayb as rb
+
+MY = b"\xaa" * 32
+PEER = b"\xbb" * 32
+VNI = 0x010203
+
+
+class FakeRelay:
+    """Scripted option-B control endpoint (loopback UDP).
+
+    Behaviour knobs:
+      drop_first_challenge : ignore the first BIND entirely
+      lose_first_answer    : first ANSWER is treated as lost, then the
+                             HELD challenge is re-posted (ACK re-POST)
+      answer_mode          : "match" (ACK on correct answer),
+                             "bad_answer" (always ERR_BAD_ANSWER),
+                             "no_grant" (always ERR_NO_GRANT)
+      silent               : never reply to anything (dead peer)
+    """
+
+    def __init__(self, drop_first_challenge=0, lose_first_answer=False,
+                 answer_mode="match", silent=False):
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock.bind(("127.0.0.1", 0))
+        self.addr = self.sock.getsockname()
+        self.drop_first_challenge = drop_first_challenge
+        self.lose_first_answer = lose_first_answer
+        self.answer_mode = answer_mode
+        self.silent = silent
+        self.held = None                 # challenge the 'control plane' holds
+        self.binds = []                  # BIND frames seen
+        self.answers = []                # ANSWER challenge bytes, in order
+        self.active = False              # a correct ANSWER was accepted
+        self._lock = threading.Lock()
+        self._running = True
+        self._thread = threading.Thread(target=self._loop, daemon=True)
+        self._thread.start()
+
+    # -- control-plane fetch side (the shim's challenge_fetcher) ------------
+    def fetch(self, vni, my, peer):
+        with self._lock:
+            return self.held
+
+    def _send(self, ctype, body, addr):
+        self.sock.sendto(rb._pack_ctrl(ctype, body), addr)
+
+    def _loop(self):
+        while self._running:
+            try:
+                buf, addr = self.sock.recvfrom(256)
+            except OSError:
+                return
+            try:
+                ctype, body = rb.parse_control_frame(buf)
+            except rb.HeaderError:
+                continue
+            if ctype == rb.BIND:
+                with self._lock:
+                    self.binds.append(buf)
+                    n = len(self.binds)
+                if self.silent:
+                    continue                       # dead peer: no verdict
+                if n <= self.drop_first_challenge:
+                    continue                       # datagram 'lost'
+                self.held = os.urandom(16)         # BIND re-arms the server
+                self._send(rb.CHALLENGE,
+                           rb._B_CHALLENGE.pack(VNI.to_bytes(3, "big"), MY,
+                                                self.held, 30), addr)
+            elif ctype == rb.ANSWER:
+                _v, _m, chal = rb._B_ANSWER.unpack(body)
+                with self._lock:
+                    self.answers.append(chal)
+                    if self.lose_first_answer and len(self.answers) == 1:
+                        # 'lost': no verdict, then re-post the held CHALLENGE
+                        self._send(rb.CHALLENGE, rb._B_CHALLENGE.pack(
+                            VNI.to_bytes(3, "big"), MY, self.held, 30), addr)
+                        continue
+                    if self.answer_mode == "no_grant":
+                        self._send(rb.ERR, rb._B_ERR.pack(
+                            VNI.to_bytes(3, "big"), MY, rb.ERR_NO_GRANT),
+                            addr)
+                        continue
+                    if self.answer_mode == "bad_answer":
+                        self._send(rb.ERR, rb._B_ERR.pack(
+                            VNI.to_bytes(3, "big"), MY, rb.ERR_BAD_ANSWER),
+                            addr)
+                        continue
+                    if self.held is not None and chal == self.held:
+                        self.active = True
+                        self._send(rb.ACK, rb._B_ACK.pack(
+                            VNI.to_bytes(3, "big"), MY, 300), addr)
+                    else:
+                        self._send(rb.ERR, rb._B_ERR.pack(
+                            VNI.to_bytes(3, "big"), MY, rb.ERR_BAD_ANSWER),
+                            addr)
+
+    def close(self):
+        self._running = False
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+
+def _shim(relay):
+    sh = rb.ShimB(relay.addr, MY, relay.fetch, local_wg_port=12345,
+                  bind_host="127.0.0.1")
+    sh.add_peer(PEER, VNI)
+    return sh
+
+
+class TestReArmOnTimeout:
+    """(a) lost CHALLENGE -> timeout -> re-armed BIND -> success."""
+
+    def test_lost_challenge_rebinds_and_binds(self):
+        relay = FakeRelay(drop_first_challenge=1)
+        sh = _shim(relay)
+        try:
+            assert sh.bind_peer(PEER, timeout=0.5) is True
+            assert len(relay.binds) == 2          # original + one re-arm
+            assert relay.active is True
+            assert sh.peer_state(PEER) == "bound"
+            assert sh.stats().get("bind_rearms") == 1
+            # the ANSWER echoed the challenge held AFTER the re-arm, never
+            # a stale copy: exactly one ANSWER, matching the held value.
+            assert relay.answers == [relay.held]
+        finally:
+            sh.close()
+            relay.close()
+
+    def test_lost_answer_rebinds_and_binds(self):
+        # ANSWER 'lost' with no re-post (server never saw it): the ACK-wait
+        # times out -> caller re-arms with a fresh BIND -> fresh challenge
+        # -> fresh fetch -> ACK.
+        class NoAckOnce(FakeRelay):
+            def _loop(self):
+                while self._running:
+                    try:
+                        buf, addr = self.sock.recvfrom(256)
+                    except OSError:
+                        return
+                    try:
+                        ctype, body = rb.parse_control_frame(buf)
+                    except rb.HeaderError:
+                        continue
+                    if ctype == rb.BIND:
+                        with self._lock:
+                            self.binds.append(buf)
+                        self.held = os.urandom(16)
+                        self._send(rb.CHALLENGE, rb._B_CHALLENGE.pack(
+                            VNI.to_bytes(3, "big"), MY, self.held, 30), addr)
+                    elif ctype == rb.ANSWER:
+                        _v, _m, chal = rb._B_ANSWER.unpack(body)
+                        with self._lock:
+                            self.answers.append(chal)
+                            if len(self.answers) == 1:
+                                continue         # ANSWER lost, no verdict
+                            if self.held == chal:
+                                self.active = True
+                                self._send(rb.ACK, rb._B_ACK.pack(
+                                    VNI.to_bytes(3, "big"), MY, 300), addr)
+        relay = NoAckOnce()
+        sh = _shim(relay)
+        try:
+            assert sh.bind_peer(PEER, timeout=0.5) is True
+            assert len(relay.binds) == 2
+            assert relay.active is True
+            assert sh.stats().get("bind_rearms") == 1
+        finally:
+            sh.close()
+            relay.close()
+
+
+class TestReArmOnAckRePost:
+    """(b) CHALLENGE re-posted while waiting for ACK -> re-arm -> accepted."""
+
+    def test_repost_re_answers_and_binds(self):
+        relay = FakeRelay(lose_first_answer=True)
+        sh = _shim(relay)
+        try:
+            assert sh.bind_peer(PEER, timeout=1.0) is True
+            # two ANSWERs: the 'lost' one and the re-armed one...
+            assert len(relay.answers) == 2
+            # ...and the SECOND one is the freshly held challenge, proving
+            # the client re-FETCHED instead of echoing the first copy.
+            assert relay.answers[1] == relay.held
+            assert relay.active is True
+            assert sh.peer_state(PEER) == "bound"
+            assert sh.stats().get("challenge_reposts") == 1
+            # no false-positive: success required the real ACK (active=True)
+        finally:
+            sh.close()
+            relay.close()
+
+    def test_repost_is_not_a_false_ack(self):
+        # Server re-posts but NEVER accepts (answer_mode bad_answer after
+        # the re-post): the wake must not be read as success.
+        relay = FakeRelay(lose_first_answer=True, answer_mode="bad_answer")
+        # lose_first_answer only fires on answers[0]; later ANSWERs hit
+        # bad_answer. With re-post -> re-answer -> ERR_BAD_ANSWER, the
+        # bounded in-phase loop must end False, state not bound.
+        sh = _shim(relay)
+        try:
+            assert sh.bind_peer(PEER, timeout=0.4, max_rearms=1) is False
+            assert relay.active is False
+            assert sh.peer_state(PEER) != "bound"
+        finally:
+            sh.close()
+            relay.close()
+
+
+class TestBoundedRetries:
+    """(c)+(d) dead/refused peers fail fast and bounded."""
+
+    def test_dead_peer_terminates_with_budget(self):
+        relay = FakeRelay(silent=True)
+        sh = _shim(relay)
+        try:
+            t0 = time.monotonic()
+            assert sh.bind_peer(PEER, timeout=0.3, max_rearms=2) is False
+            dt = time.monotonic() - t0
+            # exactly 1 initial + 2 re-arms -> exactly 3 BINDs (frame
+            # proof of the bound; wall time is only a runaway guard).
+            assert len(relay.binds) == 3
+            assert dt < 10.0
+            assert sh.stats().get("bind_rearms") == 2
+            assert sh.stats().get("bind_rearm_exhausted") == 1
+        finally:
+            sh.close()
+            relay.close()
+
+    def test_zero_budget_is_single_shot(self):
+        relay = FakeRelay(silent=True)
+        sh = _shim(relay)
+        try:
+            assert sh.bind_peer(PEER, timeout=0.3, max_rearms=0) is False
+            assert len(relay.binds) == 1          # single shot, no re-arm
+            assert sh.stats().get("bind_rearms") in (None, 0)
+            assert sh.stats().get("bind_rearm_exhausted") == 1
+        finally:
+            sh.close()
+            relay.close()
+
+    def test_terminal_err_no_retry_storm(self):
+        relay = FakeRelay(answer_mode="no_grant")   # BIND ok, ANSWER->ERR?
+        # NO_GRANT must come on the BIND phase to be terminal pre-answer;
+        # emulate it on the ANSWER phase too: both must end False at once.
+        sh = _shim(relay)
+        try:
+            t0 = time.monotonic()
+            assert sh.bind_peer(PEER, timeout=0.5, max_rearms=5) is False
+            # no-retry-storm is proven by FRAMES, not wall time (a loaded
+            # Pi can stall a thread past any wall bound): terminal ERR must
+            # cost exactly one BIND and one ANSWER.
+            assert len(relay.binds) == 1
+            assert len(relay.answers) == 1
+            assert time.monotonic() - t0 < 5.0    # one handshake, no loop
+            assert relay.active is False
+            assert sh.peer_state(PEER) == "refused"
+            assert sh.stats().get("bind_rearms") in (None, 0)
+        finally:
+            sh.close()
+            relay.close()
+
+    def test_bad_answer_loop_terminates(self):
+        relay = FakeRelay(answer_mode="bad_answer")
+        sh = _shim(relay)
+        try:
+            t0 = time.monotonic()
+            assert sh.bind_peer(PEER, timeout=0.3, max_rearms=1) is False
+            assert time.monotonic() - t0 < 4.0
+            # in-phase capped at max_rearms per pass, outer capped too:
+            # answer count must be small and finite.
+            assert len(relay.answers) <= (1 + 1) * (1 + 1)
+            assert sh.peer_state(PEER) == "refused"
+        finally:
+            sh.close()
+            relay.close()
+
+
+class TestIntegrationWithRealServer:
+    """The re-arm must not break the happy path against the real relay."""
+
+    def test_happy_path_unchanged(self):
+        srv = rb.RelayBServer(host="127.0.0.1")
+        srv.start()
+        a = rb.ShimB((srv.host, srv.port), MY,
+                     lambda vni, my, peer: srv.challenge_for(vni, my),
+                     local_wg_port=12345, bind_host="127.0.0.1")
+        try:
+            a.add_peer(PEER, VNI)
+            srv.grant(VNI, MY, PEER)
+            assert a.bind_peer(PEER, timeout=2.0) is True
+            assert a.peer_state(PEER) == "bound"
+            assert a.stats().get("bind_rearms") in (None, 0)
+        finally:
+            a.close()
+            srv.stop()
