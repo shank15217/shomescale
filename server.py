@@ -10,6 +10,7 @@ Usage:
 
 import argparse
 import base64
+import binascii
 import hashlib
 import hmac
 import json
@@ -37,8 +38,45 @@ import shomescale_ca
 import shomescale_identity as ident
 import shomescale_sshcert as sshcert_mod
 import shomescale_relaymap as relaymap
+import shomescale_relayb_cp as relayb_cp
 
 logger = logging.getLogger("shomescale-server")
+
+# ---------------------------------------------------------------------------
+# R6.2c — option-B relay control plane (relayb_challenge RPC authority)
+# ---------------------------------------------------------------------------
+# Injected by whoever co-locates the relay (see
+# shomescale_relayb_cp.colocated()); None means "this deployment has no
+# relay-B tier", which every relay_b path below treats FAIL-CLOSED:
+# get_peers carries no relay_b_vni, relayb_challenge answers
+# relayb_disabled, so the client shim refuses binds and the ladder
+# simply never grows the RELAY_UDP rung. Never a half-enabled tier.
+_RELAYB_CP = None
+
+
+def set_relayb_control_plane(cp):
+    """Install (or with None, remove) the relay-B control plane."""
+    global _RELAYB_CP
+    _RELAYB_CP = cp
+
+
+def get_relayb_control_plane():
+    return _RELAYB_CP
+
+
+def _pub_b64_to_hex(value):
+    """Directory pubkeys are base64; the relay wire works in hex."""
+    try:
+        raw = base64.b64decode(str(value), validate=True)
+    except (binascii.Error, ValueError):
+        return None
+    return raw.hex() if len(raw) == 32 else None
+
+
+def _node_pub_hex(ident):
+    """The pubkey that authenticated THIS session (set by _auth_peer);
+    always derived from the proof, never from request payload."""
+    return _pub_b64_to_hex((ident or {}).get("node_pub", ""))
 
 # Shared rate limiter for failed authentications (per source address).
 _AUTH_LIMITER = auth.AuthRateLimiter()
@@ -88,6 +126,16 @@ ROUTE_TABLE = {
                     "reason": "per-peer path telemetry for the dashboard"},
     "report_observed": {"class": TELEMETRY, "audit": None,
                         "reason": "observer-internal NAT tuple attribution"},
+    # R6.2c: relay-B bind challenge serve. Reads the RELAY's pending
+    # challenge for the CALLER's own (vni, pubkey) and hands it back over
+    # the authenticated channel; no state changes here (the bind state
+    # machine lives in the relay, the allocation table is mutated by
+    # hello/get_peers/revocation, not by this fetch). Repeated fetches of
+    # the same pending challenge at heartbeat cadence must not flood the
+    # config log, so: READ, no event.
+    "relayb_challenge": {"class": READ, "audit": None,
+                         "reason": "serve the caller's own pending bind "
+                                   "challenge; no state change"},
     # admin actions (admin-HMAC + scope authenticated)
     "rotate_keys": {"class": CONFIG, "audit": "node_key_rotated",
                     "actor": "admin"},
@@ -1023,6 +1071,11 @@ def _auth_peer(req, addr, store, limiter, conn):
         ident = _verify_peer_proof(uid, registered_pub, eph_priv,
                                    client_nonce, issued_nonce,
                                    a2.get("proof"), addr, limiter, store)
+        # R6.2c: the pubkey that VERIFIED this session, exported for
+        # identity-bound actions (relayb_challenge). It comes from the
+        # keystore row the proof was checked against — never from the
+        # request — so payload fields can never claim another node's key.
+        ident["node_pub"] = registered_pub
         # The issued nonce binds any second-message payload (e.g. the
         # `rotate` device signature) to THIS authenticated connection.
         ident["server_nonce"] = issued_nonce
@@ -1255,6 +1308,23 @@ def get_relay_map_object():
         return _RELAY_MAP
 
 
+def _decorate_relayb_vnis(peers, ident):
+    """R6.2c get_peers projection: add ``relay_b_vni`` for every peer
+    that is relay-B capable, from the pair-allocation table. Silent
+    no-op when the requesting node itself never announced capability
+    (no shim => the field would only confuse client_relayb)."""
+    my = _node_pub_hex(ident)
+    if my is None or not _RELAYB_CP.is_capable(my):
+        return
+    for p in peers:
+        theirs = _pub_b64_to_hex(p.get("pubkey", ""))
+        if not theirs or theirs == my or not _RELAYB_CP.is_capable(theirs):
+            continue
+        vni = _RELAYB_CP.ensure_allocation(my, theirs)
+        if vni is not None:
+            p["relay_b_vni"] = vni
+
+
 def _dispatch_peer(action, req, ident, addr, store, audit=None):
     """Peer actions; identity `ident['uuid']` is AUTHENTICATED, never
     client-claimed. `grace=True` means the peer authenticated with its
@@ -1275,6 +1345,14 @@ def _dispatch_peer(action, req, ident, addr, store, audit=None):
     if action == "hello":
         # P0-B: same trust-boundary validation as register; hello rewrites
         # the endpoint fields that every other peer's wg0.conf is built from.
+        # R6.2c: a hello carrying relay_b=true marks the AUTHENTICATED node
+        # key as running a relay-B shim; the flag is a capability signal
+        # only — its claimed pubkeys/uuid are never consulted (the ident's
+        # verified node_pub is). Sticky until logout/revoke/rotate.
+        if _RELAYB_CP is not None and req.get("relay_b"):
+            _hb = _node_pub_hex(ident)
+            if _hb:
+                _RELAYB_CP.mark_capable(_hb, uuid=uid)
         port = auth.require_port(req["port"])
         local_endpoint = req.get("local_endpoint")
         if local_endpoint is not None:
@@ -1340,6 +1418,15 @@ def _dispatch_peer(action, req, ident, addr, store, audit=None):
         if ok:
             logger.info("Node key rotated for %s (gen %s)", uid,
                         response.get("key_generation"))
+            # R6.2c: a rotated node key is a NEW node key for the relay
+            # plane — every allocation/capability recorded under the old
+            # (just-verified) key is dropped; the daemon's next hello
+            # re-marks capability under the fresh key and pairs lazily
+            # re-allocate.
+            if _RELAYB_CP is not None:
+                _old = _node_pub_hex(ident)
+                if _old:
+                    _RELAYB_CP.drop_node(_old)
         # G8: rotate is a config change made by the peer itself; the
         # actor is the AUTHENTICATED uuid (ident), never a claimed id.
         rot_details = ({"ok": True,
@@ -1373,6 +1460,13 @@ def _dispatch_peer(action, req, ident, addr, store, audit=None):
                 # (a standby raised StoreUnavailable above). Clients gate
                 # acceptance on this flag (EpochGuard lease gate).
                 "lease_confirmed": True}
+        # R6.2c: inject relay_b_vni for pairs where BOTH nodes announced
+        # relay-B capability (hello heartbeat). Lazy: the allocation is
+        # created and pushed to the relay on first mutual appearance, and
+        # a node without a shim never sees the field (client_relayb keys
+        # the RELAY_UDP candidate off it).
+        if _RELAYB_CP is not None:
+            _decorate_relayb_vnis(peers, ident)
         # P2: the DNS policy document rides the netmap (design decision:
         # DNS is state delivered in the peer payload; the client renders
         # and materialises it locally, so a later directory outage cannot
@@ -1429,6 +1523,49 @@ def _dispatch_peer(action, req, ident, addr, store, audit=None):
         if store.record_path(uid, req.get("paths") or {}):
             return {"status": "ok"}
         return {"status": "error", "msg": "Unknown node"}
+    if action == "relayb_challenge":
+        # R6.2c: option-B bind-challenge fetch (the counterpart of
+        # client_relayb.control_channel_challenge). The AUTHENTICATED node
+        # key is the only authority: claimed my_pub must equal it, the
+        # vni must be a directory allocation for exactly {my_pub,
+        # peer_pub}, and the challenge itself comes from the RELAY via
+        # the control plane — never from anything the client can see on
+        # the relay's wire. Every failure answers with a generic error
+        # (the fetcher returns None -> the shim refuses the bind ->
+        # RELAY_UDP never appears; fail closed, no downgrade to echoing
+        # the wire copy).
+        if _RELAYB_CP is None:
+            return {"status": "error", "code": "relayb_disabled",
+                    "msg": "no relay-B control plane configured"}
+        authed_hex = _node_pub_hex(ident)
+        if authed_hex is None:
+            raise auth.AuthError("bad_request",
+                                 "session carries no verified node key")
+        vni = req.get("vni")
+        my_pub = relayb_cp.norm_pub_hex(req.get("my_pub"))
+        peer_pub = relayb_cp.norm_pub_hex(req.get("peer_pub"))
+        if (my_pub is None or peer_pub is None
+                or isinstance(vni, bool) or not isinstance(vni, int)
+                or not 0 <= vni <= 0xFFFFFF):
+            return {"status": "error", "code": "bad_request",
+                    "msg": "relayb_challenge needs int vni and 64-hex pubs"}
+        if my_pub != authed_hex:
+            # Identity the caller CLAIMS is never an input; a fetch for
+            # someone else's challenge is exactly an impersonation
+            # attempt on the bind handshake.
+            logger.warning("relayb_challenge identity mismatch from %s",
+                           uid)
+            return {"status": "error", "code": "relayb_identity_mismatch",
+                    "msg": "my_pub does not match the authenticated key"}
+        if _RELAYB_CP.pair_for_vni(vni) != _RELAYB_CP._pair_key(
+                my_pub, peer_pub):
+            return {"status": "error", "code": "relayb_no_grant",
+                    "msg": "vni is not an allocation for this pair"}
+        challenge = _RELAYB_CP.challenge(authed_hex, vni, my_pub, peer_pub)
+        if challenge is None:
+            return {"status": "error", "code": "relayb_no_challenge",
+                    "msg": "no bind challenge outstanding for this pair"}
+        return {"status": "ok", "challenge": challenge.hex()}
     if action == "logout":
         # R2.4 (S6): an EPHEMERAL node removes itself from the tailnet
         # immediately; a persistent node merely goes offline.
@@ -1437,6 +1574,14 @@ def _dispatch_peer(action, req, ident, addr, store, audit=None):
                     "msg": "logout unsupported by this store backend"}
         else:
             resp = store.logout(uid)
+        # R6.2c: a departed node's relay-B pairs are revoked instantly
+        # (peer entries vanish -> the surviving side's BIND meets
+        # ERR_REVOKED at the relay within one rebind, and the directory
+        # stops advertising the vni).
+        if _RELAYB_CP is not None and resp.get("status") == "ok":
+            _lb = _node_pub_hex(ident)
+            if _lb:
+                _RELAYB_CP.drop_node(_lb)
         # G8 (t_52940d6f): exactly one device_logged_out per logout call,
         # success or refusal (a backend without a logout verb still
         # leaves evidence of the attempt). Actor is the AUTHENTICATED
@@ -1764,6 +1909,12 @@ def _dispatch_admin(action, req, store, admin_rec=None, ctx=None,
         ok, resp = engine(req.get("peer", ""))
         if ok:
             ctx["uuid"] = resp.get("uuid")
+            # R6.2c: revocation drops the peer's relay-B allocations AND
+            # its capability mark instantly — the surviving side's next
+            # BIND/ANSWER meets ERR_REVOKED (grant_lookup is the live
+            # authority), and its bridge demotes off RELAY_UDP.
+            if action == "revoke" and _RELAYB_CP is not None:
+                _RELAYB_CP.drop_uuid(str(resp.get("uuid")))
             logger.info("%s by admin: %s", action, resp.get("name"))
         return resp
     if action in ("keys_create", "keys_list", "keys_revoke", "approve",

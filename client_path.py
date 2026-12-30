@@ -1,15 +1,24 @@
-"""shomescale client: five-state connection ladder v2 with hysteresis (S4b).
+"""shomescale client: six-rung connection ladder v3 with hysteresis (S4b; R6.2b).
 
-Tiers, best to worst (R1 delta D1 — the reference model has three *tiers*:
-direct, peer relay, DERP; the direct tier has two rungs):
+Tiers, best to worst (R1 delta D1 + ADR-relay-dataplane §4 — the direct
+tier has two rungs, the relay tier has three):
 
-    DIRECT_LAN   same_subnet() local_endpoint fast path                    best
-    DIRECT_WAN   observed-endpoint / hole-punched direct (both sides EIM)
-    PEER_RELAY   relayed through another tailnet member (stub, see below)
-    DERP_RELAY   control-plane-supplied fallback endpoint, always there
-    BLOCKED      terminal — nothing reachable
+    LAN_DIRECT      same_subnet() local_endpoint fast path                best
+    OBSERVED_DIRECT observed-endpoint / hole-punched direct (both EIM)
+    PEER_RELAY      relayed through another tailnet member (stub, below)
+    RELAY_UDP       option B: framed UDP relay (70 B header, R6.2a)
+    RELAY_TLS       option C: same framing over TCP/TLS — always available
+    BLOCKED         terminal — nothing reachable
 
-**Bring-up starts at DERP_RELAY, not at the top of the ladder** (R1 D2):
+The relay tier split (R6.2b, t_6de6296b): what S4b called RELAY_TLS (the
+control-plane fallback endpoint, S5a's framed TLS relay = ADR option C) is
+now the BOTTOM relay rung, and option B (framed UDP through
+``shomescale_relayb``) sits directly above it: UDP beats TLS when it
+works, TLS is the always-available channel when UDP is blocked. Old name
+``DERP_RELAY`` and the v2 names stay importable as aliases carrying the
+new values.
+
+**Bring-up starts at RELAY_TLS, not at the top of the ladder** (R1 D2):
 "All connections start as relayed through a DERP server, and Tailscale then
 tries to upgrade them to a direct connection." The relay rung is the
 always-available signalling channel, it creates the NAT binding the
@@ -24,13 +33,15 @@ are strictly between adjacent rungs of the peer's own ladder, state follows
 rank order, and a better rung is only *committed* after it shows completed
 handshakes with increasing transfer of its own.
 
-PEER_RELAY is a rung in the ladder but not yet a dataplane: the rung only
-appears when the ``relay`` feature flag is on AND the control plane supplies
-a ``peer_relay_endpoint`` for the peer (S5a, t_8cf58e0d, lands both). With
-the flag off (default) the ladder is ``DIRECT_LAN > DIRECT_WAN >
-DERP_RELAY > BLOCKED`` and ``DERP_RELAY`` points at the control-plane
-endpoint exactly as S4's ``RELAY`` did — but the state names and ordering
-are the real ones.
+PEER_RELAY and RELAY_UDP are rungs in the ladder but need an external
+dataplane before they materialise for a peer: PEER_RELAY appears only
+when the ``relay`` feature flag is on AND the control plane supplies a
+``peer_relay_endpoint`` (S5a); RELAY_UDP appears only when this node
+holds a live, bound option-B allocation toward that peer (R6.2a
+``shomescale_relayb`` shim, surfaced via ``peer_contexts(relay_b=...)``).
+With both off (default) the ladder is ``LAN_DIRECT > OBSERVED_DIRECT >
+RELAY_TLS > BLOCKED`` and ``RELAY_TLS`` points at the control-plane
+endpoint exactly as S4's ``RELAY`` did.
 
 All health evidence comes from ``wg show`` only — latest-handshakes,
 transfer, endpoints — never packets of our own. Hysteresis constants
@@ -215,14 +226,30 @@ def spray_config(raw):
 # acceptance matrix (NAT-02) pins.
 # ---------------------------------------------------------------------------
 
-DIRECT_LAN = "DIRECT_LAN"
-DIRECT_WAN = "DIRECT_WAN"
+LAN_DIRECT = "LAN_DIRECT"
+OBSERVED_DIRECT = "OBSERVED_DIRECT"
 PEER_RELAY = "PEER_RELAY"
-DERP_RELAY = "DERP_RELAY"
+RELAY_UDP = "RELAY_UDP"        # option B: framed UDP relay (ADR §4, R6.2a)
+RELAY_TLS = "RELAY_TLS"        # option C: same framing over TCP/TLS (S5a)
 BLOCKED = "BLOCKED"
 
-#: Ladder order, best -> worst. QA-N NAT-02 pins this exact export.
-PATH_ORDER = (DIRECT_LAN, DIRECT_WAN, PEER_RELAY, DERP_RELAY, BLOCKED)
+#: Ladder order, best -> worst. QA-N NAT-02 pins this exact export
+#: (six rungs as of R6.2b t_6de6296b: the relay tier split into
+#: RELAY_UDP(B) > RELAY_TLS(C), ADR-relay-dataplane §4).
+PATH_ORDER = (LAN_DIRECT, OBSERVED_DIRECT, PEER_RELAY,
+              RELAY_UDP, RELAY_TLS, BLOCKED)
+
+#: Rungs whose traffic traverses a relay (labelled ``relay`` for P7
+#: metrics and ``[relayed]`` in diag). PEER_RELAY counts: it is a relay
+#: even though its dataplane is still a stub.
+RELAY_TIERS = (PEER_RELAY, RELAY_UDP, RELAY_TLS)
+
+# Back-compat aliases (S4b / ladder v2 names). They carry the *new* values:
+# report_path / diag emit ladder v3 names everywhere, and old callers
+# comparing against ``DIRECT_WAN`` keep working (same string object).
+DIRECT_LAN = LAN_DIRECT
+DIRECT_WAN = OBSERVED_DIRECT
+DERP_RELAY = RELAY_TLS
 
 # Back-compat alias for the module's old public name (S4).
 PATH_PRIORITY = PATH_ORDER
@@ -260,6 +287,84 @@ DEFAULT_PROBE_INTERVAL = PROBE_INTERVAL
 DEFAULT_DEMOTE_AFTER = DEMOTE_AFTER
 DEFAULT_PROMOTE_HOLD = PROMOTE_HOLD
 DEFAULT_COOLDOWN = COOLDOWN
+
+# ---------------------------------------------------------------------------
+# Exit-node MTU policy (R6.2b, t_6de6296b; ADR §5 "Consequences")
+# ---------------------------------------------------------------------------
+#
+# The exit node runs on a dedicated interface ``wg-exit0`` (never a
+# 0.0.0.0/0 route on wg0 — client_routes refuses that). When the pair's
+# ladder tier traverses a relay, every exit packet pays the option-B
+# overlay header on its way to the relay, so the exit interface MTU must
+# come down by the same budget or the underlay fragments:
+#
+#     wg-exit0 MTU = 1420 (relay-path base budget) - 70 (B header) - 8 = 1342
+#
+# * 1420 — the WAN overlay budget measured by the S5-0 harness (underlay
+#   minus WG/IP/UDP underlay framing on the node-to-relay leg);
+# * 70  — the R6.2a option-B header ``magic|ver|vni|src_pub|dst_pub``
+#   (== ``shomescale_relayb.HEADER_LEN``; pinned by test);
+# * 8   — the WG transport header the exit leg adds (type + receiver
+#   index); the ciphertext itself is size-neutral to the inner packet.
+#
+# RELAY_TLS(C) uses the SAME overlay MTU as RELAY_UDP(B): C's extra frame
+# framing rides a TCP/TLS stream (no fragmentation risk), and holding one
+# MTU across both rungs means a B<->C demotion never changes the overlay
+# MTU (no mid-session path-MTU flap, no silent black-holed DF packets).
+# Keeping the MTU at the budget is the clamp: WG itself then never emits
+# a datagram the shim+underlay cannot carry, so the shim does not need to
+# touch DF bits or rewrite TCP MSS options.
+
+EXIT0_INTERFACE = "wg-exit0"
+EXIT0_BASE_MTU = 1420
+EXIT0_HEADER_DROP = 70       # option-B overlay header (ADR §4 framing)
+EXIT0_WIRE_DROP = 8          # WG transport header on the exit leg
+EXIT0_MTU_DIRECT = EXIT0_BASE_MTU - EXIT0_WIRE_DROP                          # 1412
+EXIT0_MTU_RELAYED = EXIT0_BASE_MTU - EXIT0_HEADER_DROP - EXIT0_WIRE_DROP     # 1342
+
+
+def exit0_mtu(tier):
+    """MTU for ``wg-exit0`` given the pair's current ladder *tier*.
+
+    Returns None when the tier cannot carry exit traffic: PEER_RELAY has
+    no dataplane yet (its exit interplay lands with its own card), and
+    BLOCKED carries nothing at all.
+    """
+    if tier in (RELAY_UDP, RELAY_TLS):
+        return EXIT0_MTU_RELAYED
+    if tier in (LAN_DIRECT, OBSERVED_DIRECT):
+        return EXIT0_MTU_DIRECT
+    return None
+
+
+def exit0_plan_for_tier(tier):
+    """Dict the diag/dashboard shows for a peer's exit path, or None.
+
+    Carries the interface, the MTU, whether the path is relayed, and a
+    human label naming the tier the exit traffic traverses ("exit over
+    RELAY_UDP (relayed)"), so ``shomescale diag`` and report_path both
+    state *which* relay the exit traffic crosses at *which* MTU.
+    """
+    mtu = exit0_mtu(tier)
+    if mtu is None:
+        return None
+    relayed = tier in RELAY_TIERS
+    budget = ("%d-%d-%d" % (EXIT0_BASE_MTU, EXIT0_HEADER_DROP, EXIT0_WIRE_DROP)
+              if relayed else
+              "%d-%d" % (EXIT0_BASE_MTU, EXIT0_WIRE_DROP))
+    return {
+        "iface": EXIT0_INTERFACE,
+        "mtu": mtu,
+        # Defense-in-depth for TCP: what an nft TCPMSS clamp-line rule on
+        # this interface should clamp to (mtu - IP 20 - TCP 20). The MTU
+        # budget itself is already the clamp (see policy note above); this
+        # keeps bulk TCP from probing PMTU paths above the budget.
+        "mss_clamp": mtu - 40,
+        "relayed": relayed,
+        "via": tier,
+        "label": "exit-via-%s%s mtu=%d (%s)"
+                 % (tier, "-relayed" if relayed else "", mtu, budget),
+    }
 
 
 def default_runner(argv):
@@ -343,7 +448,7 @@ def _rung_below(ladder, state):
 class _PeerTrack:
     def __init__(self, ctx, ladder, now, cooldown=COOLDOWN):
         self.ctx = ctx              # name, pubkey, endpoint per state
-        self.ladder = ladder        # e.g. [DIRECT_WAN, DERP_RELAY]
+        self.ladder = ladder        # e.g. [OBSERVED_DIRECT, RELAY_TLS]
         self.state, self.aim = _bringup(ladder)
         self.fails = 0
         self.last_rx = None
@@ -381,14 +486,14 @@ class _PeerTrack:
 def _bringup(ladder):
     """Where a fresh peer starts: the *lowest* reachable rung (R1 D2).
 
-    DERP_RELAY when present (the always-available channel); otherwise the
+    RELAY_TLS when present (the always-available channel); otherwise the
     worst rung the peer happens to have. A peer with no endpoint at all is
     BLOCKED from birth — that is the only case where a pair ever starts
     there, and never an intermediate stop for a pair that has a path.
     """
     if not ladder:
         return BLOCKED, BLOCKED
-    start = DERP_RELAY if DERP_RELAY in ladder else ladder[-1]
+    start = RELAY_TLS if RELAY_TLS in ladder else ladder[-1]
     return start, start
 
 
@@ -449,19 +554,29 @@ class PathManager:
         return out if rc == 0 else ""
 
     def peer_contexts(self, peers, local_subnet=None, my_nat=None,
-                      local_ip=None, exclude_name=None, peer_relay=False):
+                      local_ip=None, exclude_name=None, peer_relay=False,
+                      relay_b=None):
         """Build per-peer contexts from a get_peers payload.
 
-        DIRECT_LAN candidate: same-subnet ``local_endpoint`` (LAN fast path).
-        DIRECT_WAN candidate: BOTH sides classified EIM and the control plane
-        supplied a fresh ``observed_endpoint`` (observed / hole-punched).
+        LAN_DIRECT candidate: same-subnet ``local_endpoint`` (LAN fast path).
+        OBSERVED_DIRECT candidate: BOTH sides classified EIM and the control
+        plane supplied a fresh ``observed_endpoint`` (observed / punched).
         PEER_RELAY candidate: only with the ``relay`` feature flag on AND a
         control-plane ``peer_relay_endpoint`` on the peer (S5a supplies
         both; until then the rung simply never materialises).
-        DERP_RELAY candidate: the control-plane ``endpoint`` — the address
-        the peer is reachable at via the fallback path (S5a turns it into a
-        real DERP slot; with the relay flag off it behaves exactly as S4's
-        RELAY did).
+        RELAY_UDP candidate (R6.2b): ``relay_b`` — a mapping
+        ``{pubkey: "host:port"}`` of peers this node holds a live, BOUND
+        option-B allocation toward (the daemon feeds it from
+        ``client_relayb.RelayBBridge.ladder_endpoints()``; since R6.2c the
+        mapped value is the peer's LOOPBACK INJECTION port — the endpoint
+        the WG peer must actually use, because ``generate_conf`` applies
+        an aim verbatim and only the shim socket speaks framed B). A
+        grant that revokes or a bind that dies simply vanishes from the
+        mapping, and the next ``sync`` demotes the peer off the rung
+        (R6.2 "demotion on recheck").
+        RELAY_TLS candidate: the control-plane ``endpoint`` — the address
+        the peer is reachable at via the always-available TLS-framed
+        fallback relay (S5a = ADR option C).
         """
         from client_wireguard import same_subnet
         ctxs = []
@@ -481,6 +596,9 @@ class PathManager:
             relay = None
             if peer_relay and p.get("peer_relay_endpoint"):
                 relay = p["peer_relay_endpoint"]
+            rel_b = None
+            if relay_b:
+                rel_b = relay_b.get(p.get("pubkey"))
             # D8a spray seam: the control plane MAY publish a candidate
             # endpoint set (sized by the mapping-variance observation of
             # the S4c diagnostics module). When the field is absent
@@ -491,8 +609,9 @@ class PathManager:
                 cands = [p["observed_endpoint"]]
             ctx = {
                 "name": p.get("name"), "pubkey": p.get("pubkey"),
-                DIRECT_LAN: lan, DIRECT_WAN: wan,
-                PEER_RELAY: relay, DERP_RELAY: p.get("endpoint"),
+                LAN_DIRECT: lan, OBSERVED_DIRECT: wan,
+                PEER_RELAY: relay, RELAY_UDP: rel_b,
+                RELAY_TLS: p.get("endpoint"),
                 "observed_candidates": cands,
             }
             ctxs.append(ctx)
@@ -502,7 +621,7 @@ class PathManager:
         """Add/refresh peer contexts; drop peers that disappeared.
 
         Existing state survives churn (no reset); a NEW peer starts at
-        DERP_RELAY per R1 D2. The ladder is recomputed when the candidate
+        RELAY_TLS per R1 D2. The ladder is recomputed when the candidate
         set changes shape: new candidates simply add rungs above the peer's
         current state (which the machine walks up on evidence), while the
         disappearance of the *aimed* or *state* rung forces a one-rung
@@ -598,6 +717,19 @@ class PathManager:
 
         healthy = (hs is not None and age is not None
                    and age <= self.handshake_max_age)
+        # R6.2c: an upward probe is confirmed only by traffic that
+        # actually ARRIVED ON THE AIMED LEG. The kernel's endpoint for a
+        # peer follows any authenticated packet (roaming), so a live lower
+        # relay leg keeps latest-handshakes fresh and transfer climbing
+        # while a higher probe is in flight — handshake-freshness alone
+        # would false-confirm the rung over relay-forwarded packets. An
+        # unknown observed endpoint is evidence-free (old `wg` backends,
+        # unit-test stubs): fall back to the classic rule.
+        if healthy and tr.aim != tr.state:
+            _obs = endpoints.get(pk)
+            _aim_ep = tr.endpoint()
+            if _obs is not None and _aim_ep is not None and _obs != _aim_ep:
+                healthy = False
         evidence = {"tier": tr.state, "assumed": tr.assumed,
                     "last_handshake_age": None if age is None else round(age, 1),
                     "rx_bytes": rx, "endpoint": endpoints.get(pk),
@@ -884,6 +1016,8 @@ class PathManager:
                 "aim": tr.aim,
                 "aim_endpoint": tr.endpoint(),
                 "ladder": list(tr.ladder),
+                "relayed": tr.state in RELAY_TIERS,
+                "exit0": exit0_plan_for_tier(tr.state),
                 "fails": tr.fails,
                 "cooldown": tr.cooldown,
                 "evidence": dict(tr.last_evidence),
@@ -906,9 +1040,9 @@ class PathManager:
         """
         out = {}
         for key, tr in self._tracks.items():
-            if tr.state in (PEER_RELAY, DERP_RELAY):
+            if tr.state in RELAY_TIERS:
                 out[key] = "relay"
-            elif tr.state in (DIRECT_LAN, DIRECT_WAN):
+            elif tr.state in (LAN_DIRECT, OBSERVED_DIRECT):
                 ep = tr.endpoint() or ""
                 host = ep.rsplit(":", 1)[0].strip("[]") if ep else ""
                 if host.count(":") >= 2:
@@ -955,7 +1089,7 @@ def render_ladder(snapshot, thresholds=None):
     th = dict(HYSTERESIS)
     th.update(thresholds or {})
     lines = [
-        "connection ladder (tier per peer; bring-up starts at DERP_RELAY):",
+        "connection ladder (tier per peer; bring-up starts at RELAY_TLS):",
         "  thresholds: probe=%.0fs demote_after=%d promote_hold=%.0fs "
         "cooldown=%.0fs cap=%.0fs handshake_max_age=%.0fs demote_window=%.0fs"
         % (th["probe_interval"], th["demote_after"], th["promote_hold"],
@@ -969,10 +1103,13 @@ def render_ladder(snapshot, thresholds=None):
         p = snapshot[name]
         ev = p.get("evidence") or {}
         lt = p.get("last_transition")
-        lines.append("  %s: tier=%s aim=%s@%s fails=%d cooldown=%.0fs"
-                     % (name, p.get("state"), p.get("aim"),
+        tier = p.get("state")
+        relayed = p.get("relayed", tier in RELAY_TIERS)
+        lines.append("  %s: tier=%s aim=%s@%s fails=%d cooldown=%.0fs%s"
+                     % (name, tier, p.get("aim"),
                         p.get("aim_endpoint"), p.get("fails", 0),
-                        float(p.get("cooldown", COOLDOWN))))
+                        float(p.get("cooldown", COOLDOWN)),
+                        " [relayed]" if relayed else ""))
         lines.append("    ladder=%s" % ">".join(p.get("ladder") or [BLOCKED]))
         lines.append("    evidence: last_handshake_age=%s rx_bytes=%s "
                      "endpoint=%s consecutive_failures=%s assumed=%s"
@@ -980,6 +1117,9 @@ def render_ladder(snapshot, thresholds=None):
                         ev.get("endpoint"),
                         ev.get("consecutive_failures"),
                         ev.get("assumed")))
+        exit0 = exit0_plan_for_tier(tier)
+        if exit0:
+            lines.append("    exit0: %s" % exit0["label"])
         if lt:
             lines.append("    last_transition: %s %s->%s @%s"
                          % (lt.get("kind"), lt.get("from"), lt.get("to"),
@@ -1245,7 +1385,7 @@ class _LabTransport:
         return ("%s:51820" % _QAH_IP["srv"], "%s:51820" % _QAH_IP["client"])
 
     def apply_aim(self, tier):
-        which = self.RELAY if tier in (PEER_RELAY, DERP_RELAY) else self.DIRECT
+        which = self.RELAY if tier in (PEER_RELAY, RELAY_TLS) else self.DIRECT
         eps = self.endpoints(which)
         for idx, side in enumerate(("client", "srv")):
             if self._aimed.get(side) == eps[idx]:
@@ -1275,7 +1415,7 @@ class _LabTransport:
 class ClientPath:
     """One pair session with the five-state ladder — NAT-03/NAT-04 surface.
 
-    Bring-up starts at DERP_RELAY (R1 D2). ``observe_handshake('direct')``
+    Bring-up starts at RELAY_TLS (R1 D2). ``observe_handshake('direct')``
     feeds completed-handshake evidence for the direct tier; promotion then
     completes on increasing transfer within the bench hold. ``wait_state``
     measures real seconds and returns the monotonic timestamp at arrival,
@@ -1307,14 +1447,14 @@ class ClientPath:
             self._clock = lambda: self._now
         else:
             raise ValueError("transport must be 'lab' or 'sim'")
-        ctx = {"name": self._name, "pubkey": self._pub, DIRECT_LAN: None,
-               DIRECT_WAN: wan, PEER_RELAY: None, DERP_RELAY: derp}
+        ctx = {"name": self._name, "pubkey": self._pub, LAN_DIRECT: None,
+               OBSERVED_DIRECT: wan, PEER_RELAY: None, RELAY_TLS: derp}
         self._pm = PathManager(interface="wg0", runner=self._runner,
                                clock=self._clock, wall=self._clock,
                                **_HARNESS)
         self._pm.sync([ctx])
         if self._lab:
-            self._lab.apply_aim(DERP_RELAY)
+            self._lab.apply_aim(RELAY_TLS)
             self._lab._prewarm_relay()
         self._thread = threading.Thread(target=self._loop, daemon=True,
                                         name="clientpath-%s" % peer)
@@ -1394,14 +1534,14 @@ class ClientPath:
         if kind == "direct":
             self._direct_ok = True
             if self._lab:
-                self.wait_state((DIRECT_WAN, DIRECT_LAN, PEER_RELAY,
-                                 DERP_RELAY), timeout=20)
+                self.wait_state((OBSERVED_DIRECT, LAN_DIRECT, PEER_RELAY,
+                                 RELAY_TLS), timeout=20)
             tr = self._track()
             if tr is not None:
                 tr.aim = _rung_above(tr.ladder, tr.state) or tr.state
             if self._lab:
-                self._lab.apply_aim(DIRECT_WAN)
-            self.wait_state((DIRECT_WAN, DIRECT_LAN), timeout=45)
+                self._lab.apply_aim(OBSERVED_DIRECT)
+            self.wait_state((OBSERVED_DIRECT, LAN_DIRECT), timeout=45)
         else:
             if not self._lab:
                 self._sim_pump(2)
@@ -1517,9 +1657,9 @@ class MeshPair:
         self._now = 1000.0
         self._rx = 0
         wan = None if self._edm else "198.51.100.77:51820"
-        ctx = {"name": self._name, "pubkey": self._pub, DIRECT_LAN: None,
-               DIRECT_WAN: wan, PEER_RELAY: None,
-               DERP_RELAY: "203.0.113.77:51820"}
+        ctx = {"name": self._name, "pubkey": self._pub, LAN_DIRECT: None,
+               OBSERVED_DIRECT: wan, PEER_RELAY: None,
+               RELAY_TLS: "203.0.113.77:51820"}
         self._pm = PathManager(interface="wg0", runner=self._runner,
                                clock=lambda: self._now,
                                wall=lambda: self._now, **_HARNESS)
@@ -1550,11 +1690,11 @@ class MeshPair:
             if not self._edm:
                 self._direct_ok = True
             tr = next(iter(self._pm._tracks.values()))
-            if tr.state == DIRECT_WAN:
+            if tr.state == OBSERVED_DIRECT:
                 self._direct_hs = max(self._direct_hs, 1)
             if (tr.aim == tr.state and tr.established_since is not None
                     and (tr.next_attempt or 0) <= self._now
-                    and (self._edm or tr.state == DIRECT_WAN)):
+                    and (self._edm or tr.state == OBSERVED_DIRECT)):
                 break
             time.sleep(0.05)
         return self.state()

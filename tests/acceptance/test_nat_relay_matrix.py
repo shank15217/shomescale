@@ -155,23 +155,27 @@ def test_nat01_g9_relay_authz(case):
 
 @pytest.mark.acceptance(id="NAT-02")
 # FLIPPED (S4b E2 t_81f436ac): XPASS on feat/s4b-connection-ladder @ 81e7106 —
-# PATH_ORDER exposes exactly DIRECT_LAN > DIRECT_WAN > PEER_RELAY >
-# DERP_RELAY > BLOCKED with bring-up entering at DERP_RELAY (R1 D1/D2);
+# PATH_ORDER exposes exactly LAN_DIRECT > OBSERVED_DIRECT > PEER_RELAY >
+# RELAY_TLS > BLOCKED with bring-up entering at RELAY_TLS (R1 D1/D2);
 # transitions exercised by tests/test_nat_path.py + test_netns_s4b_ladder.py.
 def test_nat02_ladder_states_and_order():
     mod = _req(LADDER_MODULES, "NAT-02", "S4b t_64ade272",
-               "R1 D1: five states, ordered, entered at DERP_RELAY")
+               "R1 D1 + ADR §4: six ordered rungs, entered at RELAY_TLS")
     order = getattr(mod, "PATH_ORDER", None) or getattr(mod, "LADDER", None)
     assert order is not None, "no exported ladder ordering constant"
     names = [s.name if hasattr(s, "name") else str(s) for s in order]
-    assert names == ["DIRECT_LAN", "DIRECT_WAN", "PEER_RELAY",
-                     "DERP_RELAY", "BLOCKED"], names
+    # R6.2b (t_6de6296b) re-pin: v2's single fallback rung (DERP_RELAY)
+    # is now the two-rung relay tier — RELAY_UDP (ADR option B) above
+    # RELAY_TLS (option C, the always-available one). S4b-era names ride
+    # as aliases carrying the new values.
+    assert names == ["LAN_DIRECT", "OBSERVED_DIRECT", "PEER_RELAY",
+                     "RELAY_UDP", "RELAY_TLS", "BLOCKED"], names
 
 
 @pytest.mark.acceptance(id="NAT-02")
 # FLIPPED (S4b E2 t_81f436ac): XPASS on feat/s4b-connection-ladder @ 81e7106 —
 # client_wireguard.py and tests/test_local_mesh.py now document the real
-# five-state ladder (DIRECT_LAN > DIRECT_WAN > PEER_RELAY > DERP_RELAY >
+# five-state ladder (LAN_DIRECT > OBSERVED_DIRECT > PEER_RELAY > RELAY_TLS >
 # BLOCKED, relay-first bring-up per R1 D2); no aspirational 'Direct > DERP'
 # claim remains. Evidence: tests/test_nat_path.py::TestNat02Contract
 # ::test_no_aspirational_ladder_docstrings (green in full suite).
@@ -212,13 +216,13 @@ def test_nat02_no_aspirational_ladder_docstrings():
 @pytest.mark.netns
 def test_nat03_bringup_starts_at_derp_relay(netns_testbed):
     mod = _req(LADDER_MODULES, "NAT-03", "S4b t_64ade272",
-               "R1 D2: initialise ladder at DERP_RELAY, promote on evidence")
+               "R1 D2: initialise ladder at RELAY_TLS, promote on evidence")
     with mod.ClientPath(client="pair-A", peer="pair-B") as path:
-        assert path.state() == "DERP_RELAY", (
-            "fresh pair started at %s, not DERP_RELAY — direct-first bring-up "
+        assert path.state() == "RELAY_TLS", (
+            "fresh pair started at %s, not RELAY_TLS — direct-first bring-up "
             "is the D2 30 s hole" % path.state())
         path.observe_handshake("direct")   # evidence feed
-        assert path.state() in ("DIRECT_WAN", "DIRECT_LAN")
+        assert path.state() in ("OBSERVED_DIRECT", "LAN_DIRECT")
 
 
 # --------------------------------------------------------------------------
@@ -253,14 +257,14 @@ def test_nat04_partition_keeps_pair_up_and_counters_labelled(netns_testbed):
         pair.observe_handshake("direct")
         netns_testbed.partition("both")
         t0 = time.monotonic()
-        demoted_at = pair.wait_state("DERP_RELAY", timeout=120)  # measured
+        demoted_at = pair.wait_state("RELAY_TLS", timeout=120)  # measured
         demote_s = demoted_at - t0
         assert pair.ping() is True, "pair went DOWN under direct-path DROP (no relay fallback)"
         assert pair.counters().get("path") == "relay", \
             "counters not labelled path=relay while demoted"
         netns_testbed.repair()
         t1 = time.monotonic()
-        promoted_at = pair.wait_state(("DIRECT_WAN", "DIRECT_LAN"), timeout=900)
+        promoted_at = pair.wait_state(("OBSERVED_DIRECT", "LAN_DIRECT"), timeout=900)
         promote_s = promoted_at - t1
         # publish the MEASURED numbers (R4: measure and publish your own timers)
         print("MEASURED nat04: demote=%.1fs promote=%.1fs (bounds: hysteresis "
@@ -491,7 +495,7 @@ def test_nat07_epoch_change_recreates_mapping():
 @pytest.mark.acceptance(id="NAT-08")
 @pytest.mark.netns
 # FLIPPED (S4b E2 t_81f436ac): XPASS on feat/s4b-connection-ladder @ 81e7106 —
-# both-EDM pair reached DERP_RELAY with zero direct handshakes attributed
+# both-EDM pair reached RELAY_TLS with zero direct handshakes attributed
 # (R1 §2.6), F3 edm responders + qah netns testbed.
 def test_nat08_both_edm_only_relay(netns_testbed):
     mod = _req(LADDER_MODULES, "NAT-08", "S4b t_64ade272",
@@ -505,7 +509,7 @@ def test_nat08_both_edm_only_relay(netns_testbed):
                             peer_netcheck=lambda: {"mapping_varies_by_dest": True},
                             responders=[("127.0.0.1", a.port), ("127.0.0.1", b.port)])
         pair.connect(timeout=60)
-        assert pair.state() in ("DERP_RELAY", "PEER_RELAY"), \
+        assert pair.state() in ("RELAY_TLS", "PEER_RELAY"), \
             "both-EDM pair reached %s — must be relay-only" % pair.state()
         assert pair.direct_handshakes() == 0
     finally:

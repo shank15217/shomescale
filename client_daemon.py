@@ -909,6 +909,26 @@ def _run_daemon(config, config_file, server_host=None, server_port=None):
                         spray_cfg["budget"], spray_cfg["rate"],
                         spray_cfg["max_peers"])
 
+    # R6.2b: option-B relay -> ladder bridge (RELAY_UDP candidates).
+    # Built ONLY when the node config carries relay_b = {"endpoint":
+    # "host:port"}; behaviour is otherwise identical to before. Bind
+    # challenges are fetched over the same authenticated peer-envelope
+    # RPC as every other node call; until the server side of
+    # `relayb_challenge` lands the fetcher returns None => binds are
+    # refused => the ladder never grows the rung (fail-closed, see
+    # client_relayb's module docstring).
+    relay_b_bridge = None
+    if nat_mgr and config.get("relay_b"):
+        try:
+            import client_relayb
+            relay_b_bridge = client_relayb.RelayBBridge.from_config(
+                config,
+                lambda vni, my, peer: client_relayb.control_channel_challenge(
+                    send_request, active_host, active_port, peer_auth,
+                    vni, my, peer))
+        except ValueError as e:
+            logger.error("relay_b configured but unusable: %s", e)
+
     # --- R2.6 tailnet lock ------------------------------------------------
     # The TLK is ALWAYS load-or-create (LockEngine ctor does it even when
     # the lock is off) so this node can sign the moment a chain appears.
@@ -1005,6 +1025,13 @@ def _run_daemon(config, config_file, server_host=None, server_port=None):
         try:
             req = {"action": "hello", "uuid": node_id,
                    "port": config["listen_port"]}
+            # R6.2c: announce that this node runs a relay-B shim. The
+            # server marks the AUTHENTICATED node key capable and only
+            # then projects pair allocations (relay_b_vni) into the
+            # netmap; nodes without the field never see a RELAY_UDP
+            # candidate (client_relayb keys the rung off that field).
+            if relay_b_bridge is not None:
+                req["relay_b"] = True
             # Include local endpoint for LAN-direct mesh
             if local_ip:
                 req["local_endpoint"] = f"{local_ip}:{config['listen_port']}"
@@ -1292,11 +1319,19 @@ def _run_daemon(config, config_file, server_host=None, server_port=None):
 
                         nat = None
                         if nat_mgr:
+                            if relay_b_bridge:
+                                try:
+                                    relay_b_bridge.sync_peers(peers)
+                                except Exception as e:
+                                    logger.warning("relay_b bridge tick "
+                                                   "failed: %s", e)
                             contexts = nat_mgr.peer_contexts(
                                 peers, local_subnet=local_subnet,
                                 my_nat=nat_type, local_ip=local_ip,
                                 exclude_name=config["name"],
-                                peer_relay=bool(features.get("relay")))
+                                peer_relay=bool(features.get("relay")),
+                                relay_b=(relay_b_bridge.ladder_endpoints()
+                                         if relay_b_bridge else None))
                             nat_mgr.sync(contexts)
                             nat = {"beacon_endpoint": beacon_endpoint,
                                    "aims": nat_mgr.aims()}

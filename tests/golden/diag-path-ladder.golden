@@ -1,14 +1,16 @@
-connection ladder (tier per peer; bring-up starts at DERP_RELAY):
+connection ladder (tier per peer; bring-up starts at RELAY_TLS):
   thresholds: probe=10s demote_after=3 promote_hold=300s cooldown=60s cap=900s handshake_max_age=270s demote_window=300s
-  node-a: tier=DERP_RELAY aim=DERP_RELAY@198.51.100.2:51820 fails=0 cooldown=60s
-    ladder=DIRECT_LAN>DIRECT_WAN>DERP_RELAY
+  node-a: tier=RELAY_TLS aim=RELAY_TLS@198.51.100.2:51820 fails=0 cooldown=60s [relayed]
+    ladder=LAN_DIRECT>OBSERVED_DIRECT>RELAY_TLS
     evidence: last_handshake_age=12.0 rx_bytes=45678 endpoint=198.51.100.2:51820 consecutive_failures=0 assumed=False
-    last_transition: promote BLOCKED->DERP_RELAY @1797000000.0
-  node-b: tier=DIRECT_WAN aim=DIRECT_LAN@192.168.35.9:51820 fails=1 cooldown=120s
-    ladder=DIRECT_LAN>DIRECT_WAN>DERP_RELAY
+    exit0: exit-via-RELAY_TLS-relayed mtu=1342 (1420-70-8)
+    last_transition: promote BLOCKED->RELAY_TLS @1797000000.0
+  node-b: tier=OBSERVED_DIRECT aim=LAN_DIRECT@192.168.35.9:51820 fails=1 cooldown=120s
+    ladder=LAN_DIRECT>OBSERVED_DIRECT>RELAY_TLS
     evidence: last_handshake_age=3.0 rx_bytes=1234 endpoint=71.1.1.1:40000 consecutive_failures=1 assumed=False
-    last_transition: promote DERP_RELAY->DIRECT_WAN @1797000120.0
-  node-c: tier=BLOCKED aim=DERP_RELAY@203.0.113.5:51820 fails=3 cooldown=60s
-    ladder=DERP_RELAY
+    exit0: exit-via-OBSERVED_DIRECT mtu=1412 (1420-8)
+    last_transition: promote RELAY_TLS->OBSERVED_DIRECT @1797000120.0
+  node-c: tier=BLOCKED aim=RELAY_TLS@203.0.113.5:51820 fails=3 cooldown=60s
+    ladder=RELAY_TLS
     evidence: last_handshake_age=None rx_bytes=0 endpoint=None consecutive_failures=3 assumed=False
-    last_transition: exhausted DERP_RELAY->BLOCKED @1797000240.0
+    last_transition: exhausted RELAY_TLS->BLOCKED @1797000240.0
