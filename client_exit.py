@@ -1101,8 +1101,10 @@ def apply_exit_dataplane(dataplane: Dict[str, Any], *,
 #     table, so the S3-B render is still applied VERBATIM): the first
 #     packet of a session arriving on wg-exit0 stamps conntrack mark 0x1
 #     (`ct mark set`), every later packet of that conn restores it onto
-#     the skb (`ct mark set ct mark`, the documented nft restore idiom),
-#     and `ip rule fwmark 0x1/0x1 lookup 100 priority 101` routes the
+#     the skb (`meta mark set ct mark` — NOT the oft-quoted
+#     `ct mark set ct mark`, which re-stamps only the conntrack entry and
+#     leaves skb->mark zero on this kernel), and `ip rule
+#     fwmark 0x1/0x1 lookup 100 priority 101` routes the
 #     reply back out wg-exit0. Sessions that never touched wg-exit0 keep
 #     main-table authority exactly as before.
 #
@@ -1255,14 +1257,20 @@ def _serve_ct_script() -> str:
         "# shomescale exit SERVE companion (S4): per-session stamp/restore\n"
         "# of connmark %s for sessions that arrive on %s. Rule 1 marks the\n"
         "# forward direction AND its conntrack entry; rule 2 restores the\n"
-        "# connmark onto every later packet of a marked conn — including\n"
-        "# the replies, which arrive on the WAN uplink and are therefore\n"
-        "# unreachable for any `iif %s` rule (kernel semantics, verified).\n"
+        "# connmark onto the skb of every later packet of a marked conn —\n"
+        "# including the replies, which arrive on the WAN uplink and are\n"
+        "# therefore unreachable for any `iif %s` rule. RESTORE MUST BE\n"
+        "# `meta mark set ct mark`: on the real kernel `ct mark set ct mark`\n"
+        "# re-stamps the CONNTRACK mark but leaves skb->mark untouched\n"
+        "# (measured with counter probes: 0 packets carry skb mark 0x1 with\n"
+        "# the ct-mark idiom, every reply with this one), and the fwmark\n"
+        "# routing rule reads skb->mark — so the idiom silently no-ops the\n"
+        "# return path.\n"
         "table inet %s {\n"
         "  chain prerouting {\n"
         "    type filter hook prerouting priority -100; policy accept;\n"
         "    iifname \"%s\" ct mark set %s\n"
-        "    ct mark != 0 ct mark set ct mark\n"
+        "    ct mark != 0 meta mark set ct mark\n"
         "  }\n"
         "}\n"
         % (SERVE_CT_MARK, EXIT_INTERFACE, EXIT_INTERFACE, SERVE_CT_TABLE,

@@ -1035,6 +1035,16 @@ def test_11_serving_apply_coexists_with_mesh_main_untouched(topo):
     byte-identical (per-client /32s live ONLY in the dedicated exit/100
     table), and re-applying an unchanged contract is idempotent."""
     t = topo
+    # Normalize BEFORE baselining main: an earlier row's manual S3 exit
+    # side (wg-quick Table=auto) owns main-table routes that the serve
+    # applier legitimately removes when it takes the interface over.
+    # Those are harness state, not mesh state; the invariant under test
+    # is "a SERVE apply never touches main", so main0 must capture the
+    # state a serve apply starts from.
+    if _run(NET, ["link", "show", "wg-exit0"]).returncode == 0:
+        r0 = client_exit.disable_exit_serving(run=t.run_net,
+                                              conf_path=SERVE_CONF_PATH)
+        assert r0["ok"], r0
     build_mesh_and_lan(t)
     main0 = _main_routes(t)
     try:
@@ -1099,7 +1109,11 @@ def test_12_served_exit_egress_nat_antispoof_and_live_probe(topo):
             # fwmark 0x1 -> table 100 return path (the S4 kernel pin)
             assert _curl_retry(CLI), \
                 "exit-client session through the S4 exit dead"
-            seen = _run(CLI, ["curl", "-s", "-m", "4",
+            # --http0.9: the whoami sink answers with a RAW line, not
+            # HTTP; curl >= 7.66 refuses HTTP/0.9 responses by default
+            # and prints nothing (measured: seen == '' even though the
+            # session round-trips fine).
+            seen = _run(CLI, ["curl", "-s", "-m", "4", "--http0.9",
                               "http://%s:%d/" % (INTERNET,
                                                  WHOAMI_PORT)]).stdout
             seen = seen.strip()
@@ -1159,12 +1173,17 @@ def test_13_serve_disable_zero_orphans_mesh_survives(topo):
     tear0 = client_exit.disable_exit_serving(run=t.run_net,
                                              conf_path=SERVE_CONF_PATH)
     assert tear0["ok"], tear0
-    # sentinel values: the teardown restore must land EXACTLY here
+    build_mesh_and_lan(t)
+    # sentinel values: the teardown restore must land EXACTLY here — the
+    # baseline is captured AFTER mesh bring-up because the kernel itself
+    # moves conf/all values when interfaces come up (a link-up forces
+    # conf.all.send_redirects=0, measured on this kernel), and the
+    # applier's contract is "restore what APPLY saw", not history from
+    # before unrelated harness bring-up.
     _run(NET, ["sysctl", "-qw", "net.ipv4.conf.all.send_redirects=1"],
          check=True)
     red0 = _sysctl(NET, "net.ipv4.conf.all.send_redirects")
     fwd0 = _sysctl(NET, "net.ipv4.ip_forward")
-    build_mesh_and_lan(t)
     main0 = _main_routes(t)
     try:
         res = serve_exit_enable(t)
@@ -1173,9 +1192,11 @@ def test_13_serve_disable_zero_orphans_mesh_survives(topo):
         assert _sysctl(NET, "net.ipv4.conf.all.send_redirects") == "0"
         assert client_exit.serving_active(t.run_net)
         assert _curl_retry(M1, MESH2_IP), "mesh died under the served exit"
+
         tear = client_exit.disable_exit_serving(
             run=t.run_net, conf_path=SERVE_CONF_PATH,
             sysctl_backup=res["sysctl_backup"])
+
         assert tear["ok"], tear
         # ZERO orphans: every applier-owned object is gone...
         assert _run(NET, ["link", "show", "wg-exit0"]).returncode != 0
