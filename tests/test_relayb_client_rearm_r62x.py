@@ -329,3 +329,167 @@ class TestIntegrationWithRealServer:
         finally:
             a.close()
             srv.stop()
+
+
+# ---------------------------------------------------------------------------
+# (f) Reset-window interleaving (t_b046cd71, review t_cb8769d1 F-A).
+#
+# _handshake_once resets (st.err, st.repost, st.event) before every wait,
+# while _on_ctrl SETS the event plus its verdict flag on each
+# CHALLENGE/ERR. A datagram landing between those stores is decided by
+# the statement order: clearing the EVENT first leaves it SET while the
+# flags are then overwritten, so the wait wakes with NO verdict and the
+# ACK path reports True WITHOUT an ACK (the dbbfb42 false positive,
+# shrunk from the full ack-wait to a two-store window but not gone).
+# Clearing the FLAGS first (the _PeerState.refresh order) makes the
+# worst case over-conservative: the wake is consumed but the flags
+# survive, and the next wake re-arms.
+#
+# The interleave is injected deterministically: _TripwireEvent runs the
+# probe immediately after clear() returns — the exact instruction window
+# a real recv-thread datagram can hit — and the probe feeds frames
+# through the REAL _on_ctrl, so the flag/event protocol is exercised
+# verbatim. Rows are RED on the old (event-first) order.
+
+
+class _TripwireEvent(threading.Event):
+    """threading.Event whose clear() calls probe(self) right after the
+    underlying clear completes."""
+
+    def __init__(self, probe=None):
+        super().__init__()
+        self.probe = probe
+
+    def clear(self):
+        super().clear()
+        if self.probe is not None:
+            self.probe(self)
+
+
+def _race_shim():
+    """ShimB + peer state on a tripwire event. No sockets are touched by
+    the handshake under test: _send_ctrl is stubbed and _fetch_and_answer
+    only records the call — these rows pin WHICH verdict the wait sees,
+    not the wire."""
+    sh = rb.ShimB(("127.0.0.1", 1), MY,
+                  lambda vni, my, peer: b"\x00" * 16, local_wg_port=1)
+    inj = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    inj.bind(("127.0.0.1", 0))
+    st = rb._PeerState(VNI, inj, inj.getsockname()[1])
+    st.event = _TripwireEvent()
+    with sh._lock:
+        sh._peers[PEER] = st
+    calls = []
+
+    sh._send_ctrl = lambda *a, **k: None        # type: ignore[assignment]
+
+    def _fake_fetch(st_, peer_, vni_, vni_b_):
+        calls.append("fetch")
+        return True
+
+    sh._fetch_and_answer = _fake_fetch          # type: ignore[assignment]
+    return sh, st, calls
+
+
+def _err_frame(code):
+    return rb._pack_ctrl(rb.ERR, rb._B_ERR.pack(
+        VNI.to_bytes(3, "big"), MY, code))
+
+
+def _challenge_frame(chal=b"\x11" * 16):
+    return rb._pack_ctrl(rb.CHALLENGE, rb._B_CHALLENGE.pack(
+        VNI.to_bytes(3, "big"), MY, chal, 30))
+
+
+class TestResetWindowRace:
+    def test_real_ack_still_acks_through_the_tripwire(self):
+        # Positive control: the fixture DOES report True when the wake is
+        # an ACK (event set, no flags), so 'is not True' in the rows
+        # below means 'no false positive', not 'harness never succeeds'.
+        sh, st, calls = _race_shim()
+        fired = []
+
+        def probe(ev):
+            if st.wait_phase is None and "c" not in fired:
+                fired.append("c")
+                sh._on_ctrl(_challenge_frame())
+            elif st.wait_phase == "ack" and "a" not in fired:
+                fired.append("a")
+                ev.set()                        # ACK: the event ONLY
+        st.event.probe = probe
+        try:
+            assert sh._handshake_once(st, PEER, VNI, timeout=2.0,
+                                      rebind=True, max_rearms=2) is True
+            assert calls.count("fetch") == 1
+        finally:
+            sh.close()
+
+    def test_terminal_err_in_entry_reset_window_is_not_swallowed(self):
+        # ERR_NO_GRANT landing in the ENTRY reset window must be seen by
+        # the challenge wait: terminal refusal -> False and NOT one
+        # ANSWER sent. Old order: flags wiped after ev.clear(), the wake
+        # returns err=None, the refusal is swallowed and we answer a bind
+        # the server already refused.
+        sh, st, calls = _race_shim()
+        fired = []
+
+        def probe(ev):
+            if st.wait_phase is None and "e" not in fired:
+                fired.append("e")
+                sh._on_ctrl(_err_frame(rb.ERR_NO_GRANT))
+        st.event.probe = probe
+        try:
+            res = sh._handshake_once(st, PEER, VNI, timeout=0.3,
+                                     rebind=True, max_rearms=2)
+            assert res is False
+            assert "fetch" not in calls
+        finally:
+            sh.close()
+
+    def test_terminal_err_in_ack_reset_window_is_not_an_ack(self):
+        # The F-A false positive itself: terminal ERR between the reset
+        # statements must end the handshake as a refusal — under the old
+        # order the ACK wait woke with no verdict and returned True.
+        sh, st, calls = _race_shim()
+        fired = []
+
+        def probe(ev):
+            if st.wait_phase is None and "c" not in fired:
+                fired.append("c")
+                sh._on_ctrl(_challenge_frame())
+            elif st.wait_phase == "ack" and "e" not in fired:
+                fired.append("e")
+                sh._on_ctrl(_err_frame(rb.ERR_NO_GRANT))
+        st.event.probe = probe
+        try:
+            res = sh._handshake_once(st, PEER, VNI, timeout=0.3,
+                                     rebind=True, max_rearms=2)
+            assert res is False
+            assert res is not True
+        finally:
+            sh.close()
+
+    def test_reposted_challenge_in_ack_reset_window_rearms_not_acks(self):
+        # Re-posted CHALLENGE landing in the ACK-reset window: the wake
+        # must be read as a re-post (fresh fetch, bounded), never as an
+        # ACK. Old order returned True with the repost flag erased.
+        sh, st, calls = _race_shim()
+        fired = []
+
+        def probe(ev):
+            if st.wait_phase is None and "c" not in fired:
+                fired.append("c")
+                sh._on_ctrl(_challenge_frame())
+            elif st.wait_phase == "ack" and "r" not in fired:
+                fired.append("r")
+                sh._on_ctrl(_challenge_frame(b"\x22" * 16))
+        st.event.probe = probe
+        try:
+            res = sh._handshake_once(st, PEER, VNI, timeout=0.3,
+                                     rebind=True, max_rearms=2)
+            assert res is None                  # re-armed, then timed out
+            assert res is not True
+            assert calls.count("fetch") == 2    # the re-arm re-fetched
+            assert sh._counters["challenge_reposts"] == 1
+        finally:
+            sh.close()

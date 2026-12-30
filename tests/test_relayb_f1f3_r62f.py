@@ -11,6 +11,7 @@ RuntimeError -> lost ACK), must use a unique mkstemp temp file, and the
 state file must land 0600.
 """
 
+import json
 import os
 import socket
 import stat
@@ -217,3 +218,58 @@ class TestPersistenceConcurrency:
         srv2 = rb.RelayBServer(port=0, state_path=str(p))
         assert srv2.allocation(VNI) is not None
         srv2.stop()
+
+
+# ---------------------------------------------------------------------------
+# F-3 canary (t_b046cd71, review t_cb8769d1 F-B): pin "snapshot runs
+# UNDER _state_lock" directly.
+#
+# The storm test above catches the FULL pre-F-3 revert, but review proved
+# the PARTIAL revert class — removing ONLY `with self._state_lock:` from
+# _save_state_locked — stays 10/10 GREEN on CPython: the GIL makes the
+# unlocked dict comprehension incidentally atomic and the _state_seq
+# guard is dead under the GIL. This row asks the serializer itself, mid
+# dump, whether the snapshot thread holds the lock, so the partial
+# revert is red too — no timing, no storm, one save.
+#
+# The card suggested acquire(blocking=False) as the probe; that cannot
+# be used literally because _state_lock is an RLock and a same-thread
+# non-blocking re-acquire SUCCEEDS while the lock is correctly held (the
+# probe would be red on correct code). ``_is_owned()`` is the exact
+# "held by this thread" check on both Lock and RLock.
+# ---------------------------------------------------------------------------
+
+
+class TestSnapshotUnderLockCanary:
+    def test_snapshot_serializes_while_holding_state_lock(self, tmp_path):
+        p = tmp_path / "relayb.json"
+        srv = rb.RelayBServer(port=0, state_path=str(p))
+        srv.grant(VNI, PUB_A, PUB_B)
+        # No start(): no recv/saver threads — the save below runs inline
+        # in THIS thread, so the probe's lock view is exactly the
+        # snapshot's own view.
+        real_dumps = json.dumps
+        seen = []
+
+        def spy(obj, *a, **kw):
+            if isinstance(obj, dict) and obj.get("version") == 1:
+                # This call IS the state snapshot executing inside
+                # _save_state_locked: record whether _state_lock is held
+                # by this thread right now.
+                seen.append(srv._state_lock._is_owned())
+            return real_dumps(obj, *a, **kw)
+
+        rb.json.dumps = spy
+        try:
+            srv._save_state(wait=True)
+        finally:
+            rb.json.dumps = real_dumps
+        assert seen == [True], (
+            "state snapshot serialized WITHOUT _state_lock held — this "
+            "is the partial-revert class the storm test cannot see "
+            "(GIL-masked); restore `with self._state_lock:` in "
+            "_save_state_locked")
+        assert srv._counters.get("save_errors", 0) == 0
+        data = json.loads(p.read_text())
+        assert data["allocations"][0]["vni"] == VNI
+        srv.stop()
