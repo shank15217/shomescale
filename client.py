@@ -1791,7 +1791,11 @@ def cmd_exit_serve(args, paths, config, feats):
     res = client_exit.enable_exit_serving(
         privkey=config["privkey"], exit_ip=config["internal_ip"],
         client_peers=client_peers, dataplane=dataplane,
-        listen_port=port, conf_dir=os.path.dirname(conf_path))
+        listen_port=port, conf_dir=os.path.dirname(conf_path),
+        # S4-D-2: carry the PERSISTED backup into the applier so a
+        # re-apply keeps the FIRST-captured pre-serve values instead of
+        # banking its own (which would poison the disable restore).
+        prior_sysctl_backup=persisted["sysctl_backup"] or None)
     if not res["ok"]:
         for r in res["failures"]:
             print("refused: %s" % r, file=sys.stderr)

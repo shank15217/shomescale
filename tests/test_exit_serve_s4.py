@@ -20,6 +20,7 @@ and the `exit serve` CLI verbs:
 Real-kernel coexistence with wg0 lives in tests/test_netns_exit_s3c.py
 (rows 11-13).
 """
+import base64
 import json
 import os
 import subprocess
@@ -658,3 +659,108 @@ class TestServeCli:
         # role conflict refuses before the root gate (loud exit 2 either
         # way for non-root; root reaches the same refusal first)
         assert e.value.code == 2
+
+
+# ---------------------------------------------------------------------------
+# S4-D-2 / S4-D-3 (review t_8ee8ff1c): re-apply sysctl-backup poisoning
+# and .sync private-key hygiene.
+# ---------------------------------------------------------------------------
+
+PUB_C = base64.b64encode(bytes(range(32))).decode()
+
+
+class TestReapplySysctlPoisoning:
+    """enable -> client-add re-apply -> disable must return the GLOBAL
+    sysctls to their PRE-SERVE values: the re-apply sees the applier's
+    own values and must never bank them over the first backup."""
+
+    def test_reapply_keeps_first_backup_disable_restores(self, tmp_path):
+        net = FakeServe()
+        r1 = enable(net, tmp_path)
+        assert r1["ok"], r1
+        assert r1["sysctl_backup"] == {"net.ipv4.ip_forward": "0",
+                                       "net.ipv4.conf.all.send_redirects":
+                                           "1"}
+        assert net.sysctls["net.ipv4.ip_forward"] == "1"   # contract live
+
+        # client-add contract-change re-apply, carrying the PERSISTED
+        # backup exactly like the CLI (load_serve_state -> enable)
+        peers = list(CLIENTS) + [{"pubkey": PUB_C,
+                                  "client_ip": "100.64.71.12"}]
+        r2 = enable(net, tmp_path, client_peers=peers,
+                    dataplane=dataplane(("100.64.71.10", "100.64.71.11",
+                                         "100.64.71.12")),
+                    prior_sysctl_backup=r1["sysctl_backup"])
+        assert r2["ok"], r2
+        assert net.syncconfs == 1                  # rode syncconf, not up
+        # what the re-apply would persist is the FIRST-captured backup
+        assert r2["sysctl_backup"] == r1["sysctl_backup"]
+
+        tear = client_exit.disable_exit_serving(
+            run=net.run, conf_path=r2["conf_path"],
+            sysctl_backup=r2["sysctl_backup"])
+        assert tear["ok"], tear
+        # the D-2 symptom: WITHOUT the guard these stay 1/0 permanently
+        assert net.sysctls["net.ipv4.ip_forward"] == "0"
+        assert net.sysctls["net.ipv4.conf.all.send_redirects"] == "1"
+
+    def test_reapply_trusts_value_the_applier_did_not_set(self, tmp_path):
+        net = FakeServe()
+        r1 = enable(net, tmp_path)
+        assert r1["ok"], r1
+        # an admin moves ip_forward mid-serve to something the contract
+        # never renders (2): the next re-apply trusts the CURRENT value
+        # as the baseline instead of the stale first capture
+        net.sysctls["net.ipv4.ip_forward"] = "2"
+        r2 = enable(net, tmp_path, prior_sysctl_backup=r1["sysctl_backup"])
+        assert r2["ok"], r2
+        assert r2["sysctl_backup"]["net.ipv4.ip_forward"] == "2"
+        # a key still sitting at the contract's own value keeps its
+        # original (first-captured) backup
+        assert (r2["sysctl_backup"]["net.ipv4.conf.all.send_redirects"]
+                == "1")
+
+
+class TestSyncKeyHygiene:
+    """S4-D-3: the .sync copy carries the PRIVATE KEY — 0600 on write,
+    and disable sweeps conf + .sync so no key file ever outlives
+    teardown."""
+
+    def test_reapply_sync_copy_is_0600(self, tmp_path):
+        net = FakeServe()
+        r1 = enable(net, tmp_path)
+        assert r1["ok"], r1
+        modes = []
+
+        def spy(cmd):
+            argv = [str(a) for a in cmd]
+            if argv[:2] == ["wg", "syncconf"]:
+                modes.append(os.stat(argv[3]).st_mode & 0o777)
+            return net.run(cmd)
+
+        r2 = enable(net, tmp_path, run=spy,
+                    prior_sysctl_backup=r1["sysctl_backup"])
+        assert r2["ok"], r2
+        assert modes, "re-apply did not ride wg syncconf"
+        assert all(m == 0o600 for m in modes), modes
+        # happy path leaves NO .sync/.tmp residue in the conf dir
+        assert [p for p in os.listdir(str(tmp_path))
+                if client_exit.EXIT_CONF_NAME in p
+                and p != client_exit.EXIT_CONF_NAME] == []
+
+    def test_disable_removes_conf_and_sync_orphan(self, tmp_path):
+        net = FakeServe()
+        r1 = enable(net, tmp_path)
+        assert r1["ok"], r1
+        # crash orphan: a key-bearing .sync the unlink never reached
+        syncp = r1["conf_path"] + ".sync"
+        with open(syncp, "w") as f:
+            f.write("PrivateKey = crash-orphan\n")
+        tear = client_exit.disable_exit_serving(
+            run=net.run, conf_path=r1["conf_path"],
+            sysctl_backup=r1["sysctl_backup"])
+        assert tear["ok"], tear
+        assert not os.path.exists(syncp)
+        assert not os.path.exists(r1["conf_path"])
+        assert [p for p in os.listdir(str(tmp_path))
+                if p.startswith(client_exit.EXIT_CONF_NAME)] == []

@@ -1110,9 +1110,12 @@ def apply_exit_dataplane(dataplane: Dict[str, Any], *,
 #
 # Teardown (serve-disable, and reconcile when the server stops showing a
 # serving contract — revoke/withdraw) removes EVERYTHING the applier owns:
-# wg-exit0, the table-100 /32 routes, both ip rules, both nft tables, and
-# restores the sysctls it changed. The main table is never in that set
-# because it is never in the apply set. Zero orphans is an acceptance row.
+# wg-exit0, its conf and .sync files, the table-100 /32 routes, both ip
+# rules, both nft tables, and restores the sysctls it changed — from the
+# FIRST-captured backup, which a re-apply never overwrites with its own
+# values (see the poisoning guard in enable_exit_serving). The main table
+# is never in that set because it is never in the apply set. Zero orphans
+# is an acceptance row.
 
 SERVE_RT_TABLE = 100                  # numeric id mandated by the decision
 SERVE_RT_TABLE_NAME = "exit"          # rt_tables alias for humans
@@ -1326,6 +1329,8 @@ def enable_exit_serving(*, privkey: str, exit_ip: str,
                         dataplane: Dict[str, Any],
                         listen_port: int = SERVE_DEFAULT_PORT,
                         conf_dir: str = DEFAULT_CONF_DIR,
+                        prior_sysctl_backup: Optional[
+                            Dict[str, Optional[str]]] = None,
                         run: Runner = default_runner,
                         nft_path: str = "/run/shomescale-exit-serve.nft",
                         ct_nft_path: str = "/run/shomescale-exit-serve-ct.nft",
@@ -1341,7 +1346,12 @@ def enable_exit_serving(*, privkey: str, exit_ip: str,
     enable is the honest path).
 
     Failure at any verification step rolls back through the full
-    teardown — a serving node never half-serves. Returns
+    teardown — a serving node never half-serves. `prior_sysctl_backup`
+    is the PREVIOUS persisted serve-state backup: re-applying a contract
+    keeps the first-captured value for any key whose current value is
+    the contract's own (the applier never banks its own output), so
+    teardown after ANY number of re-applies restores the pre-serve
+    values. Returns
     {ok, refused?, failures, egress, listen_port, clients, sysctl_backup}.
     """
     if (apparmor_confines_wg_quick()
@@ -1372,9 +1382,18 @@ def enable_exit_serving(*, privkey: str, exit_ip: str,
                              % (EXIT_INTERFACE, live_port, listen_port)]}
 
     # Remember the sysctls the contract will change, so teardown restores
-    # THIS node's prior values instead of guessing.
+    # THIS node's prior values instead of guessing. RE-APPLY POISONING
+    # GUARD (S4-D-2): after the first apply the CURRENT value of a GLOBAL
+    # contract key IS the applier's own value — banking it would replace
+    # the original backup and leave the change permanent past disable.
+    # So when a persisted prior backup exists AND the current value
+    # equals the contract's rendered value (the only writer of that value
+    # is this applier), keep the FIRST-captured value; a current value
+    # the applier did not set is trusted as the new baseline.
+    contract_sysctls = dataplane.get("sysctls") or {}
+    prior_backup = prior_sysctl_backup or {}
     sysctl_backup: Dict[str, Optional[str]] = {}
-    for key in (dataplane.get("sysctls") or {}):
+    for key, want in contract_sysctls.items():
         key = str(key)
         if ".conf.%s." % EXIT_INTERFACE in key:  # per-interface: dies
             continue                            # with wg-exit0; GLOBAL
@@ -1383,7 +1402,11 @@ def enable_exit_serving(*, privkey: str, exit_ip: str,
                                                 # backed up + restored
         probe = run(["sysctl", "-e", "-n", key])
         v = (probe.stdout or "").strip()
-        sysctl_backup[key] = v if v else None
+        current = v if v else None
+        if key in prior_backup and current == str(want).strip():
+            sysctl_backup[key] = prior_backup[key]
+        else:
+            sysctl_backup[key] = current
 
     ensure_table_alias(rt_tables_path)
     path = write_exit_conf(conf, conf_dir=conf_dir, name=EXIT_CONF_NAME)
@@ -1394,8 +1417,16 @@ def enable_exit_serving(*, privkey: str, exit_ip: str,
         # _syncconf_text); the wg-quick conf on disk stays the teardown
         # handle and keeps its Address/Table keys.
         sync_path = path + ".sync"
-        with open(sync_path, "w") as f:
+        # the syncconf copy carries the PRIVATE KEY too, so it gets the
+        # same tmp+chmod 0600+rename discipline as write_exit_conf
+        # (S4-D-3: a plain open() ran under the default umask); a crash
+        # between here and the unlink leaves a .sync orphan that
+        # disable_exit_serving sweeps.
+        sync_tmp = sync_path + ".tmp"
+        with open(sync_tmp, "w") as f:
             f.write(_syncconf_text(conf))
+        os.chmod(sync_tmp, 0o600)
+        os.replace(sync_tmp, sync_path)
         sync = run(["wg", "syncconf", EXIT_INTERFACE, sync_path])
         try:
             os.unlink(sync_path)
@@ -1500,6 +1531,16 @@ def disable_exit_serving(*, run: Runner = default_runner,
 
     if os.path.exists(conf_path):
         run(["wg-quick", "down", conf_path])
+    # the KEY-BEARING files are applier-owned too (S4-D-3): remove the
+    # conf after wg-quick down and sweep any .sync orphan a killed
+    # re-apply left (zero orphans includes private-key material).
+    for stale in (conf_path, conf_path + ".sync"):
+        try:
+            os.unlink(stale)
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            problems.append("could not remove %s: %s" % (stale, exc))
     if _iface_up(run):
         # conf gone or wg-quick failed: the kernel-level delete is the
         # fail-closed path (device-bound routes die with it)

@@ -316,13 +316,18 @@ Key semantics:
   is asserted in `tests/test_netns_exit_s3c.py` rows 11–13). Re-apply
   on a contract change is idempotent (`wg syncconf`, route/rule
   *replace*, atomic nft table reload); a listen-port change honestly
-  refuses until teardown. `serve disable` — and `enable`/`status`
-  whenever the server stops showing this node serving (revoke,
-  withdraw) — removes EVERYTHING the applier owns fail-closed: the
-  interface, the table-100 routes, both rules, both nft tables, and
-  restores the sysctls it changed (zero orphans is a netns acceptance
-  row; the main table is not in the teardown set because it is not in
-  the apply set). The client-side live-egress probe from S3-F2b now
+  refuses until teardown. `serve disable` removes EVERYTHING the
+  applier owns fail-closed — the interface, its conf and `.sync`
+  key-bearing files, the table-100 routes, both rules, both nft tables
+  — and restores the sysctls it changed from the backup captured at
+  ENABLE time: a re-apply never banks its own values over it, so a full
+  enable → contract-change re-apply → disable cycle returns the exact
+  pre-serve values (zero orphans is a netns acceptance row; the main
+  table is not in the teardown set because it is not in the apply set).
+  `serve status` reconciles fail-closed — when the server stops showing
+  this node serving (revoke, withdraw) it tears everything down;
+  `serve enable` in that state REFUSES (exit 3) without tearing down
+  existing kernel state — run `serve disable` to remove it. The client-side live-egress probe from S3-F2b now
   SUCCEEDS against a real S4-served exit — enable still rolls back
   under the armed revert if a tunnel carries no traffic.
 * **Visibility is bidirectional** (P2-6): a one-direction grant shows no

@@ -50,6 +50,7 @@ while a spoofed source is attributed to the antispoof drop, the
 client-side S3-F2b live-egress probe SUCCEEDS against a real S4-served
 exit, and serve-disable leaves ZERO orphans with the mesh untouched.
 """
+import base64
 import ipaddress
 import json
 import os
@@ -998,14 +999,23 @@ def _serve_rt_tables():
     return rt
 
 
-def serve_exit_enable(t):
+def serve_exit_enable(t, *, extra_client=None, prior_sysctl_backup=None):
     """THE S4 apply path: the server-rendered contract, applied by the
-    serving node through the production applier (no hand-rolled conf)."""
-    dp = render_exit_dataplane(EXIT_IP, [CLIENT_IP])
+    serving node through the production applier (no hand-rolled conf).
+    ``extra_client=(pubkey, ip)`` models the contract GAINING a client
+    (the D-2 main acceptance flow); ``prior_sysctl_backup`` is what the
+    CLI carries from load_serve_state on a re-apply."""
+    ips = [CLIENT_IP] + ([extra_client[1]] if extra_client else [])
+    peers = [{"pubkey": t.client_pub, "client_ip": CLIENT_IP}]
+    if extra_client:
+        peers.append({"pubkey": extra_client[0],
+                      "client_ip": extra_client[1]})
+    dp = render_exit_dataplane(EXIT_IP, ips)
     return client_exit.enable_exit_serving(
         privkey=t.exit_priv, exit_ip=EXIT_IP,
-        client_peers=[{"pubkey": t.client_pub, "client_ip": CLIENT_IP}],
+        client_peers=peers,
         dataplane=dp, run=t.run_net,
+        prior_sysctl_backup=prior_sysctl_backup,
         # S4-D-1: the serve conf MUST land under the harness isolation
         # dir (EXIT_CONF_DIR, removed post-run) — omitting conf_dir made
         # the applier write a PRIVATE-KEY-BEARING /etc/wireguard/wg-exit0.conf
@@ -1212,6 +1222,10 @@ def test_13_serve_disable_zero_orphans_mesh_survives(topo):
             assert _run(NET, ["nft", "list", "table", "inet",
                               tbl]).returncode != 0, tbl
         assert not client_exit.serving_active(t.run_net)
+        # S4-D-3: zero KEY-BEARING orphans — the conf itself and any
+        # .sync copy must not outlive teardown
+        assert not os.path.exists(SERVE_CONF_PATH)
+        assert not os.path.exists(SERVE_CONF_PATH + ".sync")
         # ... sysctls restored EXACTLY ...
         assert _sysctl(NET, "net.ipv4.conf.all.send_redirects") == red0
         assert _sysctl(NET, "net.ipv4.ip_forward") == fwd0
@@ -1223,5 +1237,57 @@ def test_13_serve_disable_zero_orphans_mesh_survives(topo):
         tear2 = client_exit.disable_exit_serving(run=t.run_net,
                                                  conf_path=SERVE_CONF_PATH)
         assert tear2["ok"], tear2
+    finally:
+        teardown_mesh_lan(t)
+
+
+def test_14_reapply_lifecycle_disable_restores_pre_enable_sysctls(topo):
+    """S4-D-2 acceptance (reviewer blind spot closed): the FULL re-apply
+    lifecycle enable -> contract-GAINS-A-CLIENT re-apply -> disable
+    restores the global sysctls to the EXACT pre-enable values. Without
+    the poisoning guard the re-apply banks its own ip_forward=1 /
+    send_redirects=0 as the 'prior' values and disable leaves them
+    PERMANENTLY. Zero key-bearing orphans (.conf/.sync) after teardown."""
+    t = topo
+    # normalize first (standalone-runnable, own known starting state)
+    tear0 = client_exit.disable_exit_serving(run=t.run_net,
+                                             conf_path=SERVE_CONF_PATH)
+    assert tear0["ok"], tear0
+    build_mesh_and_lan(t)
+    # sentinel baseline AFTER mesh bring-up (same reasoning as row 13:
+    # a link-up moves conf.all.send_redirects; the restore must land on
+    # what APPLY saw)
+    _run(NET, ["sysctl", "-qw", "net.ipv4.conf.all.send_redirects=1"],
+         check=True)
+    red0 = _sysctl(NET, "net.ipv4.conf.all.send_redirects")
+    fwd0 = _sysctl(NET, "net.ipv4.ip_forward")
+    assert red0 == "1"
+    try:
+        res1 = serve_exit_enable(t)
+        assert res1["ok"], res1
+        assert _sysctl(NET, "net.ipv4.ip_forward") == "1"
+        assert _sysctl(NET, "net.ipv4.conf.all.send_redirects") == "0"
+
+        # THE main acceptance flow: the contract gains a client. The CLI
+        # re-applies carrying the PERSISTED backup from load_serve_state.
+        extra = (base64.b64encode(bytes(range(32))).decode(),
+                 "100.64.71.77")
+        res2 = serve_exit_enable(t, extra_client=extra,
+                                 prior_sysctl_backup=res1["sysctl_backup"])
+        assert res2["ok"], res2
+        # the re-apply must NOT poison what it hands to persistence
+        assert res2["sysctl_backup"] == res1["sysctl_backup"]
+        assert _sysctl(NET, "net.ipv4.ip_forward") == "1"  # still serving
+
+        tear = client_exit.disable_exit_serving(
+            run=t.run_net, conf_path=SERVE_CONF_PATH,
+            sysctl_backup=res2["sysctl_backup"])
+        assert tear["ok"], tear
+        # EXACT pre-enable values (the D-2 symptom: 1/0 forever) ...
+        assert _sysctl(NET, "net.ipv4.ip_forward") == fwd0
+        assert _sysctl(NET, "net.ipv4.conf.all.send_redirects") == red0
+        # ... and zero key-bearing orphans in the conf dir (S4-D-3)
+        assert not [f for f in os.listdir(EXIT_CONF_DIR)
+                    if f.startswith("wg-exit0")]
     finally:
         teardown_mesh_lan(t)
