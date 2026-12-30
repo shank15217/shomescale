@@ -83,6 +83,7 @@ import os
 import select
 import socket
 import struct
+import tempfile
 import threading
 import time
 from typing import Callable, Deque, Dict, Optional, Tuple
@@ -132,6 +133,16 @@ RATE_PPS = 1000.0
 RATE_BURST = 200.0
 #: Per-destination pending-packet queue bound; overflow drops OLDEST.
 PEER_QUEUE_BOUND = 256
+#: Bucket-table hygiene (F-1): per-source token buckets are evicted after
+#: this idle TTL (swept on the hot path) and the table is hard-capped at
+#: MAX_SOURCE_BUCKETS entries. A source beyond the cap is throttled on a
+#: shared GLOBAL aggregate bucket instead of growing the table, so
+#: spoofed/rotating sources cannot grow it without bound. Eviction applies
+#: to ALL entries, including pre-grant ones created before parsing.
+BUCKET_IDLE_TTL = 60.0
+MAX_SOURCE_BUCKETS = 4096
+#: Minimum seconds between idle-bucket sweeps.
+BUCKET_SWEEP_INTERVAL = 1.0
 
 VNI_MAX = 0xFFFFFF
 
@@ -237,6 +248,11 @@ class TokenBucket:
             self._tokens -= amount
             return True
         return False
+
+    @property
+    def last_seen(self) -> float:
+        """Monotonic timestamp of the last allow() (idle-TTL eviction)."""
+        return self._last
 
 
 # ---------------------------------------------------------------------------
@@ -353,7 +369,12 @@ class RelayBServer:
                  steady_lifetime: float = STEADY_LIFETIME,
                  rate_pps: float = RATE_PPS,
                  rate_burst: float = RATE_BURST,
-                 peer_queue_bound: int = PEER_QUEUE_BOUND):
+                 peer_queue_bound: int = PEER_QUEUE_BOUND,
+                 max_source_buckets: int = MAX_SOURCE_BUCKETS,
+                 bucket_idle_ttl: float = BUCKET_IDLE_TTL,
+                 bucket_sweep_interval: float = BUCKET_SWEEP_INTERVAL,
+                 global_rate_pps: Optional[float] = None,
+                 global_burst: Optional[float] = None):
         self.host = host
         self.port = port
         self.state_path = state_path
@@ -365,6 +386,17 @@ class RelayBServer:
         self.rate_pps = rate_pps
         self.rate_burst = rate_burst
         self.peer_queue_bound = peer_queue_bound
+        self.max_source_buckets = int(max_source_buckets)
+        self.bucket_idle_ttl = float(bucket_idle_ttl)
+        self.bucket_sweep_interval = float(bucket_sweep_interval)
+        #: Aggregate limiter for sources WITHOUT their own bucket once the
+        #: table is at capacity (F-1). Sized generously: it protects the
+        #: table, while per-source buckets still throttle floods.
+        self._global_bucket = TokenBucket(
+            RATE_BURST * 16.0 if global_burst is None else float(global_burst),
+            RATE_PPS * 16.0 if global_rate_pps is None
+            else float(global_rate_pps))
+        self._last_sweep = time.monotonic()
 
         self._allocations: Dict[int, Allocation] = {}
         self._bindings: Dict[Tuple[int, bytes], Binding] = {}
@@ -414,7 +446,8 @@ class RelayBServer:
             self._recv_thread = None
         self._sock = None
         if self.state_path:
-            self._save_state()
+            with self._lock:  # F-3
+                self._save_state()
 
     # -- control-plane surface ----------------------------------------------
 
@@ -474,6 +507,7 @@ class RelayBServer:
         out = dict(self._counters)
         out["allocations"] = len(self._allocations)
         out["bindings"] = sum(1 for b in self._bindings.values() if b.active)
+        out["source_buckets"] = len(self._buckets)
         return out
 
     # -- receive loop ---------------------------------------------------------
@@ -501,12 +535,36 @@ class RelayBServer:
 
     def _source_allowed(self, addr: Tuple) -> bool:
         ip = addr[0]
+        now = time.monotonic()
         with self._lock:
+            if now - self._last_sweep >= self.bucket_sweep_interval:
+                self._evict_idle_buckets(now)
             bucket = self._buckets.get(ip)
             if bucket is None:
+                if len(self._buckets) >= self.max_source_buckets:
+                    # F-1: table full — throttle the newcomer on the global
+                    # aggregate instead of creating a new dict entry.
+                    self._counters["bucket_global"] += 1
+                    return self._global_bucket.allow()
                 bucket = self._buckets[ip] = TokenBucket(self.rate_burst,
                                                          self.rate_pps)
         return bucket.allow()
+
+    def _evict_idle_buckets(self, now: float) -> None:
+        """Drop per-source buckets idle longer than the TTL (F-1).
+
+        Runs on the hot path under the lock, at most once per sweep
+        interval. ALL entries are eligible — including the pre-grant ones
+        the control path creates before parsing — so the table is bounded
+        memory by construction (idle TTL + hard cap + global fallback).
+        """
+        self._last_sweep = now
+        ttl = self.bucket_idle_ttl
+        stale = [ip for ip, b in self._buckets.items() if now - b.last_seen > ttl]
+        for ip in stale:
+            del self._buckets[ip]
+        if stale:
+            self._counters["bucket_evictions"] += len(stale)
 
     # -- control path -----------------------------------------------------------
 
@@ -556,21 +614,21 @@ class RelayBServer:
                 and not self.grant_lookup(vni, my, peer):
             self._err(vni_b, my, ERR_REVOKED, addr, "bind_revoked")
             return
-        binding = self._bindings.get((vni, my))
-        if binding is None or binding.peer != peer:
-            binding = self._bindings[(vni, my)] = Binding(vni, my, peer)
-        # A re-BIND on an ACTIVE binding (roam/refresh) must not cut the
-        # data path mid-session: keep serving, hand out a fresh challenge,
-        # and let the ANSWER refresh the steady lifetime.
-        binding.challenge = os.urandom(16)
-        if not binding.active:
-            binding.state = "pending"
-            binding.expires = time.monotonic() + self.bind_lifetime
-        self._counters["binds"] += 1
-        self._send_ctrl(CHALLENGE,
-                        _B_CHALLENGE.pack(vni_b, my, binding.challenge,
-                                          int(self.bind_lifetime)),
-                        addr)
+        with self._lock:  # F-3: insert/mutate under the same lock savers use
+            binding = self._bindings.get((vni, my))
+            if binding is None or binding.peer != peer:
+                binding = self._bindings[(vni, my)] = Binding(vni, my, peer)
+            # A re-BIND on an ACTIVE binding (roam/refresh) must not cut the
+            # data path mid-session: keep serving, hand out a fresh
+            # challenge, and let the ANSWER refresh the steady lifetime.
+            binding.challenge = os.urandom(16)
+            if not binding.active:
+                binding.state = "pending"
+                binding.expires = time.monotonic() + self.bind_lifetime
+            self._counters["binds"] += 1
+            payload = _B_CHALLENGE.pack(vni_b, my, binding.challenge,
+                                        int(self.bind_lifetime))
+        self._send_ctrl(CHALLENGE, payload, addr)
 
     def _on_answer(self, body: bytes, addr: Tuple) -> None:
         try:
@@ -579,21 +637,26 @@ class RelayBServer:
             self._counters["bad_control"] += 1
             return
         vni = int.from_bytes(vni_b, "big")
-        binding = self._bindings.get((vni, my))
-        alloc = self._allocations.get(vni)
-        if alloc is None:
-            self._err(vni_b, my, ERR_REVOKED, addr, "answer_no_grant")
-            return
-        if (binding is None or binding.challenge is None
-                or not _const_eq(binding.challenge, chal)):
-            self._err(vni_b, my, ERR_BAD_ANSWER, addr, "bind_bad_answer")
-            return
-        binding.state = "active"
-        binding.tuple = addr
-        binding.expires = time.monotonic() + self.steady_lifetime
-        binding.challenge = None
-        self._counters["binds_active"] += 1
-        self._maybe_save()
+        # F-3: grant/ungrant mutate _allocations/_bindings under the lock
+        # from control-plane threads; _maybe_save iterates them. Persisting
+        # unlocked could die mid-iteration (RuntimeError swallowed into
+        # recv_errors) and lose the ACK right after — bind retry storm.
+        with self._lock:
+            binding = self._bindings.get((vni, my))
+            alloc = self._allocations.get(vni)
+            if alloc is None:
+                self._err(vni_b, my, ERR_REVOKED, addr, "answer_no_grant")
+                return
+            if (binding is None or binding.challenge is None
+                    or not _const_eq(binding.challenge, chal)):
+                self._err(vni_b, my, ERR_BAD_ANSWER, addr, "bind_bad_answer")
+                return
+            binding.state = "active"
+            binding.tuple = addr
+            binding.expires = time.monotonic() + self.steady_lifetime
+            binding.challenge = None
+            self._counters["binds_active"] += 1
+            self._maybe_save()
         self._send_ctrl(ACK,
                         _B_ACK.pack(vni_b, my, int(self.steady_lifetime)),
                         addr)
@@ -683,7 +746,10 @@ class RelayBServer:
 
     def _maybe_save(self) -> None:
         if self.state_path:
-            self._save_state()
+            # F-3: snapshot iterates _allocations/_bindings — hold the same
+            # lock their mutators use (RLock: grant/ungrant already hold it).
+            with self._lock:
+                self._save_state()
 
     def _save_state(self) -> None:
         path = self.state_path
@@ -704,10 +770,23 @@ class RelayBServer:
                 for b in self._bindings.values() if b.active and b.tuple
             ],
         }
-        tmp = path + ".tmp"
-        with open(tmp, "w") as fh:
-            json.dump(data, fh)
-        os.replace(tmp, path)  # atomic (G7)
+        # F-3: unique per-save temp file (mkstemp: O_EXCL, mode 0600) in the
+        # same directory, then atomic rename. Concurrent saves cannot
+        # collide on a fixed ".tmp" name and the state file never lands
+        # group/world-readable under the default umask.
+        fd, tmp = tempfile.mkstemp(
+            dir=os.path.dirname(os.path.abspath(path)),
+            prefix=os.path.basename(path) + ".tmp")
+        try:
+            with os.fdopen(fd, "w") as fh:
+                json.dump(data, fh)
+            os.replace(tmp, path)  # atomic (G7)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
 
     def _load_state(self) -> None:
         path = self.state_path
