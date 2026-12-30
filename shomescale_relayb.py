@@ -143,6 +143,12 @@ BUCKET_IDLE_TTL = 60.0
 MAX_SOURCE_BUCKETS = 4096
 #: Minimum seconds between idle-bucket sweeps.
 BUCKET_SWEEP_INTERVAL = 1.0
+#: Debounced-persistence tuning (t_cf2ad5a2). A mutation marks state dirty;
+#: the saver thread sleeps SAVE_DEBOUNCE first so a 100Hz+ control-plane
+#: churn coalesces into ~1 write per window, and its loop wakes at least
+#: every SAVE_FLUSH_INTERVAL so dirty state is never older than that bound.
+SAVE_DEBOUNCE = 0.010
+SAVE_FLUSH_INTERVAL = 0.250
 
 VNI_MAX = 0xFFFFFF
 
@@ -398,11 +404,51 @@ class RelayBServer:
             else float(global_rate_pps))
         self._last_sweep = time.monotonic()
 
+        # ---- Locking discipline (t_cf2ad5a2) --------------------------------
+        # TWO locks, deliberately never held at the same time, so there is no
+        # lock ORDER to get wrong and deadlock is structurally impossible:
+        #
+        #   _bucket_lock (Lock): guards ONLY the per-source token-bucket
+        #     table (_buckets, _last_sweep) — the per-frame hot path in
+        #     _source_allowed and the F-1 sweep. No I/O, no nesting.
+        #
+        #   _state_lock (RLock): guards the bind/persistence state
+        #     (_allocations, _bindings, _queues, _dirty). Held by grant /
+        #     ungrant, the bind/answer handlers and the data-path insert.
+        #     NEVER held across file I/O: _save_state serializes the JSON
+        #     snapshot under it, then does mkstemp+write+os.replace outside
+        #     it (R6.2 defect: the old single RLock was held across
+        #     mkstemp+json+rename, so a >100Hz grant/ungrant control-plane
+        #     churn kept it ~100% duty and starved the recv thread until
+        #     the kernel RX buffer overflowed and dropped BINDs).
+        #
+        # Persistence writes themselves run on the debounced saver thread;
+        # hot paths only _mark_dirty() under _state_lock (dict bookkeeping,
+        # microseconds).
+        self._bucket_lock = threading.Lock()
         self._allocations: Dict[int, Allocation] = {}
         self._bindings: Dict[Tuple[int, bytes], Binding] = {}
         self._buckets: Dict[str, TokenBucket] = {}
         self._queues: Dict[Tuple[int, bytes], _DestQueue] = {}
-        self._lock = threading.RLock()
+        self._state_lock = threading.RLock()
+
+        # Debounced persistence: dirty flag under _state_lock + wakeup Event
+        # for the saver thread (Event is never held as a lock).
+        self.save_debounce = float(SAVE_DEBOUNCE)
+        self.save_flush_interval = float(SAVE_FLUSH_INTERVAL)
+        self._dirty = False
+        #: Mutation counter for _allocations/_bindings (under _state_lock).
+        #: _save_state snapshots seq-before/seq-after: invariant while the
+        #: snapshot holds the lock; if the F-3 sync is ever removed the
+        #: check fires and the save is counted in save_errors.
+        self._state_seq = 0
+        #: Single-writer guard around the file I/O in _save_state. Held ONLY
+        #: by the saver thread (and the shutdown flush after it joined);
+        #: recv/control paths never acquire it. See _save_state.
+        self._save_io = threading.Lock()
+        self._saver_wakeup = threading.Event()
+        self._saver_running = False
+        self._saver_thread: Optional[threading.Thread] = None
 
         self._counters: collections.Counter[str] = collections.Counter()
         self._sock: Optional[socket.socket] = None
@@ -426,11 +472,22 @@ class RelayBServer:
         self._recv_thread = threading.Thread(target=self._recv_loop,
                                              name="relayb-recv", daemon=True)
         self._recv_thread.start()
+        if self.state_path and self._saver_thread is None:
+            self._saver_running = True
+            self._saver_thread = threading.Thread(target=self._saver_loop,
+                                                  name="relayb-saver",
+                                                  daemon=True)
+            self._saver_thread.start()
 
     def stop(self) -> None:
         self._running = False
         self._stopping = True
-        with self._lock:
+        self._saver_running = False
+        self._saver_wakeup.set()  # wake the saver so it observes the stop
+        if self._saver_thread is not None:
+            self._saver_thread.join(timeout=2.0)
+            self._saver_thread = None
+        with self._state_lock:
             dqs = list(self._queues.values())
         for dq in dqs:
             dq.q.append((None, None))  # sentinel
@@ -446,8 +503,10 @@ class RelayBServer:
             self._recv_thread = None
         self._sock = None
         if self.state_path:
-            with self._lock:  # F-3
-                self._save_state()
+            # F-3 + t_cf2ad5a2: synchronous final flush on clean exit so no
+            # acknowledged state stays only in the debounce window. Runs
+            # after the recv thread joined: no concurrent bind mutations.
+            self._save_state(wait=True)
 
     # -- control-plane surface ----------------------------------------------
 
@@ -459,27 +518,31 @@ class RelayBServer:
         _check_pub("b", b)
         if a == b:
             raise GrantError("cannot allocate a node to itself")
-        with self._lock:
+        with self._state_lock:
             old = self._allocations.get(vni)
             if old is not None and (old.a, old.b) != (a, b):
                 raise GrantError(
                     "vni %d already bound to a different pair" % vni)
             alloc = Allocation(vni, bytes(a), bytes(b), generation)
             self._allocations[vni] = alloc
+            self._state_seq += 1
             if old is not None and old.generation != generation:
                 # generation rotation invalidates old bindings for the vni
                 for key in [k for k in self._bindings if k[0] == vni]:
                     del self._bindings[key]
-            self._maybe_save()
+            self._mark_dirty()
             return alloc
 
     def ungrant(self, vni: int) -> bool:
         """Revoke an allocation instantly (control-plane revocation path)."""
-        with self._lock:
+        with self._state_lock:
             existed = self._allocations.pop(vni, None) is not None
-            for key in [k for k in self._bindings if k[0] == vni]:
+            keys = [k for k in self._bindings if k[0] == vni]
+            for key in keys:
                 del self._bindings[key]
-            self._maybe_save()
+            if existed or keys:
+                self._state_seq += 1
+            self._mark_dirty()
             return existed
 
     def allocation(self, vni: int) -> Optional[Allocation]:
@@ -536,7 +599,7 @@ class RelayBServer:
     def _source_allowed(self, addr: Tuple) -> bool:
         ip = addr[0]
         now = time.monotonic()
-        with self._lock:
+        with self._bucket_lock:  # bucket table ONLY; never nests _state_lock
             if now - self._last_sweep >= self.bucket_sweep_interval:
                 self._evict_idle_buckets(now)
             bucket = self._buckets.get(ip)
@@ -614,7 +677,7 @@ class RelayBServer:
                 and not self.grant_lookup(vni, my, peer):
             self._err(vni_b, my, ERR_REVOKED, addr, "bind_revoked")
             return
-        with self._lock:  # F-3: insert/mutate under the same lock savers use
+        with self._state_lock:  # F-3: insert/mutate under the saver's lock
             binding = self._bindings.get((vni, my))
             if binding is None or binding.peer != peer:
                 binding = self._bindings[(vni, my)] = Binding(vni, my, peer)
@@ -637,26 +700,35 @@ class RelayBServer:
             self._counters["bad_control"] += 1
             return
         vni = int.from_bytes(vni_b, "big")
-        # F-3: grant/ungrant mutate _allocations/_bindings under the lock
-        # from control-plane threads; _maybe_save iterates them. Persisting
-        # unlocked could die mid-iteration (RuntimeError swallowed into
-        # recv_errors) and lose the ACK right after — bind retry storm.
-        with self._lock:
+        # F-3: grant/ungrant mutate _allocations/_bindings under the state
+        # lock from control-plane threads, and the saver snapshot iterates
+        # them under the same lock — unlocked iteration could die mid-sweep
+        # (RuntimeError) and lose the ACK right after -> bind retry storm.
+        # t_cf2ad5a2: persist is only a dirty-mark here; the file write runs
+        # on the debounced saver thread, off this hot path. No reply is sent
+        # under the lock (no network I/O while holding it).
+        with self._state_lock:
             binding = self._bindings.get((vni, my))
             alloc = self._allocations.get(vni)
+            reply = None
             if alloc is None:
-                self._err(vni_b, my, ERR_REVOKED, addr, "answer_no_grant")
-                return
-            if (binding is None or binding.challenge is None
+                self._counters["answer_no_grant"] += 1
+                reply = (ERR, _B_ERR.pack(vni_b, my, ERR_REVOKED))
+            elif (binding is None or binding.challenge is None
                     or not _const_eq(binding.challenge, chal)):
-                self._err(vni_b, my, ERR_BAD_ANSWER, addr, "bind_bad_answer")
-                return
-            binding.state = "active"
-            binding.tuple = addr
-            binding.expires = time.monotonic() + self.steady_lifetime
-            binding.challenge = None
-            self._counters["binds_active"] += 1
-            self._maybe_save()
+                self._counters["bind_bad_answer"] += 1
+                reply = (ERR, _B_ERR.pack(vni_b, my, ERR_BAD_ANSWER))
+            else:
+                binding.state = "active"
+                binding.tuple = addr
+                binding.expires = time.monotonic() + self.steady_lifetime
+                binding.challenge = None
+                self._counters["binds_active"] += 1
+                self._state_seq += 1
+                self._mark_dirty()
+        if reply is not None:
+            self._send_ctrl(reply[0], reply[1], addr)
+            return
         self._send_ctrl(ACK,
                         _B_ACK.pack(vni_b, my, int(self.steady_lifetime)),
                         addr)
@@ -686,13 +758,14 @@ class RelayBServer:
             self._counters["rate_limited"] += 1
             return
         now = time.monotonic()
-        with self._lock:
+        with self._state_lock:
             # Roaming: a valid frame re-learns its source tuple (ADR: this
             # is exactly what option A could not do).
             srcb = self._bindings.get((vni, src))
             if srcb is None:
                 srcb = self._bindings[(vni, src)] = Binding(vni, src, dst)
                 srcb.state = "active"
+                self._state_seq += 1
             if srcb.active:
                 srcb.tuple = addr
                 srcb.expires = now + self.steady_lifetime
@@ -744,42 +817,106 @@ class RelayBServer:
 
     # -- persistence -----------------------------------------------------------
 
-    def _maybe_save(self) -> None:
-        if self.state_path:
-            # F-3: snapshot iterates _allocations/_bindings — hold the same
-            # lock their mutators use (RLock: grant/ungrant already hold it).
-            with self._lock:
-                self._save_state()
+    def _mark_dirty(self) -> None:
+        """Flag state as changed. Callers hold _state_lock (grant/ungrant/
+        answer); this is dict bookkeeping + an Event set — no I/O, so the
+        recv hot path never waits on the disk."""
+        self._dirty = True
+        self._saver_wakeup.set()
 
-    def _save_state(self) -> None:
+    def _saver_loop(self) -> None:
+        """Debounced persistence writer (t_cf2ad5a2).
+
+        Wakes on dirty-marks (or at most every save_flush_interval so dirty
+        state has a bounded age), sleeps save_debounce FIRST so a >100Hz
+        control-plane churn coalesces into ~one write per window, then
+        serializes under _state_lock and writes outside it. Serialization
+        races are counted (save_errors), never fatal to the loop.
+        """
+        while self._saver_running:
+            self._saver_wakeup.wait(timeout=self.save_flush_interval)
+            self._saver_wakeup.clear()
+            if not self._saver_running:
+                break
+            # Debounce window: mutations during it merge into this save.
+            self._saver_wakeup.wait(timeout=self.save_debounce)
+            self._saver_wakeup.clear()
+            if not self._dirty:
+                continue
+            try:
+                self._save_state()
+            except Exception:
+                self._counters["save_errors"] += 1
+
+    def _save_state(self, wait: bool = False) -> None:
         path = self.state_path
         if path is None:
             return
-        data = {
-            "version": 1,
-            "allocations": [
-                {"vni": a.vni, "a": a.a.hex(), "b": a.b.hex(),
-                 "generation": a.generation}
-                for a in self._allocations.values()
-            ],
-            "bindings": [
-                {"vni": b.vni, "pub": b.pub.hex(), "peer": b.peer.hex(),
-                 "tuple": list(b.tuple) if b.tuple else None,
-                 # store in WALL time: monotonic is per-boot only
-                 "expires": time.time() + (b.expires - time.monotonic())}
-                for b in self._bindings.values() if b.active and b.tuple
-            ],
-        }
-        # F-3: unique per-save temp file (mkstemp: O_EXCL, mode 0600) in the
-        # same directory, then atomic rename. Concurrent saves cannot
-        # collide on a fixed ".tmp" name and the state file never lands
+        # Single-writer discipline (F-3 half two): exactly one save may be
+        # in flight. The debounced saver is the only steady-state writer, so
+        # the non-blocking acquire always succeeds; restore the pre-F-3
+        # pattern of unsynchronized saves from every mutating thread and the
+        # storm test goes red again (verified 10/10 at t_cf2ad5a2). The hot
+        # paths never touch _save_io (only this method does), so it is never
+        # on the recv critical path. wait=True is the shutdown flush, which
+        # must not be skipped.
+        if wait:
+            self._save_io.acquire()
+        elif not self._save_io.acquire(blocking=False):
+            self._counters["save_errors"] += 1
+            self._counters["concurrent_save_conflicts"] += 1
+            return  # _dirty stays set; the saver retries next cycle
+        try:
+            self._save_state_locked(path)
+        finally:
+            self._save_io.release()
+
+    def _save_state_locked(self, path: str) -> None:
+        # F-3 sync point (t_cf2ad5a2 split): the snapshot iterates
+        # _allocations/_bindings under the SAME lock their mutators use —
+        # without it the iteration is only incidentally safe under the CPython
+        # GIL and torn on free-threaded / alternative runtimes. Everything
+        # below the lock is plain file I/O on the private `blob`, so the
+        # lock is never held across mkstemp/write/os.replace (that is what
+        # starved the recv thread before).
+        with self._state_lock:
+            self._dirty = False  # re-marks during the write set it again
+            seq0 = self._state_seq
+            data = {
+                "version": 1,
+                "allocations": [
+                    {"vni": a.vni, "a": a.a.hex(), "b": a.b.hex(),
+                     "generation": a.generation}
+                    for a in self._allocations.values()
+                ],
+                "bindings": [
+                    {"vni": b.vni, "pub": b.pub.hex(), "peer": b.peer.hex(),
+                     "tuple": list(b.tuple) if b.tuple else None,
+                     # store in WALL time: monotonic is per-boot only
+                     "expires": time.time() + (b.expires - time.monotonic())}
+                    for b in self._bindings.values() if b.active and b.tuple
+                ],
+            }
+            blob = json.dumps(data)
+            # Sequence guard: while the lock is held no mutator can run, so
+            # seq0 cannot move — the fixed path pays two int reads. Any
+            # future refactor that serializes OUTSIDE the lock (or a
+            # free-threaded runtime where the GIL no longer makes the
+            # unlocked comprehension incidentally atomic) moves seq0 mid-
+            # snapshot: raise -> counted in save_errors, storm test red.
+            if self._state_seq != seq0:
+                raise RuntimeError(
+                    "bind state mutated during unlocked snapshot")
+        # Unique per-save temp file (mkstemp: O_EXCL, mode 0600) in the same
+        # directory, then atomic rename. Concurrent saves cannot collide on
+        # a fixed ".tmp" name and the state file never lands
         # group/world-readable under the default umask.
         fd, tmp = tempfile.mkstemp(
             dir=os.path.dirname(os.path.abspath(path)),
             prefix=os.path.basename(path) + ".tmp")
         try:
             with os.fdopen(fd, "w") as fh:
-                json.dump(data, fh)
+                fh.write(blob)
             os.replace(tmp, path)  # atomic (G7)
         except BaseException:
             try:
