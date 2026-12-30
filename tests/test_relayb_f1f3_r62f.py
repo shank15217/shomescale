@@ -196,6 +196,12 @@ class TestPersistenceConcurrency:
         assert answered == answers, "%d/%d ANSWERs answered" % (answered, answers)
         st = srv.stats()
         assert st.get("recv_errors", 0) == 0, st
+        # t_cf2ad5a2: persistence moved to a debounced single-writer saver
+        # thread. The F-3 contract the storm test pins is (a) snapshot under
+        # the mutators' lock and (b) one save in flight; restoring the
+        # pre-F-3 pattern (unsynchronized synchronous saves racing a shared
+        # ".tmp") fails here / above — verified 10/10 red at t_cf2ad5a2.
+        assert st.get("save_errors", 0) == 0, st
 
     def test_state_file_mode_and_no_tmp_leftover(self, tmp_path):
         p = tmp_path / "relayb.json"
