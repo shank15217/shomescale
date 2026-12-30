@@ -253,6 +253,11 @@ class TestHostDefence(ConsoleCase):
 DEVICE_VIEW_KEYS = {
     "id", "device_id", "name", "internal_ip", "endpoint", "online",
     "revoked", "legacy_escrow", "tags", "registered_at", "last_seen",
+    # R7-T1 telemetry fields (client self-reports + last-seen diag)
+    "paths", "paths_updated", "netcheck", "netcheck_updated",
+    "observed_endpoint", "observed_last_seen",
+    # R7-T4 hello telemetry self-report (bounded v1 whitelist)
+    "telemetry", "telemetry_updated",
 }
 
 

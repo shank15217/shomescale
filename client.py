@@ -622,6 +622,16 @@ def cmd_diag(paths):
           % (pm.get("enabled", False), pm.get("upnp", False),
              pm.get("gateway") or "default-gw"))
 
+    # R7-T7: bounded diagnostic counters + last-errors ring. The daemon
+    # writes diagnostics.json; this stays read-only (no live probes), and
+    # a corrupt/hand-edited file degrades to sanitized lines, never a
+    # traceback.
+    from client_daemon import load_diagnostics, format_diagnostics
+    diag_file = os.path.join(os.path.dirname(paths["config"]),
+                             "diagnostics.json")
+    for line in format_diagnostics(load_diagnostics(diag_file)):
+        print(line)
+
     wg_text = ""
     if os.path.exists(paths["wg_conf"]):
         with open(paths["wg_conf"]) as f:

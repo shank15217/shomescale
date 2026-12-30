@@ -4,6 +4,7 @@ Used by both server and client modules.
 """
 
 import ipaddress as _ipaddress
+import math
 import os
 import re as _re
 
@@ -214,4 +215,147 @@ def write_private_json(path, data):
         except OSError:
             pass
         raise
+
+
+# ---------------------------------------------------------------------------
+# R7-T4: telemetry self-report schema (optional `telemetry` in `hello`)
+# ---------------------------------------------------------------------------
+#
+# A client MAY attach a diagnostic self-report to its authenticated hello.
+# The payload is UNTRUSTED client output (same security class as the S4c
+# netcheck self-report): it is whitelist-sanitized at the server boundary
+# BEFORE any store write, so it can never become a log-injection channel
+# (CR/LF are dropped with the field) or a store-growth channel (every
+# container and string is size-bounded). Unknown fields are dropped; an
+# absent telemetry or an unknown TELEMETRY_VERSION means "no telemetry"
+# (backwards/forwards compatible: old clients keep working unchanged).
+#
+# Telemetry is DIAGNOSIS ONLY. It never enters get_peers()/the netmap and
+# never bumps netmap_seq — it must never steer path selection or be
+# echoed to other peers.
+
+TELEMETRY_VERSION = 1
+
+# Whitelist of accepted v1 fields; anything else is DROPPED at the gate.
+TELEMETRY_STR_FIELDS = ("client_version", "commit", "platform",
+                        "active_coordinator")
+TELEMETRY_INT_FIELDS = ("uptime_s", "applied_netmap_seq", "policy_epoch",
+                        "last_control_ok_ts", "reconnect_count")
+
+TELEMETRY_STR_MAX = 64        # netcheck-class bound for every free string
+TELEMETRY_CAPS_MAX = 16       # capabilities list length cap
+TELEMETRY_CAP_MAX = 32        # single capability token length cap
+TELEMETRY_COUNTERS_MAX = 16   # counters map key cap
+TELEMETRY_KEY_MAX = 32        # counter name bound
+TELEMETRY_ERRORS_MAX = 8      # last_errors list length cap
+TELEMETRY_ERR_CODE_MAX = 48   # error code bound
+TELEMETRY_ERR_MSG_MAX = 128   # R7-T7: short_msg bound (producer truncates)
+TELEMETRY_TS_MAX = 1e12       # plausibility bound for epoch timestamps
+
+
+def telemetry_sanitize_str(value, max_len: int = TELEMETRY_STR_MAX):
+    """Bounded single-line string, or None when the value fails the rule.
+
+    Same netcheck-class rule (R1 D6): <= max_len chars, no CR/LF —
+    untrusted client text must never become a log-injection channel.
+    """
+    if (isinstance(value, str) and 0 < len(value) <= max_len
+            and "\n" not in value and "\r" not in value):
+        return value
+    return None
+
+
+def _telemetry_num(value, *, min_val: int = 0,
+                   max_val: float = TELEMETRY_TS_MAX):
+    """Finite non-negative number (bool excluded — it is an int subclass),
+    or None. NaN must be rejected explicitly: json.loads accepts the bare
+    NaN/Infinity literals on the wire, and NaN compares False against BOTH
+    range bounds, so the range check alone never rejects it."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if not math.isfinite(value):
+        return None
+    if value < min_val or value > max_val:
+        return None
+    return value
+
+
+def telemetry_sanitize(raw):
+    """Whitelist-sanitize a hello `telemetry` object to a bounded v1 dict.
+
+    Returns None when there is NOTHING recordable: telemetry absent, not
+    a dict, an unknown `version`, or every field invalid. A payload with
+    some bad fields returns the valid subset (drop invalid fields, never
+    reject the whole hello). The result contains only scalars and small
+    flat containers from the whitelist — bounded in size, CR/LF-free.
+
+    counters: {name<=32: non-negative number}, <=16 entries.
+    last_errors: [{code<=48, msg<=128?, count?, ts?}, ...], <=8 entries,
+      non-dict entries dropped (sanitized scalar code/msg/count/ts
+      quadruples; R7-T7 populates the producer side). `msg` is the same
+      single-line rule as every free string: over-length or CR/LF-bearing
+      values are DROPPED, so an over-long or newline-bearing message can
+      never become a log-injection or store-growth channel.
+    """
+    if not isinstance(raw, dict):
+        return None
+    if raw.get("version") != TELEMETRY_VERSION:
+        return None  # absent or unknown version -> ignore, never error
+    clean: dict = {"version": TELEMETRY_VERSION}
+    for key in TELEMETRY_STR_FIELDS:
+        value = telemetry_sanitize_str(raw.get(key))
+        if value is not None:
+            clean[key] = value
+    for key in TELEMETRY_INT_FIELDS:
+        if key not in raw:
+            continue  # only fields the client actually sent
+        value = _telemetry_num(raw[key])
+        if value is not None:
+            clean[key] = value
+    caps = raw.get("capabilities")
+    if isinstance(caps, list):
+        items = []
+        for item in caps[:TELEMETRY_CAPS_MAX]:
+            value = telemetry_sanitize_str(item, TELEMETRY_CAP_MAX)
+            if value is not None:
+                items.append(value)
+        clean["capabilities"] = items
+    counters = raw.get("counters")
+    if isinstance(counters, dict):
+        out: dict = {}
+        for key, value in list(counters.items())[:TELEMETRY_COUNTERS_MAX]:
+            name = telemetry_sanitize_str(key, TELEMETRY_KEY_MAX)
+            if name is None:
+                continue
+            number = _telemetry_num(value)
+            if number is not None:
+                out[name] = number
+        clean["counters"] = out
+    errors = raw.get("last_errors")
+    if isinstance(errors, list):
+        out_errs = []
+        for item in errors[:TELEMETRY_ERRORS_MAX]:
+            if not isinstance(item, dict):
+                continue
+            entry: dict = {}
+            code = telemetry_sanitize_str(item.get("code"),
+                                          TELEMETRY_ERR_CODE_MAX)
+            if code is not None:
+                entry["code"] = code
+            msg = telemetry_sanitize_str(item.get("msg"),
+                                         TELEMETRY_ERR_MSG_MAX)
+            if msg is not None:
+                entry["msg"] = msg
+            count = _telemetry_num(item.get("count"))
+            if count is not None:
+                entry["count"] = count
+            ts = _telemetry_num(item.get("ts"))
+            if ts is not None:
+                entry["ts"] = ts
+            if entry:
+                out_errs.append(entry)
+        clean["last_errors"] = out_errs
+    if len(clean) <= 1:  # version only: nothing the client actually said
+        return None
+    return clean
 

@@ -169,6 +169,7 @@ def _fixture_tables(h):
     store._policy_may_offer_exit = lambda name: True
     ids = {
         ("GET", "/devices/{id}"): h.uid_a,
+        ("GET", "/devices/{id}/diagnostics"): h.uid_a,
         ("PATCH", "/devices/{id}"): h.uid_a,
         ("DELETE", "/devices/{id}"): h.uid_del,
         ("PUT", "/devices/{id}/dns"): h.uid_a,

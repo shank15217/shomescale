@@ -26,6 +26,7 @@ from client_router import RouterApplier, enumerate_interfaces, \
     candidate_routes, filter_local_overlaps
 from client_path import HYSTERESIS, PathManager, spray_config
 import client_nat
+import client_telemetry
 import shomescale_lock as lockmod
 
 logger = logging.getLogger("shomescale-daemon")
@@ -337,20 +338,79 @@ def _persist_config(config, config_file):
     shomescale_state.write_json_atomic(config_file, config)
 
 
+# --- R7-T6: bounded periodic self-reports (visibility, not event hunting) --
+# The control plane must see CURRENT connectivity state, not only deltas:
+# a full ladder snapshot goes out via report_path at startup, on a bounded
+# cadence, and immediately after control reconnect/failover — transitions
+# keep their own immediate reports. Netcheck refreshes on a cadence and on
+# local endpoint/interface change, not only at daemon start. Both cadences
+# are config-overridable (path_snapshot_interval_s /
+# netcheck_refresh_interval_s) and clamped into [5s, 24h] so a bad value
+# can cause neither a report storm nor a permanently stale view.
+PATH_SNAPSHOT_INTERVAL_S = 60.0
+NETCHECK_REFRESH_INTERVAL_S = 900.0
+NETCHECK_RETRY_BACKOFF_S = 60.0
+SCHED_INTERVAL_MIN = 5.0
+SCHED_INTERVAL_MAX = 86400.0
+
+
+class _Cadence:
+    """Deadline scheduler for one periodic self-report (R7-T6).
+
+    The clock is a parameter, never read here: the daemon passes
+    time.time(), tests pass a fake clock. ``due()`` answers whether a
+    report is owed now; ``mark()`` records that one went out and sets the
+    next deadline ``interval_s`` out (``retry_s`` out when ``ok`` is
+    False, so a failed diagnostic probe retries sooner than the full
+    cadence without degrading to per-tick probing). ``force=True``
+    (control reconnect/failover, endpoint change) makes it due regardless
+    of the deadline — that is the reconnect/endpoint-change trigger.
+    """
+
+    def __init__(self, interval_s: float, retry_s: float = 0.0) -> None:
+        self.interval_s = float(interval_s)
+        self.retry_s = float(retry_s)
+        self._next = 0.0
+
+    def due(self, now: float, force: bool = False) -> bool:
+        return bool(force) or now >= self._next
+
+    def mark(self, now: float, ok: bool = True) -> None:
+        self._next = now + (self.interval_s if ok else self.retry_s)
+
+
+def _sched_interval(config, key: str, default: float) -> float:
+    """Config-overridable cadence, bounded. Garbage falls back to the
+    default; numbers clamp into [SCHED_INTERVAL_MIN, SCHED_INTERVAL_MAX]."""
+    try:
+        val = float((config or {}).get(key, default))
+    except (TypeError, ValueError):
+        return float(default)
+    return max(SCHED_INTERVAL_MIN, min(SCHED_INTERVAL_MAX, val))
+
+
 def _write_path_state(nat_mgr, config_file, force=False):
     """Persist the ladder snapshot for ``shomescale diag`` (D12: surface the
     per-peer tier + evidence locally, not just to the control plane).
 
     Best-effort and throttled: diagnostics must never take the data plane
     down. A temp-file-plus-rename keeps readers off half-written JSON.
+    R7-T6 adds content dedup: an unchanged peer snapshot is NOT rewritten
+    (the ``updated`` stamp alone must not drive periodic file churn).
     """
     now = time.time()
     if not force and now - getattr(nat_mgr, "_s4b_last_write", 0.0) < 5.0:
         return
     nat_mgr._s4b_last_write = now
     try:
+        peers = nat_mgr.state_snapshot()
+        # Dedup key ignores the wall-clock stamp: same facts => no rewrite.
+        key = json.dumps(peers, sort_keys=True)
+        if not force and key == getattr(nat_mgr, "_s4b_last_key", None):
+            return
+        nat_mgr._s4b_last_key = key
         payload = {"thresholds": dict(HYSTERESIS), "updated": now,
-                   "peers": nat_mgr.state_snapshot()}
+                   "peers": peers}
         dst = os.path.join(os.path.dirname(config_file), "path_state.json")
         tmp = dst + ".tmp"
         with open(tmp, "w") as f:
@@ -359,6 +419,84 @@ def _write_path_state(nat_mgr, config_file, force=False):
         os.replace(tmp, dst)
     except OSError as e:
         logger.warning("path_state write failed: %s", e)
+
+
+def _write_diagnostics(diag, config_file, force=False):
+    """R7-T7: persist counters + error ring for ``shomescale diag``.
+
+    Same daemon-writes / CLI-reads-only pattern as netcheck.json and
+    path_state.json. Content-deduped (the payload only changes when a
+    counter or ring entry changes, so idle ticks never rewrite the file)
+    and temp-file-plus-rename under 0600 — a diagnostic snapshot must
+    never expose state nor churn disk. Failure is logged at debug and
+    swallowed: diagnostics never gate the loop."""
+    try:
+        payload = diag.to_payload()
+        key = json.dumps(payload, sort_keys=True)
+        # Dedup key lives ON THE DIAG OBJECT (per daemon run), not on the
+        # function: two daemons/tests in one process never shadow each other.
+        if not force and key == getattr(diag, "_file_key", None):
+            return
+        diag._file_key = key
+        dst = os.path.join(os.path.dirname(os.path.abspath(config_file)),
+                           "diagnostics.json")
+        tmp = dst + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(payload, f, sort_keys=True)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, dst)
+    except Exception as e:
+        logger.debug("diagnostics write failed: %s", e)
+
+
+def load_diagnostics(path):
+    """Read the persisted diagnostics snapshot; None when absent/corrupt.
+
+    Re-runs the payload through client_telemetry's reader so a tampered
+    state file cannot smuggle multi-line/over-long values into a
+    terminal (or the metrics bridge)."""
+    import client_telemetry
+    try:
+        with open(path) as f:
+            raw = json.load(f)
+    except (OSError, ValueError):
+        return None
+    return client_telemetry.diagnostics_from_payload(raw)
+
+
+def format_diagnostics(snap):
+    """Human-readable ``shomescale diag`` lines for a diagnostics snapshot."""
+    lines = []
+    if not snap:
+        return ["counters: no daemon diagnostics yet (start the daemon)"]
+    counters = snap.get("counters") or {}
+    lines.append("counters: %s" % (json.dumps(counters, sort_keys=True)
+                                   if counters else "none"))
+    for err in snap.get("last_errors") or []:
+        ts = err.get("ts")
+        stamp = time.strftime("%Y-%m-%d %H:%M:%S",
+                              time.localtime(ts)) if ts else "?"
+        lines.append("last_error: [%s] %s%s" % (
+            stamp, err.get("code", "error"),
+            " — " + err["msg"] if err.get("msg") else ""))
+    return lines
+
+
+def _diag_metrics(metrics, diag):
+    """Bridge the diagnostic counters into the P7 registry (R7-T7).
+
+    A gauge family holds the absolute per-process values (``set``, not
+    ``inc``: the source of truth is the counter map itself, so a missed
+    or duplicated bridge tick cannot corrupt the series). The ring is
+    intentionally NOT exported — error text belongs in diag/heartbeat,
+    not in metric labels (label-cardinality rule)."""
+    if metrics is None or diag is None:
+        return
+    try:
+        for name, value in diag.counters_snapshot().items():
+            metrics.set("shomescaled_diag_counter", value, {"name": name})
+    except Exception as e:
+        logger.debug("diagnostics metrics bridge failed: %s", e)
 
 
 def run(config, config_file, server_host=None, server_port=None):
@@ -448,9 +586,12 @@ def _init_observability(config, config_file):
     return metrics, health, paths, flows
 
 
-def _obs_tick(metrics, health, paths, nat_mgr, apply_state, flows=None):
+def _obs_tick(metrics, health, paths, nat_mgr, apply_state, flows=None,
+              diag=None):
     """One observability refresh: gauges, health sync, snapshot files."""
     import shomescale_metrics
+    # R7-T7: diagnostic counters ride the same tick as the wg gauges.
+    _diag_metrics(metrics, diag)
     if is_up():
         health.clear_code("interface_down")
     else:
@@ -995,8 +1136,20 @@ def _run_daemon(config, config_file, server_host=None, server_port=None):
                         "listen port %d (candidate endpoint only)",
                         config["listen_port"])
 
-    # S4c (R1 D6): one netcheck-equivalent report per daemon start. The
+    # S4c (R1 D6): netcheck report — was once per daemon start; R7-T6 keeps
+    # it a startup report too, but now on a refresh cadence (below). The
     # control plane records it (hello.netcheck) for diagnosis ONLY.
+    # R7-T6: schedulers for the two periodic self-reports. Cadences come
+    # from config (bounded); the deadline clock is wall time, injected per
+    # call so the semantics are unit-testable without sleeps.
+    snap_cadence = _Cadence(_sched_interval(
+        config, "path_snapshot_interval_s", PATH_SNAPSHOT_INTERVAL_S))
+    netcheck_cadence = _Cadence(
+        _sched_interval(config, "netcheck_refresh_interval_s",
+                        NETCHECK_REFRESH_INTERVAL_S),
+        retry_s=NETCHECK_RETRY_BACKOFF_S)
+    control_recovered = False   # this tick's hello = reconnect/failover
+    last_ok_server = None       # (host, port) of the last OK heartbeat
     if responders or port_mapper is not None:
         try:
             import shomescale_netcheck
@@ -1004,12 +1157,45 @@ def _run_daemon(config, config_file, server_host=None, server_port=None):
                 servers=responders, timeout=1.5, source_ip=local_ip,
                 port_mapper=port_mapper)
             _cache_netcheck(config_file, netcheck_report)
+            netcheck_cadence.mark(time.time(), ok=True)
             logger.info("netcheck: %s", netcheck_report)
         except Exception as e:  # diagnostics must never gate the daemon
+            netcheck_cadence.mark(time.time(), ok=False)
             logger.warning("netcheck failed: %s", e)
+
+    # R7-T5: hello telemetry state (diagnosis only, v1 schema). Built from
+    # feature NAMES and applied-state facts — config secrets are never an
+    # input. A construction failure simply disables emission (telemetry
+    # must never affect connectivity or heartbeats).
+    # R7-T7: the diagnostics object (counters + error ring) is constructed
+    # FIRST and stands alone: even if the telemetry object itself cannot be
+    # built, local diag/metrics/file still get the counters, and every
+    # failure site below calls diag unconditionally (all methods total).
+    diag = client_telemetry.ClientDiagnostics()
+
+    def _diag_flush(force=False):
+        """Persist the diagnostics snapshot (content-deduped; no-op on
+        unchanged state). Never raises."""
+        try:
+            _write_diagnostics(diag, config_file, force=force)
+        except Exception as e:
+            logger.debug("diagnostics flush failed: %s", e)
+
+    try:
+        telemetry = client_telemetry.ClientTelemetry(features=features,
+                                                     diagnostics=diag)
+    except Exception as e:
+        logger.debug("telemetry disabled: %s", e)
+        telemetry = None
+
+    # R7-T7 attribution context: which control request was in flight when
+    # a loop-level exception fired, so the connection-failure handler can
+    # charge peer_fetch_failures vs control_request_failures precisely.
+    in_flight = [None]
 
     while not _stop_requested:
         active_host, active_port = _server()
+        in_flight[0] = None
         # P4: the settings UI flips accept_dns by rewriting config.json;
         # notice it here and re-run the standard apply/rollback pass
         # (resetting the applied gate is the ONLY re-entry point — no
@@ -1022,6 +1208,26 @@ def _run_daemon(config, config_file, server_host=None, server_port=None):
                         config.get("accept_dns", True), disk["accept_dns"])
             config["accept_dns"] = bool(disk["accept_dns"])
             dns_gate["applied"] = None
+        # R7-T6: interface/endpoint watch. get_local_ip() is a cheap
+        # connect-and-close UDP probe; a changed LAN IP updates
+        # hello.local_endpoint on THIS tick and forces a netcheck refresh
+        # below (the cached report was probed from a source that is gone).
+        # Guarded: endpoint detection must never sink a heartbeat.
+        try:
+            cur_ip = get_local_ip()
+        except Exception as e:
+            logger.debug("local endpoint recheck failed: %s", e)
+            cur_ip = None
+        endpoint_changed = False
+        if cur_ip and cur_ip != local_ip:
+            logger.info("local endpoint changed %s -> %s (interface change); "
+                        "hello and netcheck will follow", local_ip, cur_ip)
+            local_ip = cur_ip
+            config["local_ip"] = cur_ip
+            octets = cur_ip.split(".")
+            if len(octets) == 4:
+                local_subnet = "%s.%s.%s.0/24" % tuple(octets[:3])
+            endpoint_changed = True
         try:
             req = {"action": "hello", "uuid": node_id,
                    "port": config["listen_port"]}
@@ -1068,8 +1274,20 @@ def _run_daemon(config, config_file, server_host=None, server_port=None):
             # path selection is driven by handshake evidence elsewhere.
             if netcheck_report is not None:
                 req["netcheck"] = netcheck_report.to_dict()
+            # R7-T5: v1 telemetry self-report. attach NEVER raises; when
+            # telemetry is unavailable the key is simply absent (the pre-T5
+            # hello, byte-for-byte) and an old server is unaffected. The
+            # belt-and-braces guard keeps that promise even if attach itself
+            # regressed: telemetry must never affect a heartbeat.
+            try:
+                client_telemetry.attach_telemetry(
+                    req, telemetry, now=time.time(),
+                    coordinator=(active_host, active_port))
+            except Exception as e:
+                logger.debug("telemetry attach skipped: %s", e)
             response = send_request(active_host, active_port, req,
                                     peer_auth=peer_auth)
+            in_flight[0] = "hello"
             if response.get("revoked"):
                 raise PeerRevokedError("server rejected heartbeat: peer revoked")
             if response.get("key_expired"):
@@ -1092,6 +1310,12 @@ def _run_daemon(config, config_file, server_host=None, server_port=None):
                                  "docs/KEY-LIFECYCLE.md).", node_id)
             if response["status"] != "ok":
                 logger.warning("Heartbeat failed: %s", response.get("msg"))
+                # R7-T7: control-plane failure diagnosis. The server msg is
+                # untrusted text but goes through the ring sanitizer (one
+                # line, <=128 chars) — never a log-injection channel.
+                diag.bump("control_request_failures")
+                diag.record_error("control_status", response.get("msg"))
+                _diag_flush()
                 consecutive_failures += 1
                 _idx, delay = failover.mark_failure()
                 logger.info("HA: backing off %.1fs before next server", delay)
@@ -1099,7 +1323,44 @@ def _run_daemon(config, config_file, server_host=None, server_port=None):
                 continue
 
             failover.mark_success(response)  # keeps epoch bookkeeping warm
+            # R7-T6: control-health transition for the snapshot trigger.
+            # RECONNECT = a success after at least one failed exchange;
+            # FAILOVER = a success against a different server than the last
+            # OK one. Either forces a full path snapshot this tick, so the
+            # (possibly new) coordinator sees current state immediately.
+            control_recovered = bool(consecutive_failures) or (
+                last_ok_server is not None
+                and (active_host, active_port) != last_ok_server)
+            last_ok_server = (active_host, active_port)
+            # R7-T6: refresh netcheck on its cadence, and immediately on a
+            # local endpoint/interface change — not only at daemon start.
+            # The next hello carries the fresh report and netcheck.json is
+            # re-cached (unchanged cache-as-today contract); a failing
+            # probe keeps the last good report and retries after the short
+            # backoff. Never allowed to disturb the heartbeat.
+            if (responders or port_mapper is not None) and \
+                    netcheck_cadence.due(time.time(),
+                                         force=endpoint_changed):
+                try:
+                    import shomescale_netcheck
+                    report = shomescale_netcheck.netcheck(
+                        servers=responders, timeout=1.5, source_ip=local_ip,
+                        port_mapper=port_mapper)
+                    netcheck_report = report
+                    _cache_netcheck(config_file, report)
+                    netcheck_cadence.mark(time.time(), ok=True)
+                    logger.info("netcheck refresh: %s", report)
+                except Exception as e:
+                    netcheck_cadence.mark(time.time(), ok=False)
+                    logger.warning("netcheck refresh failed: %s", e)
+            # R7-T5: control-plane health facts. A success that follows any
+            # failed exchange is one reconnect (recovery event).
+            if telemetry is not None:
+                if consecutive_failures:
+                    telemetry.note_reconnect()
+                telemetry.note_control_ok()
             consecutive_failures = 0
+            in_flight[0] = None  # hellos OK: later raises are not request errors
             obs_health.remove("coordination_unreachable",
                               {"server": active_host})
             obs_metrics.set("shomescaled_advertised_routes",
@@ -1266,6 +1527,7 @@ def _run_daemon(config, config_file, server_host=None, server_port=None):
                 peers_resp = send_request(active_host, active_port,
                                           {"action": "get_peers"},
                                           peer_auth=peer_auth)
+                in_flight[0] = "get_peers"
                 if peers_resp.get("revoked"):
                     raise PeerRevokedError("server denied peer list: peer revoked")
                 # (A 503 standby never reaches here: send_request raises
@@ -1288,6 +1550,11 @@ def _run_daemon(config, config_file, server_host=None, server_port=None):
                             "REFUSING peer payload (reason=%s). Keeping %d "
                             "cached peers at epoch %s.", reason,
                             len(cached_peers), guard.last_good_epoch)
+                        # R7-T7: a refused payload = the netmap we could
+                        # NOT fetch/apply this tick.
+                        diag.bump("peer_fetch_failures")
+                        diag.record_error("peer_epoch_stale",
+                                          "reason=%s" % reason)
                     else:
                         peers = peers_resp["peers"]
                         # R2.6 data-path enforcement BEFORE wg0/DNS/cache:
@@ -1350,6 +1617,11 @@ def _run_daemon(config, config_file, server_host=None, server_port=None):
                                    "aims": nat_mgr.aims()}
 
                         _apply_peers(peers, nat=nat)
+                        # R7-T5: remember the netmap seq/epoch we actually
+                        # run on (guard-ACCEPTED + applied only — a refused
+                        # payload never moves this number).
+                        if telemetry is not None:
+                            telemetry.note_netmap(peers_resp.get("epoch"))
                         obs_apply["peers"] = peers
                         obs_metrics.set(
                             "shomescaled_approved_routes",
@@ -1377,8 +1649,19 @@ def _run_daemon(config, config_file, server_host=None, server_port=None):
                                 if not st.get("applied"):
                                     logger.warning("dns policy not applied: %s",
                                                    st.get("reason"))
+                                    # R7-T7: refused-to-apply is a DNS
+                                    # apply failure (local reason code).
+                                    diag.bump("dns_apply_failures")
+                                    diag.record_error("dns_not_applied",
+                                                      st.get("reason"))
+                                elif telemetry is not None:
+                                    # R7-T5: the last policy epoch actually
+                                    # applied locally (P2 policy plane).
+                                    telemetry.note_policy(st.get("epoch"))
                             except Exception as e:
                                 logger.error("dns policy apply failed: %s", e)
+                                diag.bump("dns_apply_failures")
+                                diag.record_error("dns_apply", type(e).__name__)
 
                         # Router-role reconcile runs EVERY peer check: a
                         # revocation changes routes_self without necessarily
@@ -1395,8 +1678,21 @@ def _run_daemon(config, config_file, server_host=None, server_port=None):
                                 for ref in rpt.get("refused", []):
                                     logger.warning("router refused %s: %s",
                                                    ref["cidr"], ref["reason"])
+                                if rpt.get("refused"):
+                                    # R7-T7: each refused prefix is a route
+                                    # that did NOT apply this tick.
+                                    diag.bump("route_apply_failures",
+                                              len(rpt["refused"]))
+                                    first = rpt["refused"][0]
+                                    diag.record_error(
+                                        "router_refused", "%s: %s" % (
+                                            first.get("cidr"),
+                                            first.get("reason")))
                             except Exception as e:
                                 logger.error("router apply failed: %s", e)
+                                diag.bump("route_apply_failures")
+                                diag.record_error("router_apply",
+                                                  type(e).__name__)
 
                         # P3: a guard-ACCEPTED payload is the connectivity
                         # proof. DNS may now be applied (if the tunnel is
@@ -1420,9 +1716,15 @@ def _run_daemon(config, config_file, server_host=None, server_port=None):
                             except Exception as e:
                                 logger.error("route HA reconcile failed: %s",
                                              e)
+                                diag.bump("route_apply_failures")
+                                diag.record_error("route_ha",
+                                                  type(e).__name__)
                     last_peer_check = now
                 else:
                     logger.error("Peer fetch rejected: %s", peers_resp.get("msg"))
+                    # R7-T7: server actively refused the peer fetch.
+                    diag.bump("peer_fetch_failures")
+                    diag.record_error("peer_fetch", peers_resp.get("msg"))
 
             # S4b: per-peer connection ladder. Health evidence is read-only
             # wg-show output; 10 s probe spacing is enforced inside tick().
@@ -1446,6 +1748,37 @@ def _run_daemon(config, config_file, server_host=None, server_port=None):
                             logger.info("PATH %s: %s -> %s kind=%s evidence=%s",
                                         t["peer"], t["from"], t["to"],
                                         t["kind"], t["evidence"])
+                            # R7-T7: ladder downgrades are the dataplane
+                            # failures an operator asks about first. Tier
+                            # names are the client_path ladder constants.
+                            to = t.get("to")
+                            if to == "BLOCKED":
+                                diag.bump("path_failures")
+                                diag.record_error(
+                                    "path_blocked",
+                                    "peer=%s from=%s" % (t.get("peer"),
+                                                         t.get("from")))
+                            elif (to in ("PEER_RELAY", "DERP_RELAY")
+                                  and t.get("from") not in
+                                  (None, "", "BLOCKED")):
+                                # Only a DOWNGRADE counts; recovery out of
+                                # BLOCKED through relay is the ladder doing
+                                # its job (reconnect_count covers the rest).
+                                diag.bump("relay_fallbacks")
+                                diag.record_error(
+                                    "relay_fallback",
+                                    "peer=%s from=%s" % (t.get("peer"),
+                                                         t.get("from")))
+                    # R7-T6: exactly ONE report_path per tick, COALESCED:
+                    # a transition report already carries the full snapshot,
+                    # so it counts as this period's snapshot; otherwise a
+                    # full snapshot goes out on the bounded cadence and
+                    # immediately after control reconnect/failover (even
+                    # with no transitions). Send failure only logs — the
+                    # data plane is never gated on reporting (and a failed
+                    # send leaves the snapshot due for the next tick).
+                    if transitions or snap_cadence.due(
+                            time.time(), force=control_recovered):
                         try:
                             send_request(active_host, active_port, {
                                 "action": "report_path",
@@ -1453,10 +1786,18 @@ def _run_daemon(config, config_file, server_host=None, server_port=None):
                                 "paths": nat_mgr.state_snapshot(),
                                 "changed": transitions,
                             }, peer_auth=peer_auth)
+                            snap_cadence.mark(time.time())
                         except (ConnectionRefusedError, ConnectionError,
                                 OSError, RuntimeError) as e:
                             logger.warning("report_path failed: %s", e)
-                        # Re-aim takes effect on the next config sync: force it.
+                            # R7-T7: report_path is a control request too.
+                            diag.bump("control_request_failures")
+                            diag.record_error("report_path",
+                                              type(e).__name__)
+                    if transitions:
+                        # Re-aim takes effect on the next config sync: force
+                        # it (transition-driven only — periodic snapshots
+                        # must not force a peer refetch every interval).
                         last_peers_hash = None
                         last_peer_check = 0
                     if spray_runner and \
@@ -1477,6 +1818,16 @@ def _run_daemon(config, config_file, server_host=None, server_port=None):
             break
 
         except (ConnectionRefusedError, ConnectionError, OSError, RuntimeError) as e:
+            # R7-T7: attribute the outage to the request that was actually
+            # in flight (a get_peers failure is a peer-fetch failure; a
+            # hello/report_path failure is a control-request failure).
+            if in_flight[0] == "get_peers":
+                diag.bump("peer_fetch_failures")
+                diag.record_error("peer_fetch_connect", type(e).__name__)
+            else:
+                diag.bump("control_request_failures")
+                diag.record_error("control_connect", type(e).__name__)
+            _diag_flush()
             consecutive_failures += 1
             idx, delay = failover.mark_failure()
             obs_health.add("coordination_unreachable",
@@ -1491,13 +1842,19 @@ def _run_daemon(config, config_file, server_host=None, server_port=None):
 
         except Exception as e:
             logger.exception("Unexpected daemon error: %s", e)
+            # R7-T7: class name only — an exception repr can carry paths
+            # or values; the ring stays generic.
+            diag.record_error("daemon_error", type(e).__name__)
             consecutive_failures += 1
 
         _dns_resync()
         _ensure_stub_surface()
+        # R7-T7: every tick (including failure legs that reach the loop
+        # bottom) persists the bounded snapshot for `shomescale diag`.
+        _diag_flush()
         try:
             _obs_tick(obs_metrics, obs_health, obs_paths, nat_mgr,
-                      obs_apply, obs_flows)
+                      obs_apply, obs_flows, diag=diag)
         except Exception as e:
             logger.debug("observability tick failed: %s", e)
 

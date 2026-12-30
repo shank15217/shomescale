@@ -604,6 +604,7 @@ CONSOLE_HTML = """<!DOCTYPE html>
 <div class="header"><h1>shomescale console</h1><p id="sub">control plane &middot; /api/v1</p></div>
 <div class="tabs">
 <button class="tab-btn active" data-tab="devices" type="button">Devices</button>
+<button class="tab-btn" data-tab="diag" type="button">Diagnostics</button>
 <button class="tab-btn" data-tab="dns" type="button">DNS</button>
 <button class="tab-btn" data-tab="policy" type="button">Policy</button>
 <button class="tab-btn" data-tab="audit" type="button">Audit</button>
@@ -627,6 +628,13 @@ CONSOLE_HTML = """<!DOCTYPE html>
 <button id="devNext" type="button">next &raquo;</button>
 </div>
 <table><thead><tr><th>Status</th><th>Name</th><th>UUID</th><th>IP</th><th>Endpoint</th><th>Tags</th><th>Last seen</th><th>Actions</th></tr></thead><tbody id="peerTable"></tbody></table>
+</div>
+<div id="tab-diag" class="tab-panel" role="region" aria-label="Relay diagnostics">
+<h2>Why is this pair relayed?</h2>
+<p class="muted" id="diagHelp">Self-reported telemetry from each device (connection-ladder tier + evidence, NAT/netcheck summary). Diagnostics only: the control plane never uses these values for path selection, and a client may misreport its NAT &mdash; check the last-update ages. Old clients that report nothing show <em>unknown</em>. <span id="diagCount" class="muted"></span></p>
+<table aria-describedby="diagHelp"><caption class="diag-caption">Per-device relay overview &mdash; relayed and blocked devices are listed first</caption>
+<thead><tr><th scope="col">Device</th><th scope="col">Status</th><th scope="col">Worst tier</th><th scope="col">Relayed / reported peers</th><th scope="col">NAT type</th><th scope="col">Telemetry</th><th scope="col">Paths updated</th><th scope="col">Netcheck updated</th><th scope="col">Actions</th></tr></thead><tbody id="diagTable"></tbody></table>
+<div id="diagDetail" class="diag-detail hidden" aria-live="polite" role="status"></div>
 </div>
 <div id="tab-dns" class="tab-panel">
 <h2>Global DNS policy</h2>
@@ -716,6 +724,16 @@ h2{font-size:1.05em;color:var(--muted);text-transform:uppercase;letter-spacing:1
 .badge{border-radius:6px;padding:2px 8px;font-size:12px}
 .badge.valid{color:var(--green);border:1px solid var(--green)}
 .badge.revoked,.badge.expired{color:var(--red);border:1px solid var(--red)}
+.badge.tier-direct{color:var(--green);border:1px solid var(--green)}
+.badge.tier-relay{color:var(--gold);border:1px solid var(--gold)}
+.badge.tier-blocked{color:var(--red);border:1px solid var(--red)}
+.badge.tier-unknown{color:var(--muted);border:1px solid var(--border)}
+.diag-detail{background:var(--card);border:1px solid var(--border);border-radius:12px;padding:14px 16px;margin-top:14px}
+.diag-detail ul{margin-left:18px}
+.diag-detail table{margin-top:8px}
+.diag-caption{caption-side:top;text-align:left;padding:6px 2px;color:var(--muted);font-size:.85em}
+.diag-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:4px 22px;margin-top:6px}
+.diag-kv{display:flex;justify-content:space-between;gap:10px;border-bottom:1px dashed var(--border);padding:3px 0;font-size:.9em}
 """
 
 # NOTE: this file is served with CSP `script-src 'self'` and must never use
@@ -736,7 +754,7 @@ function showTab(n){document.querySelectorAll('.tab-panel').forEach(function(e){
 document.querySelectorAll('.tab-btn').forEach(function(e){e.classList.remove('active')});
 var panel=document.getElementById('tab-'+n);if(panel)panel.classList.add('active');
 var btn=document.querySelector('.tab-btn[data-tab="'+n+'"]');if(btn)btn.classList.add('active');
-if(n==='devices'){loadDevices();loadMetrics()}if(n==='dns')loadDns();if(n==='policy'){loadPolicy();loadHistory()}
+if(n==='devices'){loadDevices();loadMetrics()}if(n==='diag')loadDiag();if(n==='dns')loadDns();if(n==='policy'){loadPolicy();loadHistory()}
 if(n==='audit')loadLogs(true);if(n==='tokens'){loadTokens();loadScopes()}}
 // ---- overview ----
 function loadMetrics(){api('GET','/api/v1/metrics').then(function(m){var p=m.peers||{};
@@ -768,6 +786,78 @@ api('GET',qs).then(function(d){var tb=document.getElementById('peerTable');tb.te
 (d.devices||[]).forEach(function(p){tb.appendChild(deviceRow(p))});
 var pages=Math.max(1,Math.ceil((d.total||0)/PAGE)),cur=Math.floor(devOffset/PAGE)+1;
 document.getElementById('devPage').textContent='page '+cur+' / '+pages+' ('+d.total+' devices)'}).catch(function(e){msg(e.message,'err')})}
+// ---- diagnostics: R7-T3 "why is this pair relayed?" ---------------------
+function dash(v){return(v===null||v===undefined||v==='')?'unknown':String(v)}
+function yn(v){return v===true?'yes':(v===false?'no':'unknown')}
+function ageText(a){if(a===null||a===undefined)return'never reported';return ago(Math.round(Date.now()/1000-a))}
+function numText(v,suffix){return(v===null||v===undefined)?'unknown':String(typeof v==='number'?Math.round(v):v)+(suffix||'')}
+function tierBadge(parent,state){var cls='tier-unknown';
+if(state==='DIRECT_LAN'||state==='DIRECT_WAN')cls='tier-direct';
+else if(state==='PEER_RELAY'||state==='DERP_RELAY')cls='tier-relay';
+else if(state==='BLOCKED')cls='tier-blocked';
+parent.appendChild(el('span','badge '+cls,dash(state)))}
+function loadDiag(){api('GET','/api/v1/diagnostics').then(function(d){var tb=document.getElementById('diagTable');tb.textContent='';
+(d.devices||[]).forEach(function(r){tb.appendChild(diagRow(r))});
+document.getElementById('diagCount').textContent='('+(d.total||0)+' devices)'}).catch(function(e){msg(e.message,'err')})}
+function diagRow(r){var tr=document.createElement('tr');
+var tdN=document.createElement('td');tdN.appendChild(el('strong',null,r.name||r.id));
+tdN.appendChild(el('div','mono-xs',String(r.id||'').substring(0,8)));tr.appendChild(tdN);
+tr.appendChild(el('td',null,r.revoked?'Removed':(r.online?'Online':'Offline')));
+var tdT=document.createElement('td');tierBadge(tdT,r.verdict);tr.appendChild(tdT);
+tr.appendChild(el('td',null,(r.peers_relayed||0)+' / '+(r.peers_reported||0)+(r.peers_unknown?' (+'+r.peers_unknown+' unknown)':'')));
+tr.appendChild(el('td',null,dash(r.nat_type)));
+tr.appendChild(el('td',null,dash(r.telemetry)));
+var ages=r.ages||{};
+tr.appendChild(el('td','ago',ageText(ages.paths)));
+tr.appendChild(el('td','ago',ageText(ages.netcheck)));
+var tdA=document.createElement('td');var b=el('button',null,'Why?');
+b.setAttribute('aria-label','Show relay diagnostics for '+(r.name||r.id));
+b.addEventListener('click',function(){showDiagDetail(r.id)});tdA.appendChild(b);tr.appendChild(tdA);return tr}
+function showDiagDetail(id){var host=document.getElementById('diagDetail');
+host.classList.remove('hidden');host.textContent='';
+host.appendChild(el('p','muted','Loading diagnostics…'));
+api('GET','/api/v1/devices/'+encodeURIComponent(id)+'/diagnostics').then(function(d){
+host.textContent='';renderDiagDetail(d,host)}).catch(function(e){host.textContent='';msg(e.message,'err')})}
+function renderDiagDetail(d,host){
+host.appendChild(el('h2',null,'Diagnostics — '+(d.name||d.id||'')));
+var summary=el('p');
+var vb=el('span','badge tier-'+dash(d.verdict),dash(d.verdict));
+summary.appendChild(document.createTextNode('Overall: '));summary.appendChild(vb);
+summary.appendChild(document.createTextNode(' · telemetry '+dash(d.telemetry)+' · paths updated '+
+ageText((d.ages||{}).paths)+' · netcheck updated '+ageText((d.ages||{}).netcheck)+
+' · last seen '+ageText((d.ages||{}).last_seen)));
+host.appendChild(summary);
+if(d.telemetry==='absent')host.appendChild(el('p','muted','This device reports no telemetry yet (old client?). The control plane cannot answer "why relayed" — nothing to show but unknowns.'));
+var peers=d.peers||[];
+if(peers.length){var t=el('table');t.appendChild(el('caption','diag-caption','Peer ladder tiers self-reported by this device'));
+var thead=el('thead');var htr=el('tr');
+['Peer','Tier','Aiming at','Aim endpoint','Last endpoint','Fails','Cooldown','Why'].forEach(function(h){
+var th=el('th',null,h);th.setAttribute('scope','col');htr.appendChild(th)});
+thead.appendChild(htr);t.appendChild(thead);
+var tb=el('tbody');
+peers.forEach(function(p){var tr=el('tr');
+tr.appendChild(el('td',null,dash(p.peer)));
+var tdT=el('td');tierBadge(tdT,p.state);tr.appendChild(tdT);
+tr.appendChild(el('td',null,dash(p.aim)));
+tr.appendChild(el('td','mono-sm',dash(p.aim_endpoint)));
+tr.appendChild(el('td','mono-sm',dash(p.endpoint)));
+tr.appendChild(el('td',null,numText(p.fails)));
+tr.appendChild(el('td',null,numText(p.cooldown,'s')));
+var tdW=el('td');var rs=p.reasons||[];
+if(!rs.length){tdW.appendChild(document.createTextNode('Direct path healthy'))}
+else{var ul=el('ul');rs.forEach(function(tx){ul.appendChild(el('li',null,tx))});tdW.appendChild(ul)}
+tr.appendChild(tdW);tb.appendChild(tr)});
+t.appendChild(tb);host.appendChild(t)}
+host.appendChild(el('h2',null,'NAT / netcheck self-report'));
+var n=d.nat||{};var g=el('div','diag-grid');
+function kv(label,value){var cell=el('div','diag-kv');
+cell.appendChild(el('span','muted',label));cell.appendChild(el('span',null,value));g.appendChild(cell)}
+kv('NAT type',dash(n.nat_type));kv('Mapping varies by destination',yn(n.mapping_varies_by_dest));
+kv('Hairpin (loopback)',yn(n.hairpin));kv('Port mapping',dash(n.port_mapping));
+kv('UDP reachable',yn(n.udp));kv('UDP blocked',yn(n.udp_blocked));
+kv('IPv6 supported',yn(n.ipv6_supported));kv('IPv4 address seen',dash(n.ipv4));kv('IPv6 address seen',dash(n.ipv6));
+host.appendChild(g);
+if(d.observed_endpoint)host.appendChild(el('p','muted','Control-plane observer saw endpoint '+d.observed_endpoint+' ('+ageText((d.ages||{}).observed)+')'))}
 // ---- dns ----
 function loadDns(){api('GET','/api/v1/dns').then(function(d){document.getElementById('dnsDoc').value=JSON.stringify(d,null,2)}).catch(function(e){msg(e.message,'err')})}
 function saveDns(){var doc;try{doc=JSON.parse(document.getElementById('dnsDoc').value)}catch(e){msg('invalid JSON','err');return}
