@@ -56,7 +56,9 @@ class FakeNet:
                         "net.ipv4.conf.eth0.rp_filter": 0}
         self.sysctl_order = []
         self.exit_up = False
-        self.tunnel_v6 = False    # up conf routed ::/0 (parsed at up)
+        self.handshake = 1798000000  # S3-F2b: wg latest handshake (0 = dead)
+        self.egress_open = True      # S3-F2b: real-egress TCP probe target
+        self.tunnel_v6 = False    # up conf parsed as ::/0 (parse at up)
         self.nft_ks_rule = False
         self.wgquick_calls = []
         self.conf_written = None
@@ -79,7 +81,13 @@ class FakeNet:
             out = json.dumps(payload)
 
         if argv[:2] == [sys.executable, "-c"]:
-            rc = 0 if self.control_open else 1
+            # TCP probe via runner: host is argv[3]. Control-plane probes
+            # follow control_open; the S3-F2b live-egress probe (default
+            # probe_dst 8.8.8.8) follows egress_open AND needs a live
+            # peer (handshake != 0 => far end answering).
+            host = argv[3] if len(argv) > 3 else ""
+            rc = 0 if (self.control_open and (host != "8.8.8.8" or
+                          (self.egress_open and self.handshake))) else 1
         elif argv[:2] == ["ip", "-j"] and argv[2:5] == ["route", "show",
                                                         "default"]:
             j([{"gateway": self.gw, "dev": self.dev, "table": "main"}]
@@ -152,6 +160,10 @@ class FakeNet:
             else:
                 self.exit_up = False
                 self.nft_ks_rule = False
+        elif argv[:1] == ["wg"] and "handshake" in argv:
+            # S3-F2b: `wg show wg-exit0 latest handshake` — 0 while no
+            # peer is answering (exit node not serving).
+            out = str(self.handshake) if self.exit_up else "0"
         elif argv[:1] == ["wg"] and "fwmark" in argv:
             out = "0xca6c" if self.exit_up else ""
             rc = 0 if self.exit_up else 1

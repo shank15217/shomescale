@@ -329,3 +329,42 @@ class TestStatusAndPersistence:
         assert client_exit.disarm_revert_timer(net.run) is True
         # second disarm: unit gone -> reports False, still harmless
         assert client_exit.disarm_revert_timer(net.run) is False
+
+
+# ---------------------------------------------------------------------------
+# S3-F2b live-tunnel verification: enable must not report success against
+# an exit that does not actually carry traffic (the not-yet-wired
+# exit-node-side apply is exactly this dead-tunnel case).
+# ---------------------------------------------------------------------------
+
+class TestLiveTunnelVerification:
+    def test_dead_peer_rolls_back(self):
+        net = FakeNet()
+        net.handshake = 0  # peer up locally, nothing answering on the far end
+        res = client_exit.enable_exit(**enable_args(net))
+        assert res["ok"] is False
+        assert any("real-egress TCP probe" in r and "not serving" in r
+                   for r in res["refusals"])
+        assert res["rolled_back"] is True
+        assert ["wg-quick", "down"] in [c[:2] for c in net.wgquick_calls]
+        assert net.timer_active is False  # clean rollback -> disarmed
+
+    def test_tunnel_up_but_egress_dead_rolls_back(self):
+        net = FakeNet()
+        net.egress_open = False  # handshake fine, forwarding/NAT missing
+        res = client_exit.enable_exit(**enable_args(net))
+        assert res["ok"] is False
+        assert any("real-egress TCP probe" in r and
+                   "not forwarding" in r for r in res["refusals"])
+        assert res["rolled_back"] is True
+
+    def test_egress_probe_skippable_for_harnesses(self):
+        # verify_egress=False: harness rows without a serving peer keep
+        # working; every OTHER post-up verification still runs (this row
+        # passes -> route/kill-switch/timer checks are unaffected).
+        net = FakeNet()
+        net.handshake = 0
+        net.egress_open = False
+        res = client_exit.enable_exit(**enable_args(net,
+                                                    verify_egress=False))
+        assert res["ok"], res

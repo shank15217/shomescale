@@ -294,6 +294,19 @@ Key semantics:
   lands, `--route-ipv6` proves the *client* dataplane (route, tunnel
   address, verification) and the refusal/guard paths, not live v6
   transit across the tailnet.
+* **Documented residual (S3-F2b): exit-node-side application of the
+  server-rendered contract is NOT yet wired.** `exit enable` builds the
+  **client** data plane only — an approved serving exit publishes its
+  `exit_self.dataplane` contract (wg-exit0 + NAT + antispoof + MSS) but
+  nothing on the serving node consumes it yet, so **exit serving is not
+  live end-to-end** (S4: consume the contract on the serving node and
+  resolve the wg0/wg-exit0 `/32` route overlap). The client no longer
+  reports success against such an exit: enable now verifies the live
+  tunnel — a real TCP egress probe through the default route, with the
+  `wg-exit0` WireGuard handshake read as attribution when it fails —
+  and rolls back under the armed revert if the tunnel carries no
+  traffic, instead of leaving a "successful" enable whose kill switch
+  blackholes all egress.
 * **Visibility is bidirectional** (P2-6): a one-direction grant shows no
   peer, because the WireGuard tunnel could not carry return traffic.
 * **Legacy migration:** `compile_policy("acls.json", device_names=[...])`

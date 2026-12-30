@@ -306,6 +306,11 @@ def enable(t, **kw):
     kw.setdefault("conf_dir", CONF_DIR)
     kw.setdefault("run", t.run_cli)
     kw.setdefault("probe_dst", INTERNET)
+    # S3-F2b live-egress probe: the fake internet serves HTTP on
+    # HTTP_PORT (no 443 in the namespace); rows that ensure_exit_side
+    # therefore verify the REAL tunnel end-to-end, test_1 refuses at
+    # preflight before any probe runs.
+    kw.setdefault("egress_probe_port", HTTP_PORT)
     return client_exit.enable_exit(**kw)
 
 

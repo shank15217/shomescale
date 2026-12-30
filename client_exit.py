@@ -704,7 +704,9 @@ def enable_exit(*, privkey: str, client_ip: str, target: Dict[str, Any],
                 require_ipv6_route: bool = True,
                 dns_through_exit: bool = False,
                 armed_revert_s: Optional[int] = ARMED_REVERT_DEFAULT_S,
-                revert_netns: Optional[str] = None) -> Dict[str, Any]:
+                revert_netns: Optional[str] = None,
+                verify_egress: bool = True,
+                egress_probe_port: int = 443) -> Dict[str, Any]:
     """Turn the exit on. Refuses (ok=False + reasons) or rolls back.
 
     Never leaves a half-enabled state: a failed post-up verification runs
@@ -722,6 +724,18 @@ def enable_exit(*, privkey: str, client_ip: str, target: Dict[str, Any],
         client is allowed and gets the nft v6 guard against RA surprise.
       * ``dns_through_exit``: opt out of the DNS bypass — the exit node
         then sees the client's DNS queries (disclosed in the result).
+
+    S3-F2b live-tunnel verification (``verify_egress=True``, the default):
+    after ``wg-quick up`` the tunnel must prove it CARRIES traffic — a
+    real TCP egress probe to ``probe_dst:egress_probe_port`` through the
+    default route (a failed probe reads the WireGuard handshake only to
+    attribute the failure: no handshake = exit not serving; handshake but
+    no carry = exit-side apply/forwarding missing). An exit node that
+    never applied its server-rendered contract (S4 wires the serving-side
+    apply) shows up here as a dead tunnel and rolls back, instead of a
+    "success" behind a kill switch that would blackhole all egress.
+    Harnesses without a serving peer may pass ``verify_egress=False``;
+    the route/sysctl/kill-switch checks above still run either way.
     """
     rp_conf = os.path.realpath(conf_dir)
     if (apparmor_confines_wg_quick()
@@ -875,6 +889,29 @@ def enable_exit(*, privkey: str, client_ip: str, target: Dict[str, Any],
         problems.append("IPv6 to %s resolves direct via %s while the exit "
                         "is active (v6 guard ineffective?)"
                         % (probe_dst6, phys))
+    # 5b. S3-F2b: the tunnel must CARRY traffic, not just own the route.
+    # An exit node that never applied its server-rendered contract (S4)
+    # still installs the client route, so checks 1-5 above pass against a
+    # dead peer — the kill switch would then blackhole all egress behind
+    # a reported "success". Proof of life: a real TCP connect through the
+    # default route to the probe target (which itself drives a WireGuard
+    # handshake — WG is lazy, so the handshake value is read only as
+    # ATTRIBUTION after a failure, never as the primary gate).
+    if verify_egress:
+        if not tcp_probe(run, probe_dst, egress_probe_port):
+            hs = run(["wg", "show", EXIT_INTERFACE, "latest", "handshake"])
+            hs_out = (hs.stdout or "").strip()
+            live = hs_out.isdigit() and int(hs_out) > 0
+            problems.append(
+                "real-egress TCP probe to %s:%d failed while the route "
+                "resolves via %s (latest handshake %r: %s) — the tunnel "
+                "carries no traffic; the kill switch would blackhole "
+                "egress behind a 'successful' enable"
+                % (probe_dst, egress_probe_port, EXIT_INTERFACE,
+                   hs_out or "?",
+                   "handshake OK — far end is not forwarding/NATing "
+                   "(exit-side apply missing)" if live else
+                   "no handshake — the exit node is not serving"))
     # 6. S3-D: the safety net must still be armed at verification time —
     # a vanished timer means we are applying unguarded (§7.2 forbids)
     if guarded and not revert_timer_active(run):

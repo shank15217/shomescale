@@ -1464,6 +1464,25 @@ def cmd_exit(args, paths):
         resp["peers"], str(node), own_name=config.get("name"))
     if err:
         _fail(err)
+    # S3-F2b: when the server sends its authorization view, validate the
+    # target against exit_available (approved + serving + policy-granted).
+    # resolve_exit_target above only proves the netmap entry exists; without
+    # this the enable could build a tunnel to a node the server never
+    # offered. No view (old server / no usage grant) falls back to the raw
+    # netmap resolve — LOUDLY, because that bypasses server-side authz.
+    avail = resp.get("exit_available")
+    if avail is not None:
+        offered = {str(e.get("name")) for e in avail} | \
+            {str(e.get("uuid")) for e in avail}
+        if str(node) not in offered:
+            _fail(f"'{node}' is not an available exit for this node "
+                  f"(server offers: {', '.join(sorted(n for n in offered if n)) or 'none'}); "
+                  "needs an admin-approved serving exit and an "
+                  "exit-node usage grant (autogroup:internet)", code=2)
+    else:
+        print("warning: server sent no exit_available view — resolving "
+              f"'{node}' from the raw netmap only (server-side exit "
+              "authorization NOT checked locally)", file=sys.stderr)
 
     dns_ip = args.dns_ip or _exit_detect_dns_ip()
     persisted = client_exit.load_exit_state(config)
