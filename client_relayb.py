@@ -98,6 +98,18 @@ def control_channel_challenge(send_request, host, port, peer_auth,
     return chal or None
 
 
+#: Per-bind absolute wall-clock deadline for the bridge (fix t_c21d5611):
+#: sync_peers calls bind_peer(timeout=5.0), whose pre-re-arm contract was
+#: "one timeout, then False". The re-arm ladder without a cap costs up
+#: to (1 + BIND_MAX_REARMS) x timeout = 15 s, which overruns the netns
+#: L2-B harness's 15 s shim-report window on a blackholed relay (the
+#: default shim-level cap would be 2 x timeout = 10 s). 12.5 s is the
+#: bridge's explicit budget: a shade more ladder headroom for a slow
+#: control-channel fetch, still inside the window, and the sync cadence
+#: (STEADY_LIFETIME x REFRESH_FRACTION = 150 s) dwarfs it.
+BIND_DEADLINE = 12.5
+
+
 class RelayBBridge:
     """Owns the ShimB for one node; reports bound peers to the ladder."""
 
@@ -196,7 +208,8 @@ class RelayBBridge:
                         REFRESH_FRACTION:
                     continue
                 self._attempts[pub] = now
-            if self.shim.bind_peer(self._raw(pub), timeout=5.0):
+            if self.shim.bind_peer(self._raw(pub), timeout=5.0,
+                                   deadline=BIND_DEADLINE):
                 logger.debug("relay_b bound peer %s (vni=%s)",
                              p.get("name"), vni)
             else:

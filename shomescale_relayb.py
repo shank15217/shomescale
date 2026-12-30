@@ -138,6 +138,22 @@ STEADY_LIFETIME = 300.0
 #: re-post/rejected answer); the cap keeps a dead peer failing fast.
 BIND_MAX_REARMS = 2
 
+#: Total wall-clock budget for one bind_peer() call, as a multiple of the
+#: per-phase ``timeout`` (fix t_c21d5611). With BIND_MAX_REARMS the
+#: re-arm loop costs up to (1 + max_rearms) full per-phase waits: the
+#: netns L2-B row-3 blackhole (no CHALLENGE can ever return) turned a
+#: timeout=6.0 bind into 3 x 6 s = 18 s of blocking, past the harness's
+#: 15 s report window — the shim's outcome JSON was never written.
+#: The loop is now also bounded by an ABSOLUTE deadline: every wait is
+#: capped to the time left, so a hopeless bind is cut off at
+#: ``timeout * DEADLINE_FACTOR``. 2.0 x covers the motivating recovery
+#: exactly (one lost datagram = two full waits; fetches are ms-scale
+#: against these budgets), keeps the re-BIND ladder fully reachable when
+#: phases complete early, and drops the dead-peer worst case from
+#: 3 x timeout to 2 x timeout — the harness runner's timeout=6.0 bind
+#: now reports at ~12 s, inside its 15 s window.
+DEADLINE_FACTOR = 2.0
+
 #: Server ERR codes a re-arm can plausibly fix: BAD_ANSWER means our
 #: ANSWER echoed a challenge the server no longer holds (expired or
 #: replaced) — fetching a fresh one is the recovery. NO_GRANT/REVOKED are
@@ -1068,7 +1084,8 @@ class ShimB:
         return self._peers[peer_pub].port
 
     def bind_peer(self, peer_pub: bytes, timeout: float = 5.0,
-                  max_rearms: int = BIND_MAX_REARMS) -> bool:
+                  max_rearms: int = BIND_MAX_REARMS,
+                  deadline: Optional[float] = None) -> bool:
         """BIND -> CHALLENGE -> (fetch) -> ANSWER -> ACK handshake.
 
         Re-arm behaviour (t_c93ed488): the server re-arms its challenge on
@@ -1076,16 +1093,25 @@ class ShimB:
         ANSWER/ACK got lost, so a stale challenge is always recoverable.
         On a wait timeout or a retryable ERR (BAD_ANSWER) we re-issue the
         flow with a FRESHLY fetched challenge — never re-ANSWER the copy
-        we saw on the wire. The loop is bounded by ``max_rearms`` so a
-        permanently dead/refusing peer still fails fast.
+        we saw on the wire. The loop is bounded by ``max_rearms`` AND by
+        an absolute wall-clock deadline (``deadline`` seconds, default
+        ``timeout * DEADLINE_FACTOR``): every wait is capped to the time
+        left, so a peer that can never answer (UDP blackholed) fails in
+        ~the deadline instead of (1 + max_rearms) x timeout — the bound a
+        pre-re-arm caller had and the netns L2-B harness's report window
+        assumes (fix t_c21d5611).
         """
         with self._lock:
             st = self._peers[peer_pub]
             vni = st.vni
+        budget = timeout * DEADLINE_FACTOR if deadline is None \
+            else float(deadline)
+        end = time.monotonic() + max(budget, timeout)
         rearms = 0
         while True:
             ok = self._handshake_once(st, peer_pub, vni, timeout,
-                                      rebind=True, max_rearms=max_rearms)
+                                      rebind=True, max_rearms=max_rearms,
+                                      end=end)
             if ok is True:
                 with self._lock:
                     st.state = "bound"
@@ -1097,7 +1123,7 @@ class ShimB:
                 return False
             # ok is None: timeout or retryable ERR -> re-arm via a fresh
             # BIND (server hands out a fresh challenge) while budget lasts.
-            if rearms >= max_rearms:
+            if rearms >= max_rearms or time.monotonic() >= end:
                 self._counters["bind_rearm_exhausted"] += 1
                 with self._lock:
                     if st.err is not None:
@@ -1108,12 +1134,20 @@ class ShimB:
 
     def _handshake_once(self, st: _PeerState, peer: bytes, vni: int,
                         timeout: float, rebind: bool,
-                        max_rearms: int = BIND_MAX_REARMS) -> Optional[bool]:
+                        max_rearms: int = BIND_MAX_REARMS,
+                        end: Optional[float] = None) -> Optional[bool]:
         """One handshake pass. True = ACKed; False = terminal refusal;
         None = lost/rejected challenge (re-arming the caller's next pass
-        can fix it)."""
+        can fix it). When ``end`` (monotonic deadline) is given, every
+        wait is capped to the time left and the pass returns None the
+        moment the budget is gone (t_c21d5611)."""
         vni_b = vni.to_bytes(3, "big")
         ev = st.event
+
+        def _left() -> float:
+            # Time left for the next wait: unbounded when no deadline.
+            return timeout if end is None else min(timeout, end - time.monotonic())
+
         # ORDER MATTERS (t_b046cd71, same invariant as _PeerState.refresh):
         # verdict flags are cleared BEFORE the event. A CHALLENGE/ERR
         # datagram landing between the two statements then leaves the flags
@@ -1125,9 +1159,13 @@ class ShimB:
         st.repost = False
         ev.clear()
         if rebind:
+            left = _left()
+            if left <= 0:
+                st.wait_phase = None
+                return None
             st.wait_phase = "challenge"
             self._send_ctrl(BIND, _B_BIND.pack(vni_b, self.own_pub, peer))
-            if not ev.wait(timeout):
+            if not ev.wait(left):
                 st.wait_phase = None
                 return None
             if st.err is not None:
@@ -1141,6 +1179,10 @@ class ShimB:
             if not self._fetch_and_answer(st, peer, vni, vni_b):
                 st.wait_phase = None
                 return False
+            left = _left()
+            if left <= 0:
+                st.wait_phase = None
+                return None
             st.wait_phase = "ack"
             # Flags-then-event, same as the entry reset above: a re-posted
             # CHALLENGE or ERR racing this reset can only be over-
@@ -1149,7 +1191,7 @@ class ShimB:
             st.err = None
             st.repost = False
             ev.clear()
-            if ev.wait(timeout):
+            if ev.wait(left):
                 if st.repost:
                     # The event was woken by a RE-POSTED CHALLENGE, not an
                     # ACK: the bind is NOT confirmed. Re-arm (fresh fetch +
