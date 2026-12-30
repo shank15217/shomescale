@@ -128,6 +128,22 @@ ERR_NO_GRANT, ERR_BAD_ANSWER, ERR_REVOKED = 1, 2, 3
 BIND_LIFETIME = 30.0
 STEADY_LIFETIME = 300.0
 
+#: Client-side challenge re-arm budget (R6.2 residual, t_c93ed488). A lost
+#: CHALLENGE/ACK datagram, or a server that expired/re-armed our challenge
+#: (BIND is idempotent server-side: every re-BIND issues a FRESH challenge
+#: and a re-posted CHALLENGE replaces the outstanding one), used to fail
+#: the whole bind on one timeout and be retried only at the bridge's
+#: refresh cadence. bind_peer now re-arms in-hand up to this many times
+#: (re-BIND on a wait timeout; re-fetch + re-ANSWER on a server
+#: re-post/rejected answer); the cap keeps a dead peer failing fast.
+BIND_MAX_REARMS = 2
+
+#: Server ERR codes a re-arm can plausibly fix: BAD_ANSWER means our
+#: ANSWER echoed a challenge the server no longer holds (expired or
+#: replaced) — fetching a fresh one is the recovery. NO_GRANT/REVOKED are
+#: control-plane verdicts: retrying cannot help, fail immediately.
+_ERR_RETRYABLE = frozenset({ERR_BAD_ANSWER})
+
 #: Per-source packet-rate limit and burst (refuses UDP floods per source).
 RATE_PPS = 1000.0
 RATE_BURST = 200.0
@@ -343,7 +359,7 @@ class _PeerState:
     """Shim-side per-peer bookkeeping (socket = identity of the peer)."""
 
     __slots__ = ("vni", "inject", "port", "state", "event", "challenge",
-                 "err")
+                 "err", "wait_phase", "repost")
 
     def __init__(self, vni: int, inject: socket.socket, port: int):
         self.vni = vni
@@ -353,6 +369,21 @@ class _PeerState:
         self.event = threading.Event()
         self.challenge: Optional[bytes] = None
         self.err: Optional[int] = None
+        # Which wait of the handshake is live ("challenge" | "ack" | None):
+        # lets _on_ctrl tell a re-posted CHALLENGE (server re-armed us)
+        # apart from noise, and refresh() scope the retry to one phase.
+        self.wait_phase: Optional[str] = None
+        # Re-posted CHALLENGE seen while waiting for the ACK.
+        self.repost = False
+
+    def refresh(self) -> None:
+        """Re-arm mid-handshake: clear the last phase's verdict (timeout
+        or retryable ERR) and the re-post flag, WITHOUT touching
+        wait_phase — used when the server re-posted our CHALLENGE while
+        we were waiting for the ACK."""
+        self.err = None
+        self.repost = False
+        self.event.clear()
 
 
 # ---------------------------------------------------------------------------
@@ -1036,39 +1067,132 @@ class ShimB:
     def peer_inject_port(self, peer_pub: bytes) -> int:
         return self._peers[peer_pub].port
 
-    def bind_peer(self, peer_pub: bytes, timeout: float = 5.0) -> bool:
-        """BIND -> CHALLENGE -> (fetch) -> ANSWER -> ACK handshake."""
+    def bind_peer(self, peer_pub: bytes, timeout: float = 5.0,
+                  max_rearms: int = BIND_MAX_REARMS) -> bool:
+        """BIND -> CHALLENGE -> (fetch) -> ANSWER -> ACK handshake.
+
+        Re-arm behaviour (t_c93ed488): the server re-arms its challenge on
+        every BIND (fresh 16 bytes) and re-posts the CHALLENGE if our
+        ANSWER/ACK got lost, so a stale challenge is always recoverable.
+        On a wait timeout or a retryable ERR (BAD_ANSWER) we re-issue the
+        flow with a FRESHLY fetched challenge — never re-ANSWER the copy
+        we saw on the wire. The loop is bounded by ``max_rearms`` so a
+        permanently dead/refusing peer still fails fast.
+        """
         with self._lock:
             st = self._peers[peer_pub]
             vni = st.vni
-            ev = st.event
+        rearms = 0
+        while True:
+            ok = self._handshake_once(st, peer_pub, vni, timeout,
+                                      rebind=True, max_rearms=max_rearms)
+            if ok is True:
+                with self._lock:
+                    st.state = "bound"
+                return True
+            if ok is False:                     # terminal ERR / no channel
+                with self._lock:
+                    if st.err is not None:
+                        st.state = "refused"
+                return False
+            # ok is None: timeout or retryable ERR -> re-arm via a fresh
+            # BIND (server hands out a fresh challenge) while budget lasts.
+            if rearms >= max_rearms:
+                self._counters["bind_rearm_exhausted"] += 1
+                with self._lock:
+                    if st.err is not None:
+                        st.state = "refused"
+                return False
+            rearms += 1
+            self._counters["bind_rearms"] += 1
+
+    def _handshake_once(self, st: _PeerState, peer: bytes, vni: int,
+                        timeout: float, rebind: bool,
+                        max_rearms: int = BIND_MAX_REARMS) -> Optional[bool]:
+        """One handshake pass. True = ACKed; False = terminal refusal;
+        None = lost/rejected challenge (re-arming the caller's next pass
+        can fix it)."""
+        vni_b = vni.to_bytes(3, "big")
+        ev = st.event
+        ev.clear()
+        st.err = None
+        st.repost = False
+        if rebind:
+            st.wait_phase = "challenge"
+            self._send_ctrl(BIND, _B_BIND.pack(vni_b, self.own_pub, peer))
+            if not ev.wait(timeout):
+                st.wait_phase = None
+                return None
+            if st.err is not None:
+                st.wait_phase = None
+                return None if st.err in _ERR_RETRYABLE else False
+        # CHALLENGE in hand: the possession proof is FETCHING the challenge
+        # over the node's (authenticated) control channel — NOT echoing the
+        # wire copy we just observed. A re-post/re-arm means re-FETCHING.
+        in_phase = 0
+        while True:
+            if not self._fetch_and_answer(st, peer, vni, vni_b):
+                st.wait_phase = None
+                return False
+            st.wait_phase = "ack"
             ev.clear()
             st.err = None
-        self._send_ctrl(BIND, _B_BIND.pack(vni.to_bytes(3, "big"),
-                                           self.own_pub, peer_pub))
-        if not ev.wait(timeout):
-            return False
-        with self._lock:
-            if st.err is not None:
-                st.state = "refused"
-                return False
-        answer = self.challenge_fetcher(vni, self.own_pub, peer_pub)
+            st.repost = False
+            if ev.wait(timeout):
+                if st.repost:
+                    # The event was woken by a RE-POSTED CHALLENGE, not an
+                    # ACK: the bind is NOT confirmed. Re-arm (fresh fetch +
+                    # re-ANSWER), bounded, instead of the old false-positive
+                    # that read any wake of the shared event as success.
+                    in_phase += 1
+                    if in_phase > max_rearms:
+                        st.wait_phase = None
+                        return None
+                    st.refresh()
+                    continue
+                if st.err is None:
+                    st.wait_phase = None
+                    return True
+                if st.err not in _ERR_RETRYABLE:
+                    st.wait_phase = None
+                    return False
+                # retryable ERR (BAD_ANSWER): the server no longer holds
+                # the challenge we echoed. Re-arm in-phase (fresh fetch,
+                # re-ANSWER) a bounded number of times so a server stuck
+                # rejecting our answers cannot livelock this loop.
+                in_phase += 1
+                if in_phase > max_rearms:
+                    st.wait_phase = None
+                    return None
+                st.refresh()
+                continue
+            if st.repost:
+                # Server re-posted the CHALLENGE while we waited for the
+                # ACK (our ANSWER got lost server-side). Re-arm: fresh
+                # fetch, re-ANSWER — do NOT sit out until the bridge
+                # refresh cadence. Bounded by the same in-phase cap: each
+                # round costs a full wait, and exhaustion falls back to
+                # the caller's fresh-BIND re-arm, then to failure.
+                in_phase += 1
+                if in_phase > max_rearms:
+                    st.wait_phase = None
+                    return None
+                st.refresh()
+                continue
+            st.wait_phase = None
+            return None
+
+    def _fetch_and_answer(self, st: _PeerState, peer: bytes, vni: int,
+                          vni_b: bytes) -> bool:
+        """Fetch the possession-proof challenge over the control channel
+        and ANSWER with it. Returns False (terminal) when the control
+        channel yields nothing — refuse rather than silently downgrade."""
+        answer = self.challenge_fetcher(vni, self.own_pub, peer)
         if answer is None:
-            # The proof of allocation-possession is fetching the challenge
-            # through the node's (authenticated) control channel — NOT
-            # echoing the wire copy we just observed. No fetcher value:
-            # refuse to bind rather than silently downgrade.
             self._counters["bind_no_control_channel"] += 1
             return False
-        self._send_ctrl(ANSWER, _B_ANSWER.pack(vni.to_bytes(3, "big"),
-                                               self.own_pub, answer))
-        ev.clear()
-        if not ev.wait(timeout):
-            return False
-        with self._lock:
-            ok = st.err is None
-            st.state = "bound" if ok else "refused"
-        return ok
+        self._send_ctrl(ANSWER, _B_ANSWER.pack(vni_b, self.own_pub, answer))
+        return True
 
     def peer_state(self, peer_pub: bytes) -> str:
         return self._peers[peer_pub].state
@@ -1195,6 +1319,14 @@ class ShimB:
                 self._counters["challenges"] += 1
                 if st is not None:
                     st.challenge = chal
+                    if st.wait_phase == "ack":
+                        # Re-posted CHALLENGE while we wait for the ACK:
+                        # the server re-armed us (our ANSWER or its ACK
+                        # got lost). Flag it so bind_peer re-arms with a
+                        # FRESH fetch instead of timing out on the stale
+                        # challenge (t_c93ed488).
+                        st.repost = True
+                        self._counters["challenge_reposts"] += 1
                     st.event.set()
             elif ctype == ACK:
                 vni_b, my, _life = _B_ACK.unpack(body)
