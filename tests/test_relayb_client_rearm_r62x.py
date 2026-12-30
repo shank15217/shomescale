@@ -250,7 +250,11 @@ class TestBoundedRetries:
         sh = _shim(relay)
         try:
             t0 = time.monotonic()
-            assert sh.bind_peer(PEER, timeout=0.3, max_rearms=2) is False
+            # deadline well past the 3-wait ladder: this row pins the
+            # REARM COUNT bound (exactly 3 BINDs); the wall-clock bound
+            # is pinned separately in TestBindDeadline (t_c21d5611).
+            assert sh.bind_peer(PEER, timeout=0.3, max_rearms=2,
+                                deadline=10.0) is False
             dt = time.monotonic() - t0
             # exactly 1 initial + 2 re-arms -> exactly 3 BINDs (frame
             # proof of the bound; wall time is only a runaway guard).
@@ -266,7 +270,8 @@ class TestBoundedRetries:
         relay = FakeRelay(silent=True)
         sh = _shim(relay)
         try:
-            assert sh.bind_peer(PEER, timeout=0.3, max_rearms=0) is False
+            assert sh.bind_peer(PEER, timeout=0.3, max_rearms=0,
+                                deadline=10.0) is False
             assert len(relay.binds) == 1          # single shot, no re-arm
             assert sh.stats().get("bind_rearms") in (None, 0)
             assert sh.stats().get("bind_rearm_exhausted") == 1
@@ -306,6 +311,88 @@ class TestBoundedRetries:
             # answer count must be small and finite.
             assert len(relay.answers) <= (1 + 1) * (1 + 1)
             assert sh.peer_state(PEER) == "refused"
+        finally:
+            sh.close()
+            relay.close()
+
+
+class TestBindDeadline:
+    """(g) Absolute wall-clock bound on bind_peer (fix t_c21d5611).
+
+    The re-arm ladder made a hopeless bind cost (1 + max_rearms) x
+    timeout. The netns L2-B row-3 blackhole (UDP to the relay dropped
+    both ways: BIND leaves, no CHALLENGE can ever return) turned
+    timeout=6.0 into 3 x 6 s = 18 s, past the harness's 15 s shim-report
+    window -> 'shim in s62_a never reported'. bind_peer now caps every
+    wait to the time left against an absolute deadline; the re-arm
+    ladder itself is unchanged for anything that completes in budget.
+    """
+
+    def test_blackhole_cut_off_at_deadline(self):
+        relay = FakeRelay(silent=True)
+        sh = _shim(relay)
+        try:
+            t0 = time.monotonic()
+            assert sh.bind_peer(PEER, timeout=0.5, max_rearms=2,
+                                deadline=0.8) is False
+            dt = time.monotonic() - t0
+            assert dt < 1.0                       # 0.8 s budget + slack
+            assert len(relay.binds) < 3           # full ladder NOT run
+            assert sh.stats().get("bind_rearm_exhausted") == 1
+            assert sh.peer_state(PEER) != "bound"
+        finally:
+            sh.close()
+            relay.close()
+
+    def test_default_deadline_is_timeout_x_factor(self):
+        # The regression's exact shape at unit scale: default deadline
+        # (no explicit arg) must cut the silent-relay ladder at
+        # DEADLINE_FACTOR x timeout, not run 3 full waits.
+        relay = FakeRelay(silent=True)
+        sh = _shim(relay)
+        try:
+            t0 = time.monotonic()
+            assert sh.bind_peer(PEER, timeout=0.4) is False
+            dt = time.monotonic() - t0
+            assert dt < 0.4 * rb.DEADLINE_FACTOR + 0.6
+            # The wall bound IS the pin (regression cost 3 x timeout =
+            # 1.2 s vs this 2 x timeout = 0.8 s cap). A BIND may still
+            # go out with a sliver of budget — the wait, not the send,
+            # is what gets cut.
+            assert 1 <= len(relay.binds) <= 3
+        finally:
+            sh.close()
+            relay.close()
+
+    def test_recovery_within_deadline_keeps_rearm_semantics(self):
+        # One lost CHALLENGE, generous deadline: the full re-BIND re-arm
+        # still fires and binds — the cap must not cost recovery.
+        relay = FakeRelay(drop_first_challenge=1)
+        sh = _shim(relay)
+        try:
+            assert sh.bind_peer(PEER, timeout=0.5, deadline=10.0) is True
+            assert len(relay.binds) == 2          # original + one re-arm
+            assert sh.stats().get("bind_rearms") == 1
+            assert sh.peer_state(PEER) == "bound"
+        finally:
+            sh.close()
+            relay.close()
+
+    def test_partial_wait_gets_remaining_budget(self):
+        # deadline between the 1st and 3rd wait: exactly one re-arm gets
+        # in (2 BINDs) and the exhaustion counter still fires. Proves the
+        # wait is capped to the REMAINING budget, not skipped wholesale.
+        relay = FakeRelay(silent=True)
+        sh = _shim(relay)
+        try:
+            t0 = time.monotonic()
+            assert sh.bind_peer(PEER, timeout=0.3, max_rearms=2,
+                                deadline=0.45) is False
+            dt = time.monotonic() - t0
+            assert dt < 0.75
+            assert len(relay.binds) == 2          # 1 initial + 1 re-arm
+            assert sh.stats().get("bind_rearms") == 1
+            assert sh.stats().get("bind_rearm_exhausted") == 1
         finally:
             sh.close()
             relay.close()
