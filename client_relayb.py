@@ -52,6 +52,17 @@ logger = logging.getLogger("shomescale-relayb-bridge")
 #: cycle of slack before a live allocation could be considered stale).
 REFRESH_FRACTION = 0.5
 
+#: Underlay bind address for the bridge's ShimB (R6.2-F2). MUST stay the
+#: wildcard: on Linux a socket bound to 127.0.0.1 cannot ``sendto`` any
+#: non-loopback destination (EINVAL) and ``ShimB._send_ctrl`` swallows
+#: OSError, so a loopback-bound underlay makes every BIND/ANSWER silently
+#: vanish against a real remote relay — RELAY_UDP could never
+#: materialize in production. Injection sockets are unaffected: ShimB
+#: hard-codes them to 127.0.0.1 (the shim stays unreachable from the
+#: network); only the underlay *source* address broadens, and it is
+#: ephemeral-port-only toward the configured relay endpoint.
+UNDERLAY_BIND_DEFAULT = "0.0.0.0"
+
 
 def _host_port(endpoint: str) -> Tuple[str, int]:
     host, port = str(endpoint).rsplit(":", 1)
@@ -94,13 +105,19 @@ class RelayBBridge:
                  local_wg_port: int,
                  challenge_fetcher: Callable[[int, bytes, bytes],
                                              Optional[bytes]],
-                 clock=time.monotonic):
+                 clock=time.monotonic,
+                 bind_host: str = UNDERLAY_BIND_DEFAULT):
         host, port = _host_port(relay_endpoint)
         self.relay_endpoint = relay_endpoint
         self.challenge_fetcher = challenge_fetcher
         self.clock = clock
+        self.bind_host = bind_host
+        # bind_host is NOT optional-by-omission here (R6.2-F2): ShimB's
+        # own default is 127.0.0.1, which cannot reach a non-loopback
+        # relay at all — see UNDERLAY_BIND_DEFAULT.
         self.shim = relayb.ShimB((host, port), own_pub,
-                                 self._fetch, local_wg_port=local_wg_port)
+                                 self._fetch, local_wg_port=local_wg_port,
+                                 bind_host=bind_host)
         self._vnis: Dict[str, int] = {}   # directory pubkey -> vni
         self._attempts: Dict[str, float] = {}
         self._lock = threading.RLock()
@@ -109,6 +126,10 @@ class RelayBBridge:
     def from_config(cls, config: dict,
                     challenge_fetcher) -> "RelayBBridge":
         """Build from client config: ``relay_b = {"endpoint": "host:port"}``.
+
+        Optional ``relay_b.bind_host`` overrides the underlay source bind
+        address (default ``0.0.0.0`` — the only value that works against
+        a non-loopback relay on Linux, see UNDERLAY_BIND_DEFAULT).
 
         Raises ValueError on a config that cannot carry a shim (missing
         endpoint/pubkey/listen-port, bad base64) — the daemon logs and
@@ -129,7 +150,9 @@ class RelayBBridge:
         listen_port = int(config.get("listen_port") or 0)
         if not listen_port:
             raise ValueError("relay_b needs listen_port (the WG socket)")
-        return cls(endpoint, own_pub, listen_port, challenge_fetcher)
+        bind_host = str(cfg.get("bind_host") or UNDERLAY_BIND_DEFAULT)
+        return cls(endpoint, own_pub, listen_port, challenge_fetcher,
+                   bind_host=bind_host)
 
     # ------------------------------------------------------------------ shim
     def _fetch(self, vni: int, my: bytes, peer: bytes) -> Optional[bytes]:
