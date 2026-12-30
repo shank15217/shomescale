@@ -1114,9 +1114,16 @@ class ShimB:
         can fix it)."""
         vni_b = vni.to_bytes(3, "big")
         ev = st.event
-        ev.clear()
+        # ORDER MATTERS (t_b046cd71, same invariant as _PeerState.refresh):
+        # verdict flags are cleared BEFORE the event. A CHALLENGE/ERR
+        # datagram landing between the two statements then leaves the flags
+        # SET behind a cleared event — the next wake re-reads them and
+        # re-arms (safe direction). The old order left the event SET with
+        # flags wiped, so the wait returned instantly with no verdict and
+        # the handshake reported ACK without one.
         st.err = None
         st.repost = False
+        ev.clear()
         if rebind:
             st.wait_phase = "challenge"
             self._send_ctrl(BIND, _B_BIND.pack(vni_b, self.own_pub, peer))
@@ -1135,9 +1142,13 @@ class ShimB:
                 st.wait_phase = None
                 return False
             st.wait_phase = "ack"
-            ev.clear()
+            # Flags-then-event, same as the entry reset above: a re-posted
+            # CHALLENGE or ERR racing this reset can only be over-
+            # conservative (wake consumed, flags kept -> re-arm), never a
+            # false-positive ACK (t_b046cd71).
             st.err = None
             st.repost = False
+            ev.clear()
             if ev.wait(timeout):
                 if st.repost:
                     # The event was woken by a RE-POSTED CHALLENGE, not an
