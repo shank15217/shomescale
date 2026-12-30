@@ -286,7 +286,14 @@ Key semantics:
   residue, DNS default-vs-opt-in on the real dataplane, and a live
   systemd-timer harness proving the armed revert restores connectivity
   inside its window with no human action
-  (`tests/test_netns_exit_s3c.py` rows 7–9).
+  (`tests/test_netns_exit_s3c.py` rows 7–9). **Documented residual:**
+  the server issues service addresses and peer `AllowedIPs` from the
+  IPv4 pool only (`internal_ip + "/32"`, `shomescale_store.py`), so
+  end-to-end IPv6 through an exit additionally needs the server-side
+  IPv6 address allocation + AllowedIPs issuance follow-up; until that
+  lands, `--route-ipv6` proves the *client* dataplane (route, tunnel
+  address, verification) and the refusal/guard paths, not live v6
+  transit across the tailnet.
 * **Visibility is bidirectional** (P2-6): a one-direction grant shows no
   peer, because the WireGuard tunnel could not carry return traffic.
 * **Legacy migration:** `compile_policy("acls.json", device_names=[...])`
