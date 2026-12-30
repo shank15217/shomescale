@@ -160,6 +160,14 @@ ROUTE_TABLE = {
                                    "route_policy_updated)"},
     "set_route_policy": {"class": CONFIG, "audit": "route_policy_updated",
                          "actor": "admin"},
+    # S3-B exit node approvals: same authority and audit family as route
+    # approvals (config change; the ADVERTISEMENT is telemetry like route
+    # advertisements and rides the un-audited hello heartbeat).
+    "approve_exit": {"class": CONFIG, "audit": "exit_node_approved",
+                     "actor": "admin"},
+    "revoke_exit": {"class": CONFIG, "audit": "exit_node_revoked",
+                    "actor": "admin"},
+    "list_exits": {"class": READ, "audit": None},
     # R2.2 key-hierarchy v2 rotation (peer-authenticated config change;
     # the emitting call site is _dispatch_peer, actor = verified uuid)
     "rotate": {"class": CONFIG, "audit": "node_key_rotated"},
@@ -496,6 +504,19 @@ def _audit_admin_action(audit, action, req, store, admin_rec, response,
         _emit_audit(audit, spec["audit"], actor, target=target,
                     details=details, store=store)
         return
+    if action in ("approve_exit", "revoke_exit"):
+        # S3-B: one event per call (success or refusal), bound to the
+        # RESOLVED node uuid — the approval is per identity, not per name.
+        target = {"type": "exit_node",
+                  "id": str(ctx.get("uuid") or req.get("uuid")
+                            or req.get("name") or "?")}
+        details = {"ok": ok}
+        if not ok:
+            details["error"] = response.get("code",
+                                            response.get("msg", "failed"))
+        _emit_audit(audit, spec["audit"], actor, target=target,
+                    details=details, store=store)
+        return
     if action == "ssh_revoke":
         # R5.1: one ssh_krl_published per revocation call, carrying the
         # monotonic KRL version so the log proves WHICH republish happened.
@@ -680,6 +701,21 @@ def _handle_route_admin(store, action, req, ctx=None):
             return {"status": "error", "msg": "route policy requires the "
                                               "JSON store backend"}
         ok, resp = store.set_route_selection(req.get("mode", ""))
+        return resp
+    # ------------------------------------------------------ S3-B exit node
+    if action == "list_exits":
+        if not hasattr(store, "list_exits"):
+            return {"status": "error",
+                    "msg": "exit nodes require the JSON store backend"}
+        return {"status": "ok", "exits": store.list_exits(),
+                "epoch": store.epoch}
+    if action == "approve_exit":
+        _, resp = store.approve_exit(req.get("uuid") or req.get("name", ""))
+        ctx["uuid"] = resp.get("uuid")
+        return resp
+    if action == "revoke_exit":
+        _, resp = store.revoke_exit(req.get("uuid") or req.get("name", ""))
+        ctx["uuid"] = resp.get("uuid")
         return resp
     return {"status": "error", "msg": "unreachable"}
 
@@ -898,6 +934,13 @@ def handle_client(conn, addr, api_or_store, admins=None, limiter=None,
                 if uid and adv is not None and hasattr(store, "advertise"):
                     _, adv_resp = store.advertise(uid, adv)
                     response["routes"] = adv_resp
+                # S3-B: registration may carry the first exit request too
+                # (still only a REQUEST — approval is the config change).
+                if uid and req.get("advertise_exit") is not None and \
+                        hasattr(store, "advertise_exit"):
+                    _, e_resp = store.advertise_exit(
+                        uid, bool(req["advertise_exit"]))
+                    response["exit_advertisement"] = e_resp
                 # R2.8 auto-issue at enrollment: the node generated its own
                 # TLS keypair and sends only the public half; the CA signs
                 # the CANONICAL name of the just-registered identity.
@@ -1385,6 +1428,20 @@ def _dispatch_peer(action, req, ident, addr, store, audit=None):
             if ok_a and (adv_resp.get("accepted")
                          or adv_resp.get("rejected")):
                 response["routes"] = adv_resp
+        # S3-B: heartbeat may carry/refresh the exit-node REQUEST (T3 shape:
+        # the admin APPROVAL makes it effective, never the client) and an
+        # exit SELECTION, which the server validates against the approved
+        # serving set + the S3-A usage grant — unapproved selections are
+        # refused here, at the control-plane boundary.
+        if "advertise_exit" in req and hasattr(store, "advertise_exit"):
+            ok_e, e_resp = store.advertise_exit(
+                uid, bool(req.get("advertise_exit")))
+            if ok_e:
+                response["exit_advertisement"] = e_resp
+        if "exit_node" in req and hasattr(store, "set_exit_selection"):
+            ok_s, s_resp = store.set_exit_selection(uid,
+                                                    req.get("exit_node"))
+            response["exit_selection"] = s_resp
         # R2.6: lock advertisement (advisory head + approval gate) and our
         # own relayed node-key signature, so the daemon can self-check.
         if hasattr(store, "lock_advertisement"):
@@ -1511,6 +1568,14 @@ def _dispatch_peer(action, req, ident, addr, store, audit=None):
                 # Election state may have bumped the epoch during this
                 # call; certify the payload with the FRESH epoch.
                 resp["epoch"] = store.epoch
+        # S3-B exit node: own exit state (+ the server-rendered wg-exit0
+        # dataplane contract while this node SERVES), the offered-exit list
+        # (only for policy-authorized clients — S3-A gate), and the valid
+        # selection. Empty view adds nothing: an exit-free netmap is
+        # byte-identical to the pre-S3 payload (features stay off by
+        # default down to the wire format).
+        if hasattr(store, "exit_view_for"):
+            resp.update(store.exit_view_for(uid))
         return resp
     if action == "report_path":
         # S4: per-peer path state for the dashboard ("why relayed?").
@@ -1902,7 +1967,10 @@ def _dispatch_admin(action, req, store, admin_rec=None, ctx=None,
     if action == "get_status":
         return {"status": "ok", "data": store.get_status()}
     if action in ("approve_route", "revoke_route", "list_routes",
-                  "get_route_policy", "set_route_policy"):
+                  "get_route_policy", "set_route_policy",
+                  # S3-B exit node trio: same routes:admin authority, same
+                  # JSON-store sidecar family as route approvals.
+                  "approve_exit", "revoke_exit", "list_exits"):
         return _handle_route_admin(store, action, req, ctx)
     if action in ("revoke", "unrevoke"):
         engine = store.revoke_peer if action == "revoke" else store.unrevoke_peer
@@ -2392,6 +2460,7 @@ def start_server(host, port, bg, log_file, pid_file, peers_file, web_port, dns_p
                  read_only=False,
                  tls_cert=None, tls_key=None, allow_plaintext=False,
                  server_name=None, audit_retention_days=None,
+                 allow_directory_server_exit=False,
                  dns_bind="127.0.0.1", dns_allow="",
                  metrics_port=0, metrics_bind="127.0.0.1"):
     if backend == "pg":
@@ -2446,6 +2515,15 @@ def start_server(host, port, bg, log_file, pid_file, peers_file, web_port, dns_p
     # self-signed on first start (0600 key) unless --tls-cert/--tls-key are
     # supplied. The fingerprint printed here is what clients pin.
     node_name = server_name or socket.gethostname() or "shomescale-server"
+    # S3-B: the directory server is never an exit node by default. The
+    # store needs the server's OWN identity to enforce this in approval
+    # validation; the only config path to override is the explicit operator
+    # flag below (default False — keep it that way, S3 card Q2 ruling).
+    _exit_store = api.get_store() if hasattr(api, "get_store") else None
+    if _exit_store is not None:
+        _exit_store.directory_server_name = node_name
+        _exit_store.allow_directory_server_exit = bool(
+            allow_directory_server_exit)
     tailnet_dns = f"{node_name}.{shared.DNS_DOMAIN}"
     try:
         cert_path, key_path, tls_fingerprint = transport.ensure_server_cert(
@@ -2731,6 +2809,14 @@ def build_server_parser() -> argparse.ArgumentParser:
                     help="Server node name for the TLS certificate SAN "
                          "(default: hostname; tailnet DNS name "
                          "<name>.%s is added automatically)" % shared.DNS_DOMAIN)
+    sp.add_argument("--allow-directory-server-exit", action="store_true",
+                    help="S3-B: permit approving the DIRECTORY SERVER "
+                         "itself as an exit node. OFF by default and it "
+                         "must stay that way for ordinary deployments: an "
+                         "exit node forwards+NATs other devices' traffic, "
+                         "which is exactly what the coordination plane "
+                         "must never do (approval validation refuses it "
+                         "server-side).")
     sp.add_argument("--allow-plaintext", action="store_true",
                     help="DEPRECATED one-release hatch: also accept legacy "
                          "plaintext clients on this port (logged loudly). "
@@ -3165,6 +3251,8 @@ def main():
             tls_cert=args.tls_cert, tls_key=args.tls_key,
             allow_plaintext=args.allow_plaintext,
             server_name=args.server_name,
+            allow_directory_server_exit=getattr(
+                args, "allow_directory_server_exit", False),
             audit_retention_days=getattr(args, "audit_retention_days", 0),
             dns_bind=getattr(args, "dns_bind", "127.0.0.1"),
             dns_allow=getattr(args, "dns_allow", ""),

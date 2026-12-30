@@ -1049,6 +1049,19 @@ def _run_daemon(config, config_file, server_host=None, server_port=None):
                                 "(S2b HA presence gate)")
                     prefixes = []
                 req["advertised_routes"] = prefixes
+            # S3-B exit node: config.json pass-through of the exit REQUEST
+            # ({"advertise_exit": true}) and exit SELECTION
+            # ({"exit_node": "<name|uuid>"}). Control-plane only — the
+            # wg-exit0/kill-switch datapath lands in S3-C. The server
+            # validates both (request is telemetry; selection is checked
+            # against the admin-approved set). features.json exit block
+            # (default disabled) gates even the wire traffic: an
+            # exit-free client never sends these keys.
+            if (features.get("exit") or {}).get("enabled"):
+                if "advertise_exit" in config:
+                    req["advertise_exit"] = bool(config["advertise_exit"])
+                if "exit_node" in config:
+                    req["exit_node"] = config["exit_node"] or None
             if nat_mgr:
                 req["nat_type"] = nat_type
             # S4c (R1 D6): diagnostic SELF-REPORT. The server records it;

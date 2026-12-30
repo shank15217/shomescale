@@ -185,6 +185,128 @@ Key semantics:
   machine-readable `CheckDecision` (`anonymous_source`, `no_matching_grant`,
   `port_or_protocol_not_granted`, `dropped_by_rule`) — the surface the R2.8
   Serve edge ACL and R5 SSH check-mode build on.
+* **Exit-node grants (S3-A).** `autogroup:internet` is a valid `dst` and
+  nothing else: a grant like
+  `{ "src": ["tag:laptops"], "dst": ["autogroup:internet"], "ip": ["tcp:*", "udp:*"] }`
+  authorizes those devices to *use* an exit node (Tailscale dst-only
+  semantics — the grant names no mesh device, grants no peer visibility, and
+  never appears as a netmap CIDR; `0.0.0.0/0` never rides on `wg0`). It is
+  rejected with a placement error in `src`, in mixed `dst` lists, in the
+  compat `acls` flavor, and in `ssh` rules. `engine.exit_access(name)` /
+  `engine.can_use_exit_node(name)` answer the usage question (reason
+  `no_exit_node_grant` when uncovered — deny-by-default; a mesh-wide
+  `dst: ["*"]` grant never implies exit access), `compile()` carries the
+  verdict per node as `exit_node: {allowed, reason, detail}`, and
+  `engine.may_offer_exit(name)` reads the admin-approved offering set
+  (`autoApprovers.exitNode` selectors or `nodeAttrs` `exit-node`; empty =
+  nobody may offer). Datapath wiring (`wg-exit0`) is S3-B.
+* **Exit-node approval + server config (S3-B).** Serving an exit requires
+  the conjunction of four gates: a live request from the node
+  (`advertise_exit` on register/heartbeat — telemetry, never
+  self-approving), the node online, an **admin approval** bound to the
+  node UUID and epoch-stamped like route approvals
+  (`approve_exit` / `revoke_exit` / `list_exits` on the admin-hmac and
+  `devices:write` REST surfaces: `POST /devices/{id}/exit/approve|revoke`,
+  `GET /exits`), and the policy OFFERING set from S3-A — an admin cannot
+  smuggle a node the operator's policy does not name, and vice versa.
+  The **directory server is never an exit node by default**; approval
+  refuses it (`directory_server_exit`, 403) unless the operator passes
+  `--allow-directory-server-exit`. Exit SELECTION (`exit_node` on
+  heartbeat / `config.json`) is refused for unapproved targets, and
+  `get_peers` carries the per-node exit view: `exit_self` (state plus the
+  server-rendered `dataplane` contract while serving: wg-exit0 peer
+  expectations, forwarding sysctls, nft antispoof — only tailnet sources
+  enter, else drop — masquerade NAT toward the egress, TCP MSS clamped in
+  both directions), `exit_available` (offered exits, visible only to
+  policy-authorized clients) and `exit_selected`. features.json `exit`
+  block stays default-off (safe-mode forces off). The client-side
+  application of that contract is S3-C (next bullet).
+* **Exit-node client data plane (S3-C).** `shomescale exit enable [NAME]` /
+  `disable` / `status` applies the server-rendered contract on a **dedicated
+  `wg-exit0`** interface with `Table = auto`: the default route lives in the
+  auto table and never on wg0 or in the main table, so the mesh keeps talking
+  to peers directly while internet egress rides the tunnel. Enable is
+  refuse-before-touch: it installs the control-path **bypass** (main-table
+  route + `ip rule` pref 100 for the directory-server `/32`, and pref 101
+  for a remote DNS `/32` when DNS is not materialised locally), then
+  **preflights** — bypass rules/routes verified and a TCP probe to the
+  control plane must succeed, and on a host where AppArmor confines
+  `wg-quick` (enforce) a conf dir outside `/etc/wireguard` is refused
+  up-front (the confined binary could not read it) — any refusal removes the
+  bypass and changes nothing else. The **kill switch** is on by default: an
+  nft `inet` output-hook chain drops every non-local egress that is neither
+  fwmarked onto the tunnel nor exempt (server, LAN, remote-DNS CIDRs), and
+  its PostUp ends in `test -n "$m"` on the WG fwmark — if the mark is
+  missing, `wg-quick up` *fails* rather than leaking traffic. Sysctls follow
+  design §6.5 (`ip_forward`, `src_valid_mark=1`, `rp_filter` all=2 +
+  `wg-exit0`=0 — max(all, iface) semantics); the netns rows pin the
+  **observed** rp_filter contract on kernel 7.0.0-44: strict `all=1` was
+  measured *not* to break the reverse path because wg-quick's pref-99
+  inverted-fwmark policy rule is consulted by the rp lookup (documented in
+  `tests/test_netns_exit_s3c.py` rather than silently asserted). After
+  `wg-quick up`, four post-up verifications must all pass — default egress
+  resolves via `wg-exit0` (`ip route get`, not `route show`, because of
+  `Table = auto`), the control-plane route is not swallowed by the tunnel,
+  the control-plane TCP probe still succeeds with the tunnel up, and the
+  kill-switch chain really holds a drop rule — any failure runs the full
+  disable path and returns `rolled_back: true`; enable never leaves a
+  half-enabled state. `disable` measures teardown (the netns row gates
+  `wg-quick down` + bypass removal + route restore at **< 1 s**, kill switch
+  flushed by PreDown). `status` is local-only (config + `wg show`; it
+  parses the machine-format transfer counters and the `flags` token because
+  a live `wg-exit0` prints `state UNKNOWN`). Enable additionally requires
+  the feature grant (`features.json: exit.enabled`), root, and interactive
+  confirmation (`--yes` to script it).
+* **Exit policy & safety (S3-D)** closes the two leak classes and the
+  lockout class on the client. **IPv6 is refuse-or-route, never
+  half-tunnelled:** with `exit.route_ipv6` the peer advertises `::/0` and
+  a v6 tunnel address is mandatory (a `::/0` route without an address is
+  a silent no-op, so that combination REFUSES); without it, a client that
+  has a real IPv6 default route is refused up front while the policy
+  `exit.require_ipv6_route` (default on) is in force — an operator who
+  explicitly waives it gets v6 staying direct, disclosed, never silent. A
+  v4-only enable renders a fail-closed nft IPv6 OUTPUT guard so an RA
+  appearing mid-session cannot leak. **DNS default is unchanged** —
+  dnsmasq keeps `.shomescale` and the pref-101 bypass plus the DNS
+  kill-switch exemption keep directory/upstream DNS reachable direct (the
+  exit does NOT see queries); `exit.dns_through_exit` is an explicit
+  opt-in that removes both and discloses it: *the exit node now sees your
+  DNS queries*. **Armed revert (design §7.2) wraps every apply:** before
+  any dataplane change a transient `systemd-run --on-active=180` timer
+  (`AccuracySec=1s`; coalesced timers are not a watchdog) is armed whose
+  payload — `python client_exit.py revert`, idempotent and
+  never-failing — tears down exactly what enable installs; the timer is
+  disarmed only after every post-up verification passes, a rollback that
+  fails deliberately leaves it armed as the only cleanup, a vanished
+  timer or failed disarm forces a rollback, and a host without
+  `systemd-run` refuses the apply outright. Exit mode and every policy
+  flag persist to `config.json` (`exit.dns_through_exit`,
+  `route_ipv6`, `armed_revert`) and round-trip through
+  `load_exit_state`. The netns rows add dual-stack refusal with zero
+  residue, DNS default-vs-opt-in on the real dataplane, and a live
+  systemd-timer harness proving the armed revert restores connectivity
+  inside its window with no human action
+  (`tests/test_netns_exit_s3c.py` rows 7–9). **Documented residual:**
+  the server issues service addresses and peer `AllowedIPs` from the
+  IPv4 pool only (`internal_ip + "/32"`, `shomescale_store.py`), so
+  end-to-end IPv6 through an exit additionally needs the server-side
+  IPv6 address allocation + AllowedIPs issuance follow-up; until that
+  lands, `--route-ipv6` proves the *client* dataplane (route, tunnel
+  address, verification) and the refusal/guard paths, not live v6
+  transit across the tailnet.
+* **Documented residual (S3-F2b): exit-node-side application of the
+  server-rendered contract is NOT yet wired.** `exit enable` builds the
+  **client** data plane only — an approved serving exit publishes its
+  `exit_self.dataplane` contract (wg-exit0 + NAT + antispoof + MSS) but
+  nothing on the serving node consumes it yet, so **exit serving is not
+  live end-to-end** (S4: consume the contract on the serving node and
+  resolve the wg0/wg-exit0 `/32` route overlap). The client no longer
+  reports success against such an exit: enable now verifies the live
+  tunnel — a real TCP egress probe through the default route, with the
+  `wg-exit0` WireGuard handshake read as attribution when it fails —
+  and rolls back under the armed revert if the tunnel carries no
+  traffic, instead of leaving a "successful" enable whose kill switch
+  blackholes all egress.
 * **Visibility is bidirectional** (P2-6): a one-direction grant shows no
   peer, because the WireGuard tunnel could not carry return traffic.
 * **Legacy migration:** `compile_policy("acls.json", device_names=[...])`

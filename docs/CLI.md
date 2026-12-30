@@ -47,6 +47,7 @@ are scoped under their parent (`lock status` ≠ `dns status` ≠
 | `uninstall-host` | Remove EXACTLY the artefacts `install-host` wrote | — | Principals dir kept unless empty |
 | `set` | Update device preferences (partial) | — | `--accept-dns true|false` |
 | `dns` | DNS policy surface: `status`, `query` NAME | `--json` | Policy-aware resolver |
+| `exit` | S3 exit-node data plane: `enable` [NAME], `disable`, `status` | `status --json`; enable `--yes`, `--lan CIDR`, `--dns-ip`, `--conf-dir`, `--route-ipv6` [+ `--client-ipv6`], `--dns-through-exit`, `--armed-revert-seconds N` | Dedicated `wg-exit0` (Table=auto) — never a default route on wg0; control-path bypass `ip rule` pref 100/101; rp_filter all=2 + iface=0; kill switch default on (flushed in PreDown); preflight refuses without bypass+control-plane proof; enable needs features `exit.enabled` + root + confirmation; `status` local-only. S3-D: dual-stack client REFUSES enable unless `--route-ipv6` (or explicit `require_ipv6_route` waiver); DNS stays on the direct bypass unless `--dns-through-exit` (then the exit sees queries — disclosed); every apply runs under a `systemd-run --on-active=180` armed-revert timer, disarmed only after verification |
 | `wait` | Block until this node is online (exit 0) or timeout (exit 1) | — | P9 service lifecycle |
 | `state` | Device state: `export`, `import` FILE, `status` | always JSON | Export omits key material unless `--with-key` |
 | `update` | Install a local release artifact with snapshot guard (P9) | — | `--dry-run`, `--recover` |

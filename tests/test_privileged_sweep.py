@@ -55,6 +55,8 @@ PEER_GATED = PEER_ONLY + ("rotate", "lock_aum_publish", "lock_aum_since",
                           "relayb_challenge")
 ADMIN_ONLY = ("rotate_keys", "reload_acls", "get_status", "revoke", "unrevoke",
               "approve_route", "revoke_route", "list_routes",
+              # S3-B exit-node approvals (routes:admin gate, like routes)
+              "approve_exit", "revoke_exit", "list_exits",
               # S2b (R1 D10): route-selection policy pair, same routes:admin
               # gate as the other route-admin actions (auth.py ADMIN_ACTIONS).
               "get_route_policy", "set_route_policy",

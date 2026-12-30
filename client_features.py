@@ -54,6 +54,12 @@ DEFAULT_FEATURES = {
         "allow_peers": [],
         "kill_switch": True,
         "require_ipv6_route": True,
+        # S3-D policy: DNS default keeps the bypass (the exit does NOT
+        # see queries); flipping this is documented as "the exit node now
+        # sees your queries".
+        "dns_through_exit": False,
+        # §7.2 armed-revert countdown wrapping every apply (0 = unguarded).
+        "armed_revert_seconds": 180,
     },
 }
 
