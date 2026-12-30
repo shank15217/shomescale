@@ -1583,11 +1583,20 @@ def cmd_exit_serve(args, paths, config, feats):
 
     state_dir = os.path.dirname(paths["config"]) or "."
     verb = args.serve_command
-    conf_path = os.path.join(args.conf_dir, client_exit.EXIT_CONF_NAME)
 
     def _fail(msg, code=1):
         print(f"error: {msg}", file=sys.stderr)
         sys.exit(code)
+
+    # S4-D-1: fail-closed conf path. --conf-dir defaults to the path
+    # enable persisted (NOT a guessed default); an explicit flag that
+    # mismatches the persisted path is refused outright, so teardown
+    # never leaves the key-bearing conf behind at a mismatched path.
+    conf_path, conf_err = client_exit.resolve_serve_conf_path(
+        persisted=client_exit.load_serve_state(config)["conf_path"],
+        flag_conf_dir=args.conf_dir)
+    if conf_err:
+        _fail(conf_err, code=2)
 
     server_host = config.get("server_host")
     server_port = config.get("server_port", shared.DEFAULT_PORT)
@@ -1782,7 +1791,7 @@ def cmd_exit_serve(args, paths, config, feats):
     res = client_exit.enable_exit_serving(
         privkey=config["privkey"], exit_ip=config["internal_ip"],
         client_peers=client_peers, dataplane=dataplane,
-        listen_port=port, conf_dir=args.conf_dir)
+        listen_port=port, conf_dir=os.path.dirname(conf_path))
     if not res["ok"]:
         for r in res["failures"]:
             print("refused: %s" % r, file=sys.stderr)
@@ -1797,7 +1806,10 @@ def cmd_exit_serve(args, paths, config, feats):
              "applied_at": int(time.time()),
              "contract_sha256": contract_hash,
              "clients": res["clients"],
-             "sysctl_backup": res["sysctl_backup"]}
+             "sysctl_backup": res["sysctl_backup"],
+             # the exact path the apply wrote (S4-D-1): disable/status
+             # resolve to THIS, a mismatched --conf-dir is refused
+             "conf_path": res["conf_path"]}
     _save_config(paths["config"],
                  client_exit.update_serve_config(config, state))
     print("exit serving ENABLED on %s:%d — %d client(s) %s; NAT via %s, "
@@ -2314,18 +2326,24 @@ def build_client_parser() -> argparse.ArgumentParser:
                          metavar="PORT",
                          help="wg-exit0 UDP port (default: well-known %d; "
                               "persisted across re-applies)" % 51820)
-    p_sv_en.add_argument("--conf-dir", default="/etc/wireguard",
+    p_sv_en.add_argument("--conf-dir", default=None,
                          help="directory for the rendered serving "
-                              "wg-exit0.conf")
+                              "wg-exit0.conf (default: %s; a re-apply must "
+                              "match the dir persisted at enable — a "
+                              "mismatch is refused)" % "/etc/wireguard")
     p_sv_dis = serve_sub.add_parser(
         "disable", help="remove EVERYTHING the serve apply installed "
                         "(routes, rules, NAT, nft, wg-exit0) and withdraw "
                         "the advertisement")
-    p_sv_dis.add_argument("--conf-dir", default="/etc/wireguard")
+    p_sv_dis.add_argument("--conf-dir", default=None,
+                          help="default: the conf dir persisted at serve "
+                               "enable; an explicit mismatch is refused")
     p_sv_st = serve_sub.add_parser(
         "status", help="serving dataplane state + fail-closed reconcile "
                        "against the server's exit_self view")
-    p_sv_st.add_argument("--conf-dir", default="/etc/wireguard")
+    p_sv_st.add_argument("--conf-dir", default=None,
+                         help="default: the conf dir persisted at serve "
+                              "enable; an explicit mismatch is refused")
     p_sv_st.add_argument("--json", action="store_true")
 
     # --- P9: service lifecycle -------------------------------------------

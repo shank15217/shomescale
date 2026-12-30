@@ -1006,6 +1006,10 @@ def serve_exit_enable(t):
         privkey=t.exit_priv, exit_ip=EXIT_IP,
         client_peers=[{"pubkey": t.client_pub, "client_ip": CLIENT_IP}],
         dataplane=dp, run=t.run_net,
+        # S4-D-1: the serve conf MUST land under the harness isolation
+        # dir (EXIT_CONF_DIR, removed post-run) — omitting conf_dir made
+        # the applier write a PRIVATE-KEY-BEARING /etc/wireguard/wg-exit0.conf
+        conf_dir=EXIT_CONF_DIR,
         nft_path=os.path.join(SCRATCH, "serve.nft"),
         ct_nft_path=os.path.join(SCRATCH, "serve-ct.nft"),
         rt_tables_path=_serve_rt_tables())

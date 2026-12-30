@@ -1648,7 +1648,49 @@ def load_serve_state(config: Optional[Dict[str, Any]]) -> Dict[str, Any]:
         "contract_sha256": block.get("contract_sha256"),
         "clients": list(block.get("clients") or []),
         "sysctl_backup": dict(block.get("sysctl_backup") or {}),
+        # S4-D-1: the EXACT conf path the apply wrote. Teardown/status
+        # must act on THIS path — a key-bearing conf left behind because
+        # a flag pointed elsewhere is the fail-open this prevents.
+        "conf_path": block.get("conf_path"),
     }
+
+
+def resolve_serve_conf_path(*, persisted: Optional[str],
+                            flag_conf_dir: Optional[str],
+                            default_conf_dir: str = DEFAULT_CONF_DIR,
+                            name: str = EXIT_CONF_NAME
+                            ) -> "tuple[str, Optional[str]]":
+    """Fail-closed serve conf-path resolution (S4-D-1 hardening).
+
+    ``persisted`` is serve state's conf_path (what enable ACTUALLY
+    wrote); ``flag_conf_dir`` is an explicit --conf-dir or None when the
+    flag was not given. Rules:
+
+    * flag not given  -> the persisted path (the one truth); fall back
+      to the default dir when there is no persisted state;
+    * flag given, no persisted state -> the flag path (fresh enable);
+    * flag given, matches persisted (realpath-equivalent) -> that path;
+    * flag given, MISMATCHES persisted -> refuse. Never guess: a
+      disable/status at a mismatched path tears down kernel state but
+      silently leaves the private-key-bearing conf on disk — exactly
+      the fail-open class this closes. To move the conf the honest
+      path is serve disable (unflagged), then enable --conf-dir <dir>.
+
+    Returns (conf_path, error); error is None when resolution is safe.
+    """
+    if flag_conf_dir is None:
+        return (persisted or os.path.join(default_conf_dir, name)), None
+    flag_path = os.path.join(flag_conf_dir, name)
+    if persisted and os.path.realpath(flag_path) != os.path.realpath(persisted):
+        return flag_path, (
+            "--conf-dir %s does not match the serving conf persisted at "
+            "enable time (%s) — refusing to guess: acting on a mismatched "
+            "path would leave the private-key-bearing conf the apply "
+            "wrote. Re-run without --conf-dir (uses the persisted path) "
+            "or with --conf-dir %s; to MOVE the conf, serve disable "
+            "first, then enable with the new --conf-dir"
+            % (flag_conf_dir, persisted, os.path.dirname(persisted)))
+    return flag_path, None
 
 
 # --------------------------------------------------------------------------

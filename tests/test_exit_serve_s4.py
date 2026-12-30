@@ -479,7 +479,8 @@ def test_serve_state_round_trip():
     config = {"uuid": "u"}
     state = {"enabled": True, "listen_port": 51820, "applied_at": 1,
              "contract_sha256": "ab", "clients": ["100.64.71.10"],
-             "sysctl_backup": {"net.ipv4.ip_forward": "0"}}
+             "sysctl_backup": {"net.ipv4.ip_forward": "0"},
+             "conf_path": "/etc/wireguard/wg-exit0.conf"}
     config = client_exit.update_serve_config(config, state)
     assert config["advertise_exit"] is True
     assert client_exit.load_serve_state(config) == state
@@ -487,6 +488,117 @@ def test_serve_state_round_trip():
     assert config["advertise_exit"] is False
     assert config["exit_serving"] is None
     assert client_exit.load_serve_state(config)["enabled"] is False
+    # legacy config.json without the S4-D-1 field: conf_path absent ->
+    # None (flag/default resolution keeps working, no crash)
+    assert client_exit.load_serve_state(
+        {"exit_serving": {"enabled": True}})["conf_path"] is None
+
+
+# ---------------------------------------------------------------------------
+# S4-D-1: persisted serve conf path — fail-closed --conf-dir mismatch
+# (QA defect D-1: mismatched-flag teardown left the key-bearing conf on
+# disk; the persisted path is now the single truth)
+# ---------------------------------------------------------------------------
+
+class TestServeConfPathPin:
+    def test_enable_persists_resolved_conf_path(self, tmp_path):
+        net = FakeServe()
+        res = enable(net, tmp_path)
+        assert res["ok"], res
+        conf = os.path.join(str(tmp_path), "wg-exit0.conf")
+        assert res["conf_path"] == conf
+        # ...and it round-trips through the serve state the CLI saves
+        state = {"enabled": True, "listen_port": 51820, "applied_at": 0,
+                 "contract_sha256": "x", "clients": [],
+                 "sysctl_backup": {}, "conf_path": res["conf_path"]}
+        cfg = client_exit.update_serve_config({}, state)
+        assert client_exit.load_serve_state(cfg)["conf_path"] == conf
+
+    def test_resolver_flag_absent_uses_persisted(self, tmp_path):
+        persisted = str(tmp_path / "enabled-side" / "wg-exit0.conf")
+        path, err = client_exit.resolve_serve_conf_path(
+            persisted=persisted, flag_conf_dir=None)
+        assert err is None and path == persisted
+
+    def test_resolver_no_state_falls_back_to_default(self):
+        path, err = client_exit.resolve_serve_conf_path(
+            persisted=None, flag_conf_dir=None)
+        assert err is None
+        assert path == os.path.join(client_exit.DEFAULT_CONF_DIR,
+                                    client_exit.EXIT_CONF_NAME)
+
+    def test_resolver_matching_flag_accepted(self, tmp_path):
+        persisted = str(tmp_path / "wg-exit0.conf")
+        path, err = client_exit.resolve_serve_conf_path(
+            persisted=persisted, flag_conf_dir=str(tmp_path))
+        assert err is None and path == persisted
+
+    def test_resolver_mismatch_refused(self, tmp_path):
+        persisted = str(tmp_path / "a-side" / "wg-exit0.conf")
+        path, err = client_exit.resolve_serve_conf_path(
+            persisted=persisted, flag_conf_dir=str(tmp_path / "b-side"))
+        assert err is not None
+        assert "does not match" in err and persisted in err
+        # the refusal must name the way out (persisted dir)
+        assert str(tmp_path / "a-side") in err
+
+    def test_resolver_symlink_equivalent_not_refused(self, tmp_path):
+        real = tmp_path / "real"
+        real.mkdir()
+        link = tmp_path / "link"
+        os.symlink(str(real), str(link))
+        persisted = str(real / "wg-exit0.conf")
+        path, err = client_exit.resolve_serve_conf_path(
+            persisted=persisted, flag_conf_dir=str(link))
+        assert err is None
+        assert os.path.realpath(path) == os.path.realpath(persisted)
+
+    # -- CLI wiring: the resolver is actually in front of every verb ----
+
+    @staticmethod
+    def _disable_cfg(tmp_path, persisted):
+        cfg = tmp_path / "config.json"
+        cfg.write_text(json.dumps({
+            "uuid": "u",
+            "exit_serving": {"enabled": True, "listen_port": 51820,
+                             "conf_path": persisted}}))
+        return cfg
+
+    def test_cli_disable_mismatch_refused_before_applier(
+            self, tmp_path, monkeypatch):
+        import client
+        persisted = str(tmp_path / "enabled-side" / "wg-exit0.conf")
+        cfg = self._disable_cfg(tmp_path, persisted)
+        calls = []
+        monkeypatch.setattr(client_exit, "disable_exit_serving",
+                            lambda **kw: calls.append(kw))
+        ns = types.SimpleNamespace(exit_command="serve",
+                                   serve_command="disable",
+                                   conf_dir=str(tmp_path / "elsewhere"))
+        with pytest.raises(SystemExit) as e:
+            client.cmd_exit(ns, {"config": str(cfg)})
+        assert e.value.code == 2          # refusal, not teardown-guessing
+        assert calls == []                # applier NEVER touched
+
+    def test_cli_disable_unflagged_uses_persisted_path(
+            self, tmp_path, monkeypatch):
+        import client
+        persisted = str(tmp_path / "enabled-side" / "wg-exit0.conf")
+        cfg = self._disable_cfg(tmp_path, persisted)
+        calls = []
+
+        def fake_disable(**kw):
+            calls.append(kw)
+            return {"ok": True,
+                    "removed": {"interface": True, "routes": 0, "rules": 0,
+                                "nft_tables": [], "sysctls": 0},
+                    "problems": []}
+        monkeypatch.setattr(client_exit, "disable_exit_serving", fake_disable)
+        monkeypatch.setattr(os, "geteuid", lambda: 0)
+        ns = types.SimpleNamespace(exit_command="serve",
+                                   serve_command="disable", conf_dir=None)
+        assert client.cmd_exit(ns, {"config": str(cfg)}) == 0
+        assert calls and calls[0]["conf_path"] == persisted
 
 
 # ---------------------------------------------------------------------------
