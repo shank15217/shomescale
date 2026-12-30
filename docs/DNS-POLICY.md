@@ -1,7 +1,10 @@
-# shomescale DNS policy (`dns.policy`) — P2
+# shomescale DNS policy (`dns.policy`)
 
-**Status:** shipped on the P2 branch. Adapter installation is P3; the
-reserved-address stub is P4; exit-node *behaviour* is S3 (`t_5a7db662`).
+**Status:** shipped on `main` together with resolver adapters (P3), the
+reserved Quad100 stub surface (P4), and exit-node DNS behavior (S3/S4).
+The client-side exit DNS control is `exit.dns_through_exit` (see
+[EXIT-NODES.md](EXIT-NODES.md)); the per-nameserver
+`use_with_exit_node` field below is reserved and not yet wired.
 
 ## The model
 
@@ -42,12 +45,12 @@ endpoint).
   `no-resolv`: **no operator upstream on the public path**. With
   `override=false` the policy's globals are *added alongside* the
   upstreams (preserved).
-* `use_with_exit_node` — **[unverified]**: the field round-trips through
-  validation, storage, netmap delivery and rendering, but its behaviour
-  (swapping DNS to the exit node when one is active) is **not
-  implemented** and untested — it lands with S3. Until then the field
-  changes nothing on the resolution path; do not claim vendor parity
-  for it.
+* `use_with_exit_node` — **reserved, not wired**: the field round-trips
+  through validation, storage, netmap delivery and rendering, but it does
+  not change resolution behavior today. To send DNS through an exit node,
+  use the client-side `exit.dns_through_exit` opt-in documented in
+  [EXIT-NODES.md](EXIT-NODES.md) (that mode exposes queries to the exit).
+  Do not claim vendor parity for this field until it is wired.
 * `negative_ttl` — 0..604800, default 30. `rebind_protection` filters
   private-IP answers arriving on the PUBLIC path (restricted/split
   routes are trusted); an all-private public answer is refused with

@@ -1,19 +1,19 @@
-# P9 — Packaging, service lifecycle, upgrade, restore
+# Packaging, service lifecycle, upgrade, restore
 
-Branch lineage: built on `feat/resolver-adapters-t_58bbde0e` (P3) because the
-uninstall story is only safe once DNS runs through the adapter layer
-(`client_resolvers` probe→apply→verify→rollback→resync).
+Status: shipped on `main` (P9). Packaging assumes the DNS adapter layer
+(`client_resolvers` probe→apply→verify→rollback→resync) so uninstall can
+safely roll back host resolver changes.
 
 ## What ships
 
-| Artifact | Source | Status on this runner |
+| Artifact | Source | Status |
 |---|---|---|
 | `.deb` | `packaging/build_packages.sh` → `dpkg-deb` | **built + contents-verified in tests** |
 | static tarball + install README | same script | built |
-| `.rpm` | `packaging/rpm/shomescale.spec` + staged tree | **staged only — rpmbuild not installed here, spec UNVERIFIED** |
+| `.rpm` | `packaging/rpm/shomescale.spec` + staged tree | **staged only — rpmbuild not verified in the lab** |
 | systemd units | `packaging/systemd/` | file content covered by tests; container start matrix below |
 | `/etc/default/shomescaled` | `packaging/etc-default-shomescaled` | ships `SHOMESCALED_ARGS` |
-| sshd drop-in | `packaging/sshd/` | shipped disabled until a real CA file exists (R5.1 delta, longtermlarry comment) |
+| sshd drop-in | `packaging/sshd/` | shipped disabled until a real CA file exists (R5.1) |
 
 Install layout: modules in `/usr/lib/shomescale`, wrappers
 `/usr/bin/shomescale` + `/usr/bin/shomescaled` (stdlib-only, no venv),
@@ -99,8 +99,10 @@ not applied" instead of the daemon exiting.
   injection (100 SIGKILLs), and refusal-path TPM tests. The cross-host
   unseal test exists and is `skipif`-gated on TPM availability.
 * rpm spec staged but not rpmbuild-verified (no rpmbuild here).
-* G1 grep tripwire remains RED on this lineage by design (pre key-escrow);
-  unchanged by this card.
+* G1 grep tripwire remains RED by design on the legacy escrow/migration
+  identifiers still present in the server/store; it is a historical
+  baseline, not a packaging gate. See `ci/grep_gates.sh` and
+  [THREAT_MODEL.md](THREAT_MODEL.md) for the current key model.
 * `state import` duplicate detection uses this host's pre-import live uuid
   + pidfile liveness as the "live" oracle; a *remote* node holding the
   same uuid is detected server-side on the next authenticated heartbeat,

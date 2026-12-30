@@ -1,53 +1,92 @@
-# shomescale: Feature Roadmap
+# shomescale roadmap and status
 
-Status legend: ✅ Done | ⚠️ Partial | ❌ Not Started | 🔜 Next
+**Updated:** 2026-12-30 · reflects `main` at `8edbc52` (after PRs #5–#14).
 
-## 📊 Core Infrastructure
+shomescale has moved from the early "WireGuard mesh + dashboard" prototype
+to a feature-complete home/lab tailnet implementation. The core feature set
+is merged on `main`; the active phase is **WAN validation and hardening**,
+not new surface area.
 
-| Feature | Status | Notes |
-|---------|--------|-------|
-| WireGuard full-mesh VPN | ✅ | P2P tunnels via `wg syncconf` |
-| Central directory server | ✅ | TCP coordination (port 10000) |
-| UUID-based peer identity | ✅ | Display names enforced unique, UUIDs are real IDs |
-| DNS resolution (`*.shomescale`) | ✅ | `dnsmasq` forwarding to server port 53 |
-| Web dashboard (`:8080`) | ✅ | Peer list, topology graph, ACL rules |
-| Key rotation & revocation | ✅ | Server-managed keypairs, gen counter, live update |
-| Test framework (pytest) | ✅ | 81 tests, unit + protocol + ACL + rotation + DNS + dashboard + integration + local mesh |
-| CI (GitHub Actions) | ✅ | pytest matrix py3.9–3.13 + ruff/mypy baseline on push/PR |
+## Shipped and merged
 
-## 🚧 Current Roadmap
+### Core mesh and control plane
 
-| Feature | Status | Why It Matters |
-|---------|--------|----------------|
-| **1. Subnet Routing** | 🔜 Next | Access home LAN/remote networks through mesh |
-| **2. Exit Node** | ❌ | Route all traffic through trusted node (public WiFi) |
-| **3. NAT Traversal** | ❌ | STUN + UDP hole-punching for nodes behind NAT |
-| **4. DERP-like Relay** | ❌ | Fallback relay for symmetric NAT / unreachable nodes |
-| **5. ACL Matrix in Dashboard** | ❌ | Per-peer, per-destination permission grid |
-| **6. Auto-renew/heartbeat expiry** | ❌ | 60s timeout, but no alerting or auto-removal |
-| **7. Metrics / Grafana export** | ❌ | Prometheus endpoint for latency, uptime, tx/rx stats |
-| **8. Packaging (deb/rpm/bin)** | ❌ | `pip install shomescale` or .deb for Pi deployment |
+| Area | Status | Notes |
+|---|---|---|
+| WireGuard full mesh | ✅ | `wg0`, peer sync via `wg syncconf`, display-name uniqueness + UUID identity |
+| Local-LAN mesh | ✅ | Same-subnet peers connect directly via LAN endpoints |
+| Coordinator | ✅ | TLS 1.3 + pinned identity, length-prefixed JSON control protocol, authenticated peer/admin surfaces |
+| HA coordination | ✅ | Single-writer-per-tailnet writer lease + warm standby cache; PostgreSQL backend (S6/S6b) |
+| Key hierarchy v2 | ✅ | Client-generated device/node keys; coordinator holds public halves only; legacy escrow quarantine migrates away |
+| Rotation, expiry, revocation | ✅ | Client-driven rotation proving both keys, 180-day default expiry, admin extend, revoked-node recovery |
+| Enrollment | ✅ | Enrollment token, per-use auth keys, tag identity, optional device approval, ephemeral nodes |
+| Tailnet Lock (TKA) | ✅ | TLK-signed append-only key chain; opaque coordinator relay; TOFU adoption + `lock verify`; Argon2id disablement |
+| Dashboard + REST API v1 | ✅ | Authenticated console/dashboard, API credentials, webhooks, scoped actions; loopback default |
+| Audit / logs / metrics / flows | ✅ | Hash-chained audit, structured JSONL logs (+ bounded shipping), Prometheus metrics + health, opt-in local flow visibility |
+| Telemetry | ✅ | Bounded v1 heartbeat snapshots (paths/netcheck/client health/diagnostics counters), NaN/inf gates, never gates mesh |
+| Packaging + lifecycle | ✅ | deb/tarball/systemd units, TPM-sealed state option, atomic state updates, update/recovery, `wait`/state export-import |
 
-## 🔧 Technical Debt
+### Networking
+
+| Area | Status | Notes |
+|---|---|---|
+| Subnet routers | ✅ | Advertised routes with auto-approvers, HA route election, withdraw-on-down failover |
+| NAT traversal | ✅ | STUN/netcheck classification, observed endpoints, PCP/NAT-PMP port mapping, birthday-spray direct-path ladder, variance-NAT acceptance |
+| Relay fallback | ✅ | Option-B UDP relay with framed fallback ladder; control-plane grant/challenge RPC; spoof counters, bounded source buckets, atomic persistence, lock split/save debounce, per-destination writer notify; re-arm/deadline fixes; 1k pkt/s × 10 min endurance flat RSS |
+| Exit nodes | ✅ | Policy `autogroup:internet` grant, admin approval (UUID/epoch bound), server contract, client `wg-exit0` with kill switch/DNS/IPv6 policy/armed revert, serving-side apply with table `exit`/100 and zero-orphan teardown; IPv4 service live end to end |
+| DNS | ✅ | Server DNS, versioned `dns.policy` in netmap, MagicDNS-style names, resolver adapters, Quad100 stub surface, DNS policy/exit interaction |
+| Serve | ✅ | Tailnet-only HTTPS publishing with identity headers and edge ACL checks |
+| SSH certificates | ✅ | Short-lived coordinator-signed OpenSSH certs, host CA/KRL install, `sshd -t` reload-only |
+
+### Security hardening and fixes
+
+| Area | Status | Notes |
+|---|---|---|
+| Control-plane auth | ✅ | Challenge/response proof-of-possession, scoped admin HMAC, replay resistance, rate limiting, TLS pinning |
+| Input validation / hardening | ✅ | Register/hello validation (blocking newline-injection class), secret permissions, privileged sweep, peer identity tokens, deny-by-default ACL |
+| Exit-node safety | ✅ | Forward chain scoped to `wg-exit0`, `/0` exempt refusal, conf-path/private-key hygiene, sysctl backup poisoning fix, `.sync` key-copy `0600` + unlink, armed-revert timer |
+| Review fixes landed | ✅ | F-1/F-2/F-3/F-4 relay fixes, D-1/D-2/D-3 exit fixes, NaN containment, re-arm ordering, netns regression fixes |
+
+## Next: WAN validation and known follow-ups
+
+| Item | Status | Why it matters |
+|---|---|---|
+| **WAN phase: cross-network testing** | 🔜 Active | Validate NAT traversal, relay fallback, exit nodes, and DNS under real WAN conditions (Hetzner VPS + pi-cluster10 dual-WAN testbed); operator has a second-network decision pending |
+| **Exit-node IPv6 end-to-end** | ⚠️ Partial | Client refuses half-tunnels and can route v6, but coordinator still issues IPv4-only service addresses and peer `AllowedIPs`; needs server-side v6 allocation/issuance + end-to-end v6 netns row |
+| **Exit apply on boot** | ⚠️ Partial | `exit enable` persists flags/config; daemon restart does not automatically re-apply an enabled exit. Wire explicit boot-time reapply or document as operator action |
+| **`dns.policy` `use_with_exit_node`** | ⚠️ Reserved | Field round-trips through validation but is not wired as a behavior; the live control is `exit.dns_through_exit` (explicit opt-in). Decide to wire it or retire it |
+| **PostgreSQL DNS policy parity** | ⚠️ Partial | `dns.policy` is carried by the JSON PeersStore; `PgStore` does not implement the DNS policy mixin yet and serves policy-less (`docs/DNS-POLICY.md`) |
+| **Code-review follow-ups** | 🔜 Next | This documentation refresh is followed by a codebase review and a new card set for the next milestone |
+
+## Deliberately out of scope / frozen
+
+| Item | Decision |
+|---|---|
+| Public inbound Funnel-style exposure | **Not planned.** Serve-only is the product posture; the design stays frozen unless a named third-party public endpoint use case is agreed with abuse handling |
+| Multi-tenant hosted SaaS | Out of scope; single-operator lab/home deployment model |
+| Vendor auto-update tracking | Out of scope; local release artifacts with explicit `update` |
+
+## Technical debt and known limitations
 
 | Issue | Severity | Notes |
-|-------|----------|-------|
-| `/etc/hosts` still written by client | Medium | DNS replaces most, but legacy code remains |
-| No TLS on coordination channel | Medium | Keys sent over TCP in plaintext on LAN |
-| Server is single point of failure | High | No HA/redundancy |
-| No client auto-reconnect (TCP) | Medium | Backoff works, but no exponential jitter |
-| Lint baseline debts | Low | ruff `E501` (24 long lines) ignored; re-enable in `pyproject.toml` when wrapped |
+|---|---|---|
+| Full-suite runtime / shared-host flakes | Medium | ~2,058 tests collected; full suite is long (~15–25+ min on lab hardware) and netns/root tiers are opt-in. A few timing rows (e.g. NAT-04, RT-03/04/05, D13 AC1) have surfaced as load-context flakes on shared hosts; attribute in gate reports and rerun alone |
+| Strict-xfail red-first rows | Low | 12 collected xfail rows remain as deliberately red acceptance anchors (legacy G1 escrow tripwire, selected ACL/HA/route/robustness rows); see `tests/acceptance/README.md` |
+| Legacy migration/escrow code paths | Low | Kept for dual-accept migration and legacy peers; a fully migrated fleet holds no private keys on the coordinator, but stale escrow/dark code remains to retire after fleet migration |
+| Legacy `acls.json` support | Low | Still supported; policy v3 is the recommended path and legacy migration is verified equivalent |
+| IPv6 exit issuance | Medium | See next-step table above; IPv4 exit service works end to end |
+| RPM/container/TPM matrix | Low | `.deb`/tarball built and tested; `.rpm` spec staged but not rpmbuild-verified; container/systemd/TPM cross-host checks are environment-gated (`docs/PACKAGING.md`) |
+| Dashboard public exposure | Low/By design | Loopback-only by default; public bind requires a token and should sit behind TLS reverse proxy |
+| Shared NAT rate-limit bucket | Low | Per-source-IP rate limiter means co-located peers share a failure bucket; accepted for home/lab |
+| Relay metadata visibility | Low/By design | Relay carries WireGuard-encrypted payloads; it can observe connection metadata (source/dest IDs, timing, volume), not contents |
 
-## 📋 Test Coverage Status
+## Test and CI status
 
-| Test Area | Tests | Status |
-|-----------|-------|--------|
-| Protocol framing | 10 | ✅ Complete |
-| ACL engine | 9 | ✅ Complete |
-| Key rotation | 12 | ✅ Complete |
-| PeersStore | 5 | ✅ Complete |
-| DNS server | 13 | ✅ Complete |
-| Web dashboard | 10 | ✅ Complete |
-| Integration | 5 | ✅ Complete |
-| Local mesh | 17 | ✅ Complete |
-| **Total** | **81** | ✅ **All passing** |
+- CI: GitHub Actions runs pytest on Python 3.9–3.13 plus ruff/mypy baseline and static gates.
+- Default suite: **2,058 tests collected** (unit, protocol, policy, DNS, web/API, identity, HA, relay, exit, telemetry, golden files, acceptance fixtures); default tier needs no root/kernel WireGuard.
+- Privileged tier: netns suites (exit, relay, NAT, routes, HA) run on a Linux lab host as root with `SHOMESCALE_NETNS_TESTS=1`.
+- Acceptance harness and runbooks: [tests/acceptance/README.md](tests/acceptance/README.md), `tests/acceptance/runbooks/`.
+- Static gates: `ci/grep_gates.sh` (G5 no kill-by-name, G7 atomic writes, G1b no committed debug keys); G1 is a red-by-design legacy escrow tripwire.
+
+See [README.md](README.md) for the feature overview and links to
+subsystem documentation.
