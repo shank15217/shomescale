@@ -640,11 +640,42 @@ def test_relay_kill_demotes_to_tls_within_window(topo):
     assert demotes[0]["to"] == RELAY_TLS
     assert demoted_at <= FAST_DEMOTE_WINDOW + 10
     resumed = run_until(t, pm, lambda ev: t.ping(A, B), timeout=20)
-    assert pm.aims()["b"] == TLS_EP
+    # R6.2d honest phase pin (F-4). A resumed session does NOT freeze the
+    # ladder: with the per-destination writer Condition (86d95d7) the
+    # demote+resume phase shifted, and the first healthy tick after
+    # resume can legitimately be a fresh OBSERVED_DIRECT promotion
+    # attempt — aims() then reports WAN_EP while the probe is in flight.
+    # That is ladder-by-design, not drift: the probe aims at the
+    # nft-partitioned direct rung, so the R6.2c leg-guard (observed
+    # kernel endpoint = splice != aim = WAN_EP) can never confirm it and
+    # the STATE stays RELAY_TLS. Pin the phase honestly, then require the
+    # probe to collapse and the aim to settle onto the splice.
+    aim_now = pm.aims()["b"]
+    assert aim_now in (TLS_EP, WAN_EP), \
+        "resume left the aim off the ladder: %r" % (aim_now,)
+    assert pm.state_snapshot()["b"]["state"] == RELAY_TLS, \
+        "state must stay RELAY_TLS even with a promotion probe in flight"
+    assert not [e for e in t.events if e["kind"] == "promote"], \
+        "the partitioned direct rung must never be promoted to: %r" % (
+            [(e["from"], e["to"], e["kind"]) for e in t.events])
     assert not [e for e in t.events if BLOCKED in (e["from"], e["to"])]
+    # The unconfirmable probe fails its confirmation check within
+    # demote_after probe ticks, collapses via retry_failed, and the aim
+    # settles back onto the splice (demote_after * probe_interval plus
+    # step slack << 20s window).
+    settle_from = len(t.events)
+    settled = run_until(t, pm,
+                        lambda ev: pm.aims().get("b") == TLS_EP, timeout=20)
+    if aim_now == WAN_EP:
+        assert any(e["kind"] == "retry_failed" for e in t.events[settle_from:]), \
+            "in-flight probe must collapse via retry_failed, not silently: %r" % (
+                [(e["from"], e["to"], e["kind"]) for e in t.events[settle_from:]])
+    assert pm.aims()["b"] == TLS_EP
+    assert pm.state_snapshot()["b"]["state"] == RELAY_TLS
     print("MEASURED r62c L2-B: relay kill -> RELAY_TLS in %.1fs (window "
-          "%.1fs), session resumed on splice in %.1fs, no re-key"
-          % (demoted_at, FAST_DEMOTE_WINDOW, resumed))
+          "%.1fs), session resumed on splice in %.1fs, resume-phase aim "
+          "%r settled to TLS_EP in %.1fs, no re-key"
+          % (demoted_at, FAST_DEMOTE_WINDOW, resumed, aim_now, settled))
 
 
 # ---------------------------------------------------------------------------
