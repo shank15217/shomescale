@@ -31,6 +31,13 @@ REFUSAL with no residue (plus the explicit policy-waiver path), DNS
 through the exit when opted in (and only then), and the §7.2 armed-revert
 harness proving a real systemd timer restores the previous state inside
 its window with no human action.
+
+Row 10 (S3-F1b) pins the SCOPE of the exit contract on the real kernel:
+with a wg0 hub-mesh and a transited LAN attached to the exit net, the
+golden nft render is applied VERBATIM (no companion accepts) and must
+keep mesh wg0->wg0, mesh->LAN and LAN->WAN forwarding alive while also
+serving the exit client — and the antispoof drop must still fire for a
+spoofed source that arrives on wg-exit0.
 """
 import ipaddress
 import json
@@ -58,6 +65,15 @@ pytestmark = pytest.mark.skipif(
            "SHOMESCALE_NETNS_TESTS=1")
 
 CLI, NET, INT = "s3c_cli", "s3c_net", "s3c_int"
+# S3-F1b row: real wg0 MESH (hub on the exit net + two peers) and a
+# transited LAN hang off the exit net too — the non-exit forwarding that
+# the S3-B forward chain must NOT swallow.
+M1, M2, LANN = "s3c_m1", "s3c_m2", "s3c_lan"
+HUB_M1_U, M1_U = "10.99.95.1", "10.99.95.2"
+HUB_M2_U, M2_U = "10.99.96.1", "10.99.96.2"
+MESH_HUB_IP, MESH1_IP, MESH2_IP = "100.64.79.1", "100.64.79.2", "100.64.79.3"
+LAN_GW, LAN_HOST = "172.16.77.1", "172.16.77.2"
+SPOOF_SRC_IP = "198.18.0.1"
 SCRATCH = "/tmp/s3ct"
 # Ubuntu 24.04+/25.x ship an AppArmor profile confining /usr/bin/wg-quick
 # in enforce mode (client_exit.apparmor_confines_wg_quick): it may read a
@@ -160,7 +176,7 @@ def topo():
     os.makedirs(SCRATCH, exist_ok=True)
     os.makedirs(CONF_DIR, exist_ok=True)
     os.makedirs(EXIT_CONF_DIR, exist_ok=True)
-    for ns in (CLI, NET, INT):
+    for ns in (CLI, NET, INT, M1, M2, LANN):
         # pre-clean: an aborted earlier run (fixture error before teardown)
         # leaves these names behind and veth creation then fails RTNETLINK
         # "file exists"
@@ -194,10 +210,12 @@ def topo():
     _run(NET, ["route", "add", "default", "via", "10.99.91.2"], check=True)
     _run(NET, ["sysctl", "-qw", "net.ipv4.ip_forward=1"], check=True)
     # baseline router policy (pre-exit): everything forwards+masquerades.
-    # (NOTE: a chain `policy accept` / `accept` here is NOT a final
-    # verdict in nftables — chains from other tables on the same hook
-    # still run. That is why the direct-underlay companion accept lives
-    # INSIDE the exit table in ensure_exit_side(), not here.)
+    # The S3-B exit forward chain is `policy drop` but SCOPED: its first
+    # rule accepts anything that did not arrive on wg-exit0 (accept is
+    # not a final verdict in nftables, so the other tables keep their
+    # full authority), and these baseline chains stay the verdict for the
+    # mesh/LAN/underlay paths (S3-F1b — the harness relies on exactly
+    # this, no companion rules).
     base = os.path.join(SCRATCH, "baseline.nft")
     with open(base, "w") as f:
         f.write('table inet s3cbase {\n'
@@ -231,11 +249,12 @@ def topo():
                     "nft delete table inet s3cbase 2>/dev/null;"
                     " nft delete table inet shomescale_exit 2>/dev/null"],
                    capture_output=True)
-    for ns in (CLI, NET, INT):
+    for ns in (CLI, NET, INT, M1, M2, LANN):
         subprocess.run(["ip", "netns", "del", ns], capture_output=True)
     shutil.rmtree(SCRATCH, ignore_errors=True)
     shutil.rmtree(CONF_DIR, ignore_errors=True)
     shutil.rmtree(EXIT_CONF_DIR, ignore_errors=True)
+    shutil.rmtree("/etc/wireguard/s3c-mesh", ignore_errors=True)
 
 
 def start_control(t):
@@ -267,22 +286,6 @@ def ensure_exit_side(t):
         nft_path=os.path.join(SCRATCH, "exit-dataplane.nft"))
     assert res["ok"], res
     assert res["egress"] == "n1"   # auto:default-route resolved on-host
-    # Companion accept for the UNDERLAY direct path, INSIDE the exit
-    # table: the S3-B forward chain is `policy drop`, and in nftables an
-    # `accept` in another table is not a final verdict — every chain on
-    # the forward hook still runs, so a policy-drop table drops ALL
-    # non-exit forwarding on the host no matter what other tables say.
-    # (On a real exit host that is a product residual — its renderer
-    # comment claims mesh-to-mesh forwarding is "wg0 policy" but the
-    # chain policy contradicts that; flagged to the orchestrator, out of
-    # S3-D scope to change S3-B.) The harness NEEDS it because NET is
-    # the only router and rows 7/9 assert the client's DIRECT egress
-    # while the exit side is loaded. Scoped to iif n0 + underlay
-    # sources: the tunnel path and the antispoof drop stay fully under
-    # the exit table's control.
-    _run(NET, ["nft", "add", "rule", "inet", "shomescale_exit", "forward",
-               "iifname", "n0", "ip", "saddr", "172.16.0.0/24", "accept"],
-         check=True)
 
 
 def stop_control(t):
@@ -656,10 +659,267 @@ def test_9_armed_revert_restores_without_human(topo):
             "armed revert did NOT fully restore state within the window"
         assert done_at < 15.0, \
             "revert completed outside its window (%.1fs)" % done_at
+        # The transient service has exited its payload (state restored,
+        # asserted above) but may still be RUNNING for a few ms; the
+        # timer unit only leaves `active` when the service exits. Wait
+        # for the unit to settle — same tail-end race that flaked the
+        # first S3-D run, now pinned instead of sampled (the WINDOW
+        # promise is asserted on done_at above, unchanged).
+        settle = time.time() + 5
+        while (time.time() < settle
+               and client_exit.revert_timer_active(topo.run_cli)):
+            time.sleep(0.2)
         assert not client_exit.revert_timer_active(topo.run_cli)
     finally:
         _run(NET, ["link", "set", "wg-exit0", "up"], check=True)
+        # The kernel purges device-bound routes on link-down and never
+        # restores them (the very fact this row's docstring cites for the
+        # client side — it bites the EXIT side too). wg-quick had
+        # installed the client's /32 tunnel route at up; re-add it so the
+        # exit side is exactly as configured for later rows (their
+        # return path depends on it — S3-F1b row 10 caught this).
+        _run(NET, ["route", "add", "%s/32" % CLIENT_IP, "dev", "wg-exit0"])
     # restored state == previous state: default egress direct again and
     # the control plane answers, with no human touching anything
     assert client_exit.tcp_probe(topo.run_cli, SERVER_IP, CTRL_PORT)
     assert curl(CLI)
+
+
+# ---------------------------------------------------------------------------
+# S3-F1b row 10: the exit contract is SCOPED to wg-exit0 — mesh/LAN
+# forwarding through the node survives the golden render applied VERBATIM,
+# while the antispoof drop still fires inside the exit scope.
+# ---------------------------------------------------------------------------
+
+def _key_file(name, priv):
+    # The AppArmor profile for /usr/bin/wg (Ubuntu 25.x) permits file I/O
+    # ONLY under /etc/wireguard — a key in /tmp fails fopen EACCES inside
+    # `ip netns exec`, even as root. Same confinement reason the wg-exit0
+    # confs live under CONF_DIR/EXIT_CONF_DIR.
+    key_dir = "/etc/wireguard/s3c-mesh"
+    os.makedirs(key_dir, exist_ok=True)
+    path = os.path.join(key_dir, name)
+    with open(path, "w") as f:
+        f.write(priv + "\n")
+    os.chmod(path, 0o600)
+    return path
+
+
+# Minimal spoofed UDP packet (IP_HDRINCL, inner source NOT the client)
+# aimed through the live wg-exit0 tunnel: the exit's contract must
+# attribute this to the antispoof drop, counter-visible. Injection rides
+# a /32 main-table route (added by the row) to a dedicated TEST dst —
+# empirically the reliable path: a socket bound to the tunnel on this
+# kernel never reaches the device, while a routed plain raw socket does.
+SPOOF_SRC_PY = (
+    "import os,socket,struct,sys\n"
+    "def ck(b):\n"
+    "    s=0\n"
+    "    for i in range(0,len(b)-1,2): s+=(b[i]<<8)+b[i+1]\n"
+    "    if len(b)%2: s+=b[-1]<<8\n"
+    "    while s>>16: s=(s&0xffff)+(s>>16)\n"
+    "    return (~s)&0xffff\n"
+    "src,dst,n=sys.argv[1],sys.argv[2],int(sys.argv[3])\n"
+    "pl=b's3f1b'\n"
+    "udp=struct.pack('!HHHH',1345,9201,8+len(pl),0)+pl\n"
+    "h=struct.pack('!BBHHHBBH',0x45,0,20+len(udp),os.getpid()&0xffff,0,"
+    "64,17,0)\n"
+    "h=h[:10]+struct.pack('!H',ck(h))+h[12:]\n"
+    "pkt=h+socket.inet_aton(src)+socket.inet_aton(dst)+udp\n"
+    "s=socket.socket(socket.AF_INET,socket.SOCK_RAW,socket.IPPROTO_RAW)\n"
+    "s.setsockopt(socket.IPPROTO_IP,socket.IP_HDRINCL,1)\n"
+    "for _ in range(n): s.sendto(pkt,(dst,0))\n"
+    "print('sent',n,flush=True)\n"
+)
+SPOOF_TEST_DST = "203.0.113.77"   # unrouted test dst, route-pinned
+
+
+def _antispoof_counter():
+    """Packets hit the contract's antispoof drop rule on the exit node."""
+    p = _run(NET, ["nft", "-a", "list", "chain", "inet", "shomescale_exit",
+                   "forward"])
+    m = re.search(r"ip saddr != 100\.64\.0\.0/10 counter packets (\d+)",
+                  p.stdout or "")
+    return int(m.group(1)) if m else None
+
+
+def _curl_retry(ns, dst=INTERNET, tries=5, timeout=3):
+    """curl with retries — the first burst eats the WireGuard handshake."""
+    for _ in range(tries):
+        if curl(ns, dst=dst, timeout=timeout):
+            return True
+        time.sleep(0.4)
+    return False
+
+
+def build_mesh_and_lan(t):
+    """Attach to the exit net (NET): a REAL wg0 hub-mesh with two peers
+    (M1/M2 — traffic between them is wg0->wg0 transit through the node)
+    and a transited LAN (LANN, default route via the node). WireGuard is
+    configured manually (ip link + wg set): the row asserts nft verdicts,
+    not wg-quick's routing table machinery."""
+    for ns in (M1, M2, LANN):
+        subprocess.run(["ip", "netns", "del", ns], capture_output=True)
+        subprocess.run(["ip", "netns", "add", ns], capture_output=True)
+        _run(ns, ["link", "set", "lo", "up"])
+    # underlays: hub-mesh peers + LAN host, one veth each into NET
+    for hub_name, peer_ns, peer_name, hub_ip, peer_ip in (
+            ("mu1", M1, "u1", HUB_M1_U, M1_U),
+            ("mu2", M2, "u2", HUB_M2_U, M2_U),
+            ("l0", LANN, "l1", LAN_GW, LAN_HOST)):
+        subprocess.run(["ip", "link", "add", hub_name, "netns", NET,
+                        "type", "veth", "peer", "name", peer_name,
+                        "netns", peer_ns], capture_output=True, text=True,
+                       check=True)
+        _run(NET, ["link", "set", hub_name, "up"], check=True)
+        _run(peer_ns, ["link", "set", peer_name, "up"], check=True)
+        _run(NET, ["addr", "add", "%s/24" % hub_ip, "dev", hub_name],
+             check=True)
+        _run(peer_ns, ["addr", "add", "%s/24" % peer_ip, "dev", peer_name],
+             check=True)
+    _run(LANN, ["route", "add", "default", "via", LAN_GW], check=True)
+    # wg0 on every hub-peer trio: hub listens 51830, peers 51831
+    hp_priv, hp_pub = _keypair()
+    m1_priv, m1_pub = _keypair()
+    m2_priv, m2_pub = _keypair()
+    hub_key = _key_file("hub.key", hp_priv)
+    _run(NET, ["link", "add", "wg0", "type", "wireguard"], check=True)
+    _run(NET, ["addr", "add", "%s/32" % MESH_HUB_IP, "dev", "wg0"],
+         check=True)
+    _run(NET, ["wg", "set", "wg0", "private-key", hub_key,
+               "listen-port", "51830",
+               "peer", m1_pub, "allowed-ips", "%s/32" % MESH1_IP,
+               "endpoint", "%s:51831" % M1_U,
+               "peer", m2_pub, "allowed-ips", "%s/32" % MESH2_IP,
+               "endpoint", "%s:51831" % M2_U], check=True)
+    _run(NET, ["link", "set", "wg0", "up"], check=True)
+    for peer_ip in (MESH1_IP, MESH2_IP):
+        _run(NET, ["route", "add", "%s/32" % peer_ip, "dev", "wg0"],
+             check=True)
+    for ns, priv, mesh_ip, hub_u in ((M1, m1_priv, MESH1_IP, HUB_M1_U),
+                                     (M2, m2_priv, MESH2_IP, HUB_M2_U)):
+        kf = _key_file("%s.key" % ns, priv)
+        _run(ns, ["link", "add", "wg0", "type", "wireguard"], check=True)
+        _run(ns, ["addr", "add", "%s/32" % mesh_ip, "dev", "wg0"],
+             check=True)
+        # mesh-only + the LAN prefix the mesh announces through the hub
+        # (the S2 subnet-route pattern) — never 0.0.0.0/0 on wg0
+        _run(ns, ["wg", "set", "wg0", "private-key", kf,
+                  "listen-port", "51831",
+                  "peer", hp_pub,
+                  "allowed-ips", "100.64.79.0/24,172.16.77.0/24",
+                  "endpoint", "%s:51830" % hub_u], check=True)
+        _run(ns, ["link", "set", "wg0", "up"], check=True)
+        _run(ns, ["route", "add", "100.64.79.0/24", "dev", "wg0"],
+             check=True)
+        _run(ns, ["route", "add", "172.16.77.0/24", "dev", "wg0"],
+             check=True)
+    # sinks: M2 answers on its mesh IP, LAN host on its LAN IP
+    t.mesh_sinks = [
+        subprocess.Popen(["ip", "netns", "exec", ns, sys.executable,
+                          "-c", HTTP_SRC])
+        for ns in (M2, LANN)]
+    assert _wait_port(M2, MESH2_IP, HTTP_PORT), "mesh sink did not start"
+    assert _wait_port(LANN, LAN_HOST, HTTP_PORT), "LAN sink did not start"
+
+
+def teardown_mesh_lan(t):
+    for proc in getattr(t, "mesh_sinks", []):
+        if proc.poll() is None:
+            proc.kill()
+    subprocess.run(["ip", "netns", "del", M1], capture_output=True)
+    subprocess.run(["ip", "netns", "del", M2], capture_output=True)
+    subprocess.run(["ip", "netns", "del", LANN], capture_output=True)
+    _run(NET, ["link", "del", "wg0"])
+
+
+def test_10_nonexit_forwarding_survives_exit_contract(topo):
+    """S3-F1b acceptance: the golden exit contract, applied VERBATIM on a
+    node that also forwards mesh (wg0->wg0), mesh->LAN and LAN->WAN
+    traffic, keeps ALL of it alive while serving an exit client — and the
+    antispoof drop STILL fires for a spoofed source entering wg-exit0."""
+    t = topo
+    ensure_exit_side(t)          # golden render, no companion accepts
+    chain = _run(NET, ["nft", "list", "chain", "inet", "shomescale_exit",
+                       "forward"]).stdout or ""
+    # the scope rule really is in the applied contract (and first). NOTE:
+    # the card's literal `iifname != "wg-exit0" return` is NOT what is
+    # applied — a `return` in a base chain applies the chain's policy
+    # (verified on this kernel: it DROPS all non-exit forwarding); the
+    # scope must be an explicit, non-final accept. Rows 1/2 below are the
+    # live proof.
+    assert 'iifname != "wg-exit0" accept' in chain
+    assert chain.index('iifname != "wg-exit0" accept') < \
+        chain.index("ct state established")
+    build_mesh_and_lan(t)
+    try:
+        fwd0 = _antispoof_counter()
+        assert fwd0 is not None, "antispoof counter rule not applied"
+        # 1. mesh wg0 -> wg0 transit through the exit node
+        assert _curl_retry(M1, MESH2_IP), \
+            "mesh wg0->wg0 transit DROPPED by the exit contract"
+        # 2. mesh -> LAN transit (S2 subnet-route pattern)
+        assert _curl_retry(M1, LAN_HOST), "mesh->LAN transit dropped"
+        # 3. LAN -> WAN transit (masqueraded by the baseline table)
+        assert _curl_retry(LANN, INTERNET), "LAN->WAN transit dropped"
+        # forwarding legs must NOT consume exit-scope drops either
+        assert _antispoof_counter() == fwd0
+        # 4. the exit itself still serves the same node
+        rx_before = _wg_rx(NET)
+        res = enable(t)
+        assert res["ok"], res
+        t.enabled = True
+        try:
+            got = _run(CLI, ["route", "get", INTERNET], check=True).stdout
+            assert "dev wg-exit0" in got, got
+            assert _curl_retry(CLI), "exit-client egress broken"
+            assert _wg_rx(NET) > rx_before, "tunnel path dead"
+            # ... while non-exit forwarding keeps working UNDER a live exit
+            assert _curl_retry(M1, MESH2_IP), "wg0->wg0 died under exit"
+            assert _curl_retry(LANN, INTERNET), "LAN transit died under exit"
+            # 5. antispoof STILL fires inside the exit scope: a spoofed
+            #    non-tailnet source injected through the live tunnel is
+            #    dropped by the contract. A decoy route makes the source
+            #    rp_filter-symmetric, so the counter PROVES it is the nft
+            #    rule dropping, not kernel reverse-path filtering (rp
+            #    eats the packet before netfilter without it).
+            _run(NET, ["route", "add", "198.18.0.0/24", "dev",
+                       "wg-exit0"], check=True)
+            _run(CLI, ["route", "add", "%s/32" % SPOOF_TEST_DST, "dev",
+                       "wg-exit0"], check=True)
+            # Defense in depth: the wg-exit0 peer's AllowedIPs
+            # (CLIENT_IP/32) would drop the spoofed inner source inside
+            # WireGuard ITSELF — before the packet ever reaches the
+            # forward hook, so the nft antispoof counter could never
+            # move. This row pins the CONTRACT rule, so the row
+            # deliberately opens the wg layer (peer also accepts
+            # 198.18.0.0/24) and leaves the contract's drop rule as the
+            # only thing standing between the spoofed packet and the
+            # WAN. If the counter moves, the nft rule dropped it.
+            _run(NET, ["wg", "set", "wg-exit0", "peer", t.client_pub,
+                       "allowed-ips", "%s/32,198.18.0.0/24" % CLIENT_IP],
+                 check=True)
+            try:
+                before = _antispoof_counter()
+                p = _run(CLI, [sys.executable, "-c", SPOOF_SRC_PY,
+                               SPOOF_SRC_IP, SPOOF_TEST_DST, "5"])
+                assert p.returncode == 0, p.stderr
+                deadline = time.time() + 3
+                while (time.time() < deadline
+                       and _antispoof_counter() <= before):
+                    time.sleep(0.2)
+                after = _antispoof_counter()
+                assert after > before, (
+                    "spoofed wg-exit0 source NOT attributed to the "
+                    "antispoof drop (%r -> %r)" % (before, after))
+            finally:
+                _run(CLI, ["route", "del", "%s/32" % SPOOF_TEST_DST,
+                           "dev", "wg-exit0"])
+                _run(NET, ["route", "del", "198.18.0.0/24", "dev",
+                           "wg-exit0"])
+        finally:
+            client_exit.disable_exit(
+                conf_path=os.path.join(CONF_DIR, "wg-exit0.conf"),
+                server_ip=SERVER_IP, dns_ip=DNS_IP, run=t.run_cli)
+    finally:
+        teardown_mesh_lan(t)

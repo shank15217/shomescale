@@ -1480,15 +1480,21 @@ def cmd_exit(args, paths):
         print("NOTICE: --dns-through-exit — the exit node now sees your "
               "DNS queries (that is what the opt-in buys; default keeps "
               "DNS on the direct bypass).")
-    res = client_exit.enable_exit(
-        privkey=config["privkey"], client_ip=config["internal_ip"],
-        target=target, server_ip=server_ip, control_port=server_port,
-        dns_ip=dns_ip, lan_cidrs=list(args.lan) or None,
-        kill_switch=kill_switch, conf_dir=args.conf_dir,
-        route_ipv6=route_ipv6, client_ipv6=client_ipv6,
-        require_ipv6_route=require_ipv6_route,
-        dns_through_exit=dns_through_exit,
-        armed_revert_s=armed_s)
+    try:
+        res = client_exit.enable_exit(
+            privkey=config["privkey"], client_ip=config["internal_ip"],
+            target=target, server_ip=server_ip, control_port=server_port,
+            dns_ip=dns_ip, lan_cidrs=list(args.lan) or None,
+            kill_switch=kill_switch, conf_dir=args.conf_dir,
+            route_ipv6=route_ipv6, client_ipv6=client_ipv6,
+            require_ipv6_route=require_ipv6_route,
+            dns_through_exit=dns_through_exit,
+            armed_revert_s=armed_s)
+    except ValueError as e:
+        # Config refusals (unsafe endpoint/IPs, /0 kill-switch exempt
+        # S3-F1b): loud, exit 2, no traceback.
+        print(f"refused: {e}", file=sys.stderr)
+        return 2
     if not res["ok"]:
         for r in res["refusals"]:
             print(f"refused: {r}", file=sys.stderr)

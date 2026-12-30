@@ -389,13 +389,27 @@ _EXEMPT_RE = re.compile(r"^[0-9A-Fa-f:.]+/\d+$")
 
 def _exempt_cidr(value: str) -> Optional[str]:
     """Normalise an exemption to strict CIDR text (nft set member), or None
-    when it is not an IPv4 host/netword."""
+    when it is not an IPv4 host/netword.
+
+    A /0 netword REFUSES (raises) instead of normalising: as a member of
+    the kill switch's ``ip daddr != { ... }`` set, ``0.0.0.0/0`` matches
+    every destination, which renders the drop rule unmatchable and
+    silently DISARMS the kill switch. An operator passing
+    ``--lan 0.0.0.0/0`` has a config error, and it must be loud —
+    full-internet exemptions defeat the very leak this rule exists to
+    prevent (S3-F1b).
+    """
     try:
         net = ipaddress.ip_network(value, strict=False)
     except ValueError:
         return None
     if net.version != 4:
         return None
+    if net.prefixlen == 0:
+        raise ValueError(
+            "refusing kill-switch exemption %r: a /0 network matches every "
+            "destination and turns the kill switch into a no-op — name the "
+            "specific LAN CIDRs with --lan instead" % value)
     return str(net)
 
 

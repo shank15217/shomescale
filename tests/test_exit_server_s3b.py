@@ -110,13 +110,26 @@ class TestExitDataplaneRender:
 
     def test_golden_nft_script(self):
         nft = self._render()["nft_script"]
-        # antispoof: ONLY tailnet sources enter the exit
-        assert ('iifname "wg-exit0" ip saddr != 100.64.0.0/10 drop'
+        # S3-F1b: the contract is SCOPED to the exit interface. In
+        # nftables every base chain on the forward hook runs for a packet
+        # (accept is NOT final — other tables keep their authority) and a
+        # `return` inside a base chain applies THIS chain's policy — the
+        # verified kernel behaviour that makes `return` unusable here —
+        # so the scope must be an explicit accept: non-exit traffic
+        # (mesh wg0<->wg0, LAN, S2 subnet transit) leaves the chain at
+        # once; wg-exit0 traffic falls through and stays fail-closed.
+        assert 'iifname != "wg-exit0" accept' in nft
+        assert nft.index('iifname != "wg-exit0" accept') < \
+            nft.index("ct state established,related accept")
+        # antispoof: ONLY tailnet sources enter the exit (counter for
+        # drop attribution)
+        assert ('iifname "wg-exit0" ip saddr != 100.64.0.0/10 counter drop'
                 in nft)
         # masquerade for exit clients toward the WAN
         assert ('oifname "eth0" ip saddr 100.64.0.0/10 masquerade'
                 in nft)
-        # forward policy is DROP (default-deny into the exit)
+        # forward policy stays DROP for the exit-scoped remainder
+        # (fail-closed: wg-exit0 traffic matching no rule below -> drop)
         assert "type filter hook forward priority filter; policy drop;" \
             in nft
         # MSS clamp BOTH directions (clients side AND WAN side)

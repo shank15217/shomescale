@@ -329,6 +329,19 @@ class TestRender:
         assert post.count("198.51.100.0/30") == 1
         assert "not-a-cidr" not in post
 
+    def test_refuses_full_internet_exempt(self):
+        # S3-F1b: a /0 exemption (e.g. --lan 0.0.0.0/0) would put a
+        # match-everything member into the kill switch's
+        # `ip daddr != { ... }` set, making the drop unmatchable — the
+        # kill switch would silently never fire. That is a refusal, not a
+        # silent drop of the operator's argument.
+        for bad in ("0.0.0.0/0", "128.0.0.0/0"):
+            with pytest.raises(ValueError, match="/0"):
+                render(lan_cidrs=[bad])
+        # a normal LAN-sized netword still passes
+        conf = render(lan_cidrs=["10.0.0.0/8"])
+        assert "10.0.0.0/8" in conf
+
 
 # ---------------------------------------------------------------------------
 # Bypass plan + preflight (pure)
