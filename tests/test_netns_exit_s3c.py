@@ -38,7 +38,19 @@ golden nft render is applied VERBATIM (no companion accepts) and must
 keep mesh wg0->wg0, mesh->LAN and LAN->WAN forwarding alive while also
 serving the exit client — and the antispoof drop must still fire for a
 spoofed source that arrives on wg-exit0.
+
+Rows 11-13 (S4) close the loop: the SERVING node consumes its own
+exit_self.dataplane through the real applier (enable_exit_serving /
+disable_exit_serving / serve_status — dedicated `exit`/100 routing table
+plus the fwmark return path), side by side with a live wg0 mesh. The
+main table is byte-identical across apply and teardown, a re-apply is
+idempotent (replace, not add), the served client's egress NATs through
+the uplink (attribution: the fake internet sees the UPLINK address)
+while a spoofed source is attributed to the antispoof drop, the
+client-side S3-F2b live-egress probe SUCCEEDS against a real S4-served
+exit, and serve-disable leaves ZERO orphans with the mesh untouched.
 """
+import base64
 import ipaddress
 import json
 import os
@@ -926,5 +938,356 @@ def test_10_nonexit_forwarding_survives_exit_contract(topo):
             client_exit.disable_exit(
                 conf_path=os.path.join(CONF_DIR, "wg-exit0.conf"),
                 server_ip=SERVER_IP, dns_ip=DNS_IP, run=t.run_cli)
+    finally:
+        teardown_mesh_lan(t)
+
+
+# ---------------------------------------------------------------------------
+# S4 rows 11-13: the serving node consumes exit_self.dataplane ITSELF
+# (enable_exit_serving / disable_exit_serving / serve_status) while a wg0
+# mesh is attached — exit serving is live end-to-end, with zero orphans.
+# ---------------------------------------------------------------------------
+
+SERVE_CONF_PATH = os.path.join(EXIT_CONF_DIR, "wg-exit0.conf")
+UPLINK_IP = "10.99.91.1"
+WHOAMI_PORT = 8100
+
+# Answers with the PEER address it observed: NAT attribution without a
+# counter on the contract's masquerade rule (the golden render is not
+# ours to edit) — a served client's session must arrive SRC-NATed to the
+# exit uplink, never with its tailnet source.
+WHOAMI_SRC = (
+    "import socket\n"
+    "s=socket.socket(); s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)\n"
+    "s.bind(('0.0.0.0',%d)); s.listen(8)\n" % WHOAMI_PORT +
+    "print('ready',flush=True)\n"
+    "while True:\n"
+    "    c,_=s.accept()\n"
+    "    try: c.sendall(('%s\\n' % c.getpeername()[0]).encode())\n"
+    "    except OSError: pass\n"
+    "    c.close()\n"
+)
+
+
+def _main_routes(t):
+    return _run(NET, ["route", "show", "table", "main"]).stdout or ""
+
+
+def _rule_prefs(t):
+    prefs = []
+    for line in (_run(NET, ["rule", "show"]).stdout or "").splitlines():
+        head = line.split(":", 1)[0].strip()
+        if head.isdigit():
+            prefs.append(int(head))
+    return prefs
+
+
+def _sysctl(ns, key):
+    return (_run(ns, ["sysctl", "-e", "-n", key]).stdout or "").strip()
+
+
+def _serve_rt_tables():
+    # scratch copy: the rt_tables alias is host naming config, not
+    # dataplane state — the rows must not scribble on the test HOST's
+    # /etc/iproute2/rt_tables (the production applier uses that path).
+    rt = os.path.join(SCRATCH, "rt_tables")
+    try:
+        shutil.copyfile("/etc/iproute2/rt_tables", rt)
+    except OSError:
+        with open(rt, "w") as f:
+            f.write("0\tunspec\n254\tmain\n255\tlocal\n")
+    return rt
+
+
+def serve_exit_enable(t, *, extra_client=None, prior_sysctl_backup=None):
+    """THE S4 apply path: the server-rendered contract, applied by the
+    serving node through the production applier (no hand-rolled conf).
+    ``extra_client=(pubkey, ip)`` models the contract GAINING a client
+    (the D-2 main acceptance flow); ``prior_sysctl_backup`` is what the
+    CLI carries from load_serve_state on a re-apply."""
+    ips = [CLIENT_IP] + ([extra_client[1]] if extra_client else [])
+    peers = [{"pubkey": t.client_pub, "client_ip": CLIENT_IP}]
+    if extra_client:
+        peers.append({"pubkey": extra_client[0],
+                      "client_ip": extra_client[1]})
+    dp = render_exit_dataplane(EXIT_IP, ips)
+    return client_exit.enable_exit_serving(
+        privkey=t.exit_priv, exit_ip=EXIT_IP,
+        client_peers=peers,
+        dataplane=dp, run=t.run_net,
+        prior_sysctl_backup=prior_sysctl_backup,
+        # S4-D-1: the serve conf MUST land under the harness isolation
+        # dir (EXIT_CONF_DIR, removed post-run) — omitting conf_dir made
+        # the applier write a PRIVATE-KEY-BEARING /etc/wireguard/wg-exit0.conf
+        conf_dir=EXIT_CONF_DIR,
+        nft_path=os.path.join(SCRATCH, "serve.nft"),
+        ct_nft_path=os.path.join(SCRATCH, "serve-ct.nft"),
+        rt_tables_path=_serve_rt_tables())
+
+
+def ensure_serving_exit(t):
+    """Idempotent across rows (standalone-runnable like ensure_exit_side):
+    the exit node serves through the S4 applier. A manual S3 exit side
+    from earlier rows comes DOWN first — the serve applier owns the
+    interface, one wg-exit0, one truth."""
+    if client_exit.serving_active(t.run_net):
+        return None
+    if _run(NET, ["link", "show", "wg-exit0"]).returncode == 0:
+        r = client_exit.disable_exit_serving(run=t.run_net,
+                                             conf_path=SERVE_CONF_PATH)
+        assert r["ok"], r
+    res = serve_exit_enable(t)
+    assert res["ok"], res
+    assert res["egress"] == "n1"
+    return res
+
+
+def test_11_serving_apply_coexists_with_mesh_main_untouched(topo):
+    """S4 acceptance (a): wg0 mesh AND the consumed exit dataplane live on
+    the same node — mesh wg0->wg0, mesh->LAN and LAN->WAN stay alive
+    (row-10 forward-scope legs under a SERVED exit), the MAIN table is
+    byte-identical (per-client /32s live ONLY in the dedicated exit/100
+    table), and re-applying an unchanged contract is idempotent."""
+    t = topo
+    # Normalize BEFORE baselining main: an earlier row's manual S3 exit
+    # side (wg-quick Table=auto) owns main-table routes that the serve
+    # applier legitimately removes when it takes the interface over.
+    # Those are harness state, not mesh state; the invariant under test
+    # is "a SERVE apply never touches main", so main0 must capture the
+    # state a serve apply starts from.
+    if _run(NET, ["link", "show", "wg-exit0"]).returncode == 0:
+        r0 = client_exit.disable_exit_serving(run=t.run_net,
+                                              conf_path=SERVE_CONF_PATH)
+        assert r0["ok"], r0
+    build_mesh_and_lan(t)
+    main0 = _main_routes(t)
+    try:
+        res = ensure_serving_exit(t)
+        if res is None:
+            res = serve_exit_enable(t)
+            assert res["ok"], res
+        st = client_exit.serve_status(run=t.run_net,
+                                      conf_path=SERVE_CONF_PATH)
+        assert st["serving_locally"], st
+        assert st["rule_iif"] and st["rule_fwmark"], st
+        assert st["nft_contract_table"] and st["nft_companion_table"], st
+        assert st["table_routes"] == [CLIENT_IP], st
+        assert st["listen_port"] == 51820, st
+        assert _main_routes(t) == main0, "serve apply touched the MAIN table"
+        fwd0 = _antispoof_counter()
+        assert fwd0 is not None
+        # the row-10 legs, now under a node that SERVES the exit itself
+        assert _curl_retry(M1, MESH2_IP), "wg0->wg0 died under served exit"
+        assert _curl_retry(M1, LAN_HOST), "mesh->LAN died under served exit"
+        assert _curl_retry(LANN, INTERNET), "LAN->WAN died under served exit"
+        assert _antispoof_counter() == fwd0, \
+            "non-exit forwarding hit the exit-scope antispoof rule"
+        # idempotent re-apply: replace, not add — exactly one /32 and one
+        # rule per priority afterwards
+        res2 = serve_exit_enable(t)
+        assert res2["ok"], res2
+        prefs = _rule_prefs(t)
+        assert prefs.count(100) == 1 and prefs.count(101) == 1, prefs
+        st2 = client_exit.serve_status(run=t.run_net,
+                                       conf_path=SERVE_CONF_PATH)
+        assert st2["table_routes"] == [CLIENT_IP], st2
+        assert _main_routes(t) == main0
+        assert _curl_retry(LANN, INTERNET), "forwarding died on re-apply"
+    finally:
+        teardown_mesh_lan(t)
+
+
+def test_12_served_exit_egress_nat_antispoof_and_live_probe(topo):
+    """S4 acceptance (b)+(d): the client-side S3-F2b live-egress probe
+    SUCCEEDS against a REAL S4-served exit (loop closure pinned); the
+    served session NATs through the exit uplink (the fake internet sees
+    the UPLINK address, never the tailnet source) and replies route back
+    via the fwmark/exit-100 path; a spoofed source entering wg-exit0 is
+    attributed to the contract's antispoof drop."""
+    t = topo
+    ensure_serving_exit(t)
+    who = subprocess.Popen(
+        ["ip", "netns", "exec", INT, sys.executable, "-c", WHOAMI_SRC])
+    try:
+        assert _wait_port(INT, "127.0.0.1", WHOAMI_PORT), \
+            "whoami sink did not start"
+        fwd0 = _antispoof_counter()
+        assert fwd0 is not None
+        res = enable(t)
+        assert res["ok"], res      # (d) live-egress probe vs REAL S4 exit
+        t.enabled = True
+        try:
+            got = _run(CLI, ["route", "get", INTERNET], check=True).stdout
+            assert "dev wg-exit0" in got, got
+            # full round trip: forward via main default, REPLY via the
+            # fwmark 0x1 -> table 100 return path (the S4 kernel pin)
+            assert _curl_retry(CLI), \
+                "exit-client session through the S4 exit dead"
+            # --http0.9: the whoami sink answers with a RAW line, not
+            # HTTP; curl >= 7.66 refuses HTTP/0.9 responses by default
+            # and prints nothing (measured: seen == '' even though the
+            # session round-trips fine).
+            seen = _run(CLI, ["curl", "-s", "-m", "4", "--http0.9",
+                              "http://%s:%d/" % (INTERNET,
+                                                 WHOAMI_PORT)]).stdout
+            seen = seen.strip()
+            assert seen == UPLINK_IP, \
+                "egress NOT NATed to the uplink (sink saw %r)" % seen
+            assert _antispoof_counter() == fwd0, \
+                "legit exit traffic hit the antispoof rule"
+            # (b) spoofed-source attribution — the deliberate row-10
+            # mechanism: open the peer's AllowedIPs for the spoof range
+            # so WireGuard itself does not eat the packet before
+            # netfilter, leaving the CONTRACT's drop rule as the only
+            # thing between the forged source and the WAN.
+            _run(NET, ["route", "add", "198.18.0.0/24", "dev",
+                       "wg-exit0"], check=True)
+            _run(CLI, ["route", "add", "%s/32" % SPOOF_TEST_DST, "dev",
+                       "wg-exit0"], check=True)
+            _run(NET, ["wg", "set", "wg-exit0", "peer", t.client_pub,
+                       "allowed-ips",
+                       "%s/32,198.18.0.0/24" % CLIENT_IP], check=True)
+            try:
+                before = _antispoof_counter()
+                p = _run(CLI, [sys.executable, "-c", SPOOF_SRC_PY,
+                               SPOOF_SRC_IP, SPOOF_TEST_DST, "5"])
+                assert p.returncode == 0, p.stderr
+                deadline = time.time() + 3
+                while (time.time() < deadline
+                       and _antispoof_counter() <= before):
+                    time.sleep(0.2)
+                after = _antispoof_counter()
+                assert after > before, (
+                    "spoofed source NOT attributed to the antispoof drop "
+                    "under the S4 serve state (%r -> %r)"
+                    % (before, after))
+            finally:
+                _run(CLI, ["route", "del", "%s/32" % SPOOF_TEST_DST,
+                           "dev", "wg-exit0"])
+                _run(NET, ["route", "del", "198.18.0.0/24", "dev",
+                           "wg-exit0"])
+        finally:
+            client_exit.disable_exit(
+                conf_path=os.path.join(CONF_DIR, "wg-exit0.conf"),
+                server_ip=SERVER_IP, dns_ip=DNS_IP, run=t.run_cli)
+    finally:
+        if who.poll() is None:
+            who.kill()
+
+
+def test_13_serve_disable_zero_orphans_mesh_survives(topo):
+    """S4 acceptance (c): serve-disable removes EVERYTHING the applier
+    owns (interface, table-100 routes, both rules, both nft tables) and
+    restores the global sysctls EXACTLY to the values captured before
+    apply; the main table and the coexisting mesh are untouched; a second
+    disable stays ok (safe after a crash)."""
+    t = topo
+    # fresh baseline regardless of earlier-row state (rows are ordered but
+    # must each pin THEIR OWN acceptance edge from a known state)
+    tear0 = client_exit.disable_exit_serving(run=t.run_net,
+                                             conf_path=SERVE_CONF_PATH)
+    assert tear0["ok"], tear0
+    build_mesh_and_lan(t)
+    # sentinel values: the teardown restore must land EXACTLY here — the
+    # baseline is captured AFTER mesh bring-up because the kernel itself
+    # moves conf/all values when interfaces come up (a link-up forces
+    # conf.all.send_redirects=0, measured on this kernel), and the
+    # applier's contract is "restore what APPLY saw", not history from
+    # before unrelated harness bring-up.
+    _run(NET, ["sysctl", "-qw", "net.ipv4.conf.all.send_redirects=1"],
+         check=True)
+    red0 = _sysctl(NET, "net.ipv4.conf.all.send_redirects")
+    fwd0 = _sysctl(NET, "net.ipv4.ip_forward")
+    main0 = _main_routes(t)
+    try:
+        res = serve_exit_enable(t)
+        assert res["ok"], res
+        assert res["sysctl_backup"] is not None
+        assert _sysctl(NET, "net.ipv4.conf.all.send_redirects") == "0"
+        assert client_exit.serving_active(t.run_net)
+        assert _curl_retry(M1, MESH2_IP), "mesh died under the served exit"
+
+        tear = client_exit.disable_exit_serving(
+            run=t.run_net, conf_path=SERVE_CONF_PATH,
+            sysctl_backup=res["sysctl_backup"])
+
+        assert tear["ok"], tear
+        # ZERO orphans: every applier-owned object is gone...
+        assert _run(NET, ["link", "show", "wg-exit0"]).returncode != 0
+        assert _gj(NET, "route", "show", "table",
+                   str(client_exit.SERVE_RT_TABLE)) == []
+        prefs = _rule_prefs(t)
+        assert 100 not in prefs and 101 not in prefs, prefs
+        for tbl in (client_exit.NFT_TABLE, client_exit.SERVE_CT_TABLE):
+            assert _run(NET, ["nft", "list", "table", "inet",
+                              tbl]).returncode != 0, tbl
+        assert not client_exit.serving_active(t.run_net)
+        # S4-D-3: zero KEY-BEARING orphans — the conf itself and any
+        # .sync copy must not outlive teardown
+        assert not os.path.exists(SERVE_CONF_PATH)
+        assert not os.path.exists(SERVE_CONF_PATH + ".sync")
+        # ... sysctls restored EXACTLY ...
+        assert _sysctl(NET, "net.ipv4.conf.all.send_redirects") == red0
+        assert _sysctl(NET, "net.ipv4.ip_forward") == fwd0
+        # ... the main table never moved, and the mesh never noticed
+        assert _main_routes(t) == main0, "teardown touched the MAIN table"
+        assert _curl_retry(M1, MESH2_IP), "mesh died on serve teardown"
+        assert _curl_retry(LANN, INTERNET), "LAN->WAN died on teardown"
+        # teardown after everything is already gone: still ok, idempotent
+        tear2 = client_exit.disable_exit_serving(run=t.run_net,
+                                                 conf_path=SERVE_CONF_PATH)
+        assert tear2["ok"], tear2
+    finally:
+        teardown_mesh_lan(t)
+
+
+def test_14_reapply_lifecycle_disable_restores_pre_enable_sysctls(topo):
+    """S4-D-2 acceptance (reviewer blind spot closed): the FULL re-apply
+    lifecycle enable -> contract-GAINS-A-CLIENT re-apply -> disable
+    restores the global sysctls to the EXACT pre-enable values. Without
+    the poisoning guard the re-apply banks its own ip_forward=1 /
+    send_redirects=0 as the 'prior' values and disable leaves them
+    PERMANENTLY. Zero key-bearing orphans (.conf/.sync) after teardown."""
+    t = topo
+    # normalize first (standalone-runnable, own known starting state)
+    tear0 = client_exit.disable_exit_serving(run=t.run_net,
+                                             conf_path=SERVE_CONF_PATH)
+    assert tear0["ok"], tear0
+    build_mesh_and_lan(t)
+    # sentinel baseline AFTER mesh bring-up (same reasoning as row 13:
+    # a link-up moves conf.all.send_redirects; the restore must land on
+    # what APPLY saw)
+    _run(NET, ["sysctl", "-qw", "net.ipv4.conf.all.send_redirects=1"],
+         check=True)
+    red0 = _sysctl(NET, "net.ipv4.conf.all.send_redirects")
+    fwd0 = _sysctl(NET, "net.ipv4.ip_forward")
+    assert red0 == "1"
+    try:
+        res1 = serve_exit_enable(t)
+        assert res1["ok"], res1
+        assert _sysctl(NET, "net.ipv4.ip_forward") == "1"
+        assert _sysctl(NET, "net.ipv4.conf.all.send_redirects") == "0"
+
+        # THE main acceptance flow: the contract gains a client. The CLI
+        # re-applies carrying the PERSISTED backup from load_serve_state.
+        extra = (base64.b64encode(bytes(range(32))).decode(),
+                 "100.64.71.77")
+        res2 = serve_exit_enable(t, extra_client=extra,
+                                 prior_sysctl_backup=res1["sysctl_backup"])
+        assert res2["ok"], res2
+        # the re-apply must NOT poison what it hands to persistence
+        assert res2["sysctl_backup"] == res1["sysctl_backup"]
+        assert _sysctl(NET, "net.ipv4.ip_forward") == "1"  # still serving
+
+        tear = client_exit.disable_exit_serving(
+            run=t.run_net, conf_path=SERVE_CONF_PATH,
+            sysctl_backup=res2["sysctl_backup"])
+        assert tear["ok"], tear
+        # EXACT pre-enable values (the D-2 symptom: 1/0 forever) ...
+        assert _sysctl(NET, "net.ipv4.ip_forward") == fwd0
+        assert _sysctl(NET, "net.ipv4.conf.all.send_redirects") == red0
+        # ... and zero key-bearing orphans in the conf dir (S4-D-3)
+        assert not [f for f in os.listdir(EXIT_CONF_DIR)
+                    if f.startswith("wg-exit0")]
     finally:
         teardown_mesh_lan(t)

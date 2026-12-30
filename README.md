@@ -294,19 +294,42 @@ Key semantics:
   lands, `--route-ipv6` proves the *client* dataplane (route, tunnel
   address, verification) and the refusal/guard paths, not live v6
   transit across the tailnet.
-* **Documented residual (S3-F2b): exit-node-side application of the
-  server-rendered contract is NOT yet wired.** `exit enable` builds the
-  **client** data plane only — an approved serving exit publishes its
-  `exit_self.dataplane` contract (wg-exit0 + NAT + antispoof + MSS) but
-  nothing on the serving node consumes it yet, so **exit serving is not
-  live end-to-end** (S4: consume the contract on the serving node and
-  resolve the wg0/wg-exit0 `/32` route overlap). The client no longer
-  reports success against such an exit: enable now verifies the live
-  tunnel — a real TCP egress probe through the default route, with the
-  `wg-exit0` WireGuard handshake read as attribution when it fails —
-  and rolls back under the armed revert if the tunnel carries no
-  traffic, instead of leaving a "successful" enable whose kill switch
-  blackholes all egress.
+* **Exit serving is live (S4): the serving node consumes its own
+  `exit_self.dataplane`.** `shomescale exit serve enable|disable|status`
+  on an approved node drives the same authenticated `get_peers` fetch
+  that carries `exit_self`: once the server marks this node serving, the
+  rendered contract is applied **on this node** by
+  `client_exit.enable_exit_serving` — `wg-exit0` brought up from the
+  issued peers (conf rendered `Table = off`), the golden nft render
+  (NAT/masquerade, antispoof, MSS clamp) applied **verbatim**, and the
+  contract sysctls applied after backing the global values up. **The
+  wg0/wg-exit0 `/32` overlap is resolved with a dedicated routing
+  table:** per-client `<client_ip>/32` host routes live ONLY in table
+  `exit` (numeric 100), and selection is per-session — `ip rule iif
+  wg-exit0 lookup 100` priority 100 for traffic arriving from clients,
+  plus a companion `inet shomescale_exit_serve` connmark stamp
+  (`ct mark set 0x1`) with `ip rule fwmark 0x1/0x1 lookup 100` priority
+  101 for the replies, which arrive on the WAN uplink where an `iif`
+  rule can never match (kernel semantics pinned by the netns rows). The
+  **main table is never modified** — wg0 keeps full mesh authority
+  (byte-identical `ip route show table main` across apply and teardown
+  is asserted in `tests/test_netns_exit_s3c.py` rows 11–13). Re-apply
+  on a contract change is idempotent (`wg syncconf`, route/rule
+  *replace*, atomic nft table reload); a listen-port change honestly
+  refuses until teardown. `serve disable` removes EVERYTHING the
+  applier owns fail-closed — the interface, its conf and `.sync`
+  key-bearing files, the table-100 routes, both rules, both nft tables
+  — and restores the sysctls it changed from the backup captured at
+  ENABLE time: a re-apply never banks its own values over it, so a full
+  enable → contract-change re-apply → disable cycle returns the exact
+  pre-serve values (zero orphans is a netns acceptance row; the main
+  table is not in the teardown set because it is not in the apply set).
+  `serve status` reconciles fail-closed — when the server stops showing
+  this node serving (revoke, withdraw) it tears everything down;
+  `serve enable` in that state REFUSES (exit 3) without tearing down
+  existing kernel state — run `serve disable` to remove it. The client-side live-egress probe from S3-F2b now
+  SUCCEEDS against a real S4-served exit — enable still rolls back
+  under the armed revert if a tunnel carries no traffic.
 * **Visibility is bidirectional** (P2-6): a one-direction grant shows no
   peer, because the WireGuard tunnel could not carry return traffic.
 * **Legacy migration:** `compile_policy("acls.json", device_names=[...])`
