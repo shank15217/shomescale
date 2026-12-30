@@ -1,9 +1,13 @@
 # ADR: shomescale relay data-plane framing (S5-0)
 
-- Status: **Accepted** (decision); measurement table: **measured** — see
+- Status: **Accepted and implemented** — option-B relay/control-plane and
+  framed fallback are merged on `main` (R6.2 series, PRs #8–#11/#13);
+  measurement table: **measured** — see
   `experiments/s5-0-relay-dataplane/results.md` (all AC rows filled, 2026-12-21)
 - Date: 2026-12-21
-- Deciders: programmerpaul (proposal), pending QAQuinn review; blocking delta D5 from R1 (`shomescale-r1-research-delta.md` §2.4/2.5/D4/D5/D11)
+- Deciders: programmerpaul (proposal); reviewed/QA'd through the R6.2
+  implementation and adversarial review cycle; blocking delta D5 from R1
+  (`shomescale-r1-research-delta.md` §2.4/2.5/D4/D5/D11)
 - Experiment: `experiments/s5-0-relay-dataplane/` (netns harness, relay/shim prototypes)
 
 ## 1. Context

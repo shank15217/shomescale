@@ -39,9 +39,14 @@ uv run --no-project --with pytest --with dnspython python -m pytest tests/ -m ch
 | F7 resolver images (specs only; runtime probe first) | `fixtures/f_containers.py`, `images/*.Dockerfile` | container |
 | F8 TLS world (throwaway CA, pin-mismatch + expired) | `fixtures/f_tls.py` | default |
 
-Strict-xfail red-first rows currently in the harness: **ACL-01** (full ACL-01..09 property+policy-v3 equivalence suite in test_acl_symmetry_policy_v3.py, QA-P t_84f17fc8)
-(is_allowed vs filter_peers) and **G1** (privkey escrow). They are not
-allowed to disappear; they must flip to passing tests on the fix.
+Red-first strict-xfail rows currently in the harness (12 collected): see
+`tests/acceptance/test_acl_symmetry_policy_v3.py` (ACL-01/02/07/09),
+`tests/acceptance/test_f4_store.py`, `tests/acceptance/test_gates_g1_g5.py`
+(G1 legacy escrow tripwire), `tests/acceptance/test_ha_failover_key_expiry.py`
+(HA-01/KEY-04/KEY-06), `tests/acceptance/test_route_matrix.py` (RT-06/07), and
+`tests/test_robustness.py`. They are not allowed to disappear silently; each
+must flip to a passing test when its implementation/condition lands. Check
+the live list with `pytest --collect-only -q -m xfail`.
 
 Corpus lock regenerate deliberately:
 `uv run --no-project --with dnspython python -m tests.acceptance.corpus.generate --write-lock`

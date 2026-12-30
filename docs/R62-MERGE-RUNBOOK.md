@@ -1,5 +1,9 @@
 # R6.2 merge runbook (pre-PR gates)
 
+> **Status:** the R6.2 relay workstream merged to `main` via PR #8/#10;
+> this gate checklist is retained as the reference runbook for relay
+> acceptance.
+
 Scope: merging `feat/r62c-server-relayb-*` (Relay option-B / R6.2c) into
 `main`. Every gate below must be GREEN; do not weaken or skip any gate to
 turn the suite green.

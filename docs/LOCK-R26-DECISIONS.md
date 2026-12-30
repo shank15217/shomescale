@@ -1,4 +1,9 @@
-# R2.6 lock — implementation decisions (worker memo, t_82ac8934)
+# R2.6 lock — implementation decisions (historical worker memo)
+
+> **Historical note:** this is the original implementation memo for the
+> branch that shipped Tailnet Lock. It is kept for design traceability; for
+> current usage see [LOCK-DEMO.md](LOCK-DEMO.md), [CLI.md](CLI.md), and
+> [THREAT_MODEL.md](THREAT_MODEL.md).
 
 Base: branch sec/lock-r26-t_82ac8934 @ 4b6881f (sec/enrollment-r24-t_5d275094 tip;
 contains R2.2 5244b3e + R2.4). Env has NO cryptography/argon2/cbor2 → pure stdlib,
