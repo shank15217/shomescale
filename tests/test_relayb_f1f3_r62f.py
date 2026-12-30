@@ -139,6 +139,18 @@ class TestPersistenceConcurrency:
                 while not stop.is_set():
                     srv.ungrant(VNI)
                     srv.grant(VNI, PUB_A, PUB_B)
+                    # Integration R6.2 (t_c6dbc565): real control-plane
+                    # cadence. A zero-sleep spin makes the churn writer hold
+                    # the persistence lock ~100% duty (mkstemp+json+rename
+                    # under the same lock the recv path takes per-frame in
+                    # _source_allowed), starving the receive loop long enough
+                    # that the kernel RX buffer overflows and BIND/ANSWER
+                    # datagrams are silently lost -> 10s client timeouts
+                    # (~50% of runs on a Pi, load-independent; instrumented
+                    # repro: server saw 9 BINDs, client's 10th never landed).
+                    # The pinned F-3 defect (unlocked save iteration ->
+                    # recv_errors / lost ACK) is still exercised every churn.
+                    time.sleep(0.001)
             except Exception as exc:  # pragma: no cover - failure signal
                 churn_errs.append(exc)
 
