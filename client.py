@@ -1379,6 +1379,9 @@ def cmd_exit(args, paths):
         except OSError:
             _fail(f"cannot resolve control server {server_host!r}")
 
+    if verb == "serve":
+        return cmd_exit_serve(args, paths, config, feats)
+
     if verb == "status":
         out = dict(client_exit.load_exit_state(config))
         out.update(client_exit.exit_status(server_ip=server_ip))
@@ -1430,6 +1433,11 @@ def cmd_exit(args, paths):
               code=2)
     if os.geteuid() != 0:
         _fail("exit enable needs root (wg-quick, ip rule, sysctl, nft)")
+    if client_exit.load_serve_state(config)["enabled"] \
+            or client_exit.serving_active():
+        _fail("this node is currently SERVING as an exit ('exit serve "
+              "disable' first) — a serving exit does not itself take an "
+              "exit (wg-exit0 is one interface with one job)", code=2)
     if not args.yes:
         print("This routes ALL internet egress through "
               f"'{node}'. The control plane, LAN{'' if not kill_switch else ' and kill-switch exemptions'} "
@@ -1464,6 +1472,16 @@ def cmd_exit(args, paths):
         resp["peers"], str(node), own_name=config.get("name"))
     if err:
         _fail(err)
+    # S4: wg-exit0 on the SERVING node listens on its own port (the well-
+    # known serve port by default, see `exit serve status`); when it is not
+    # the netmap (wg0 mesh) port, the operator aligns it explicitly.
+    if getattr(args, "exit_port", None):
+        host = str(target["endpoint"]).rsplit(":", 1)[0]
+        cand = shared.canonical_ipv4_endpoint(
+            "%s:%d" % (host, int(args.exit_port)))
+        if cand is None:
+            _fail("bad --exit-port %r" % args.exit_port)
+        target = dict(target, endpoint=cand)
     # S3-F2b: when the server sends its authorization view, validate the
     # target against exit_available (approved + serving + policy-granted).
     # resolve_exit_target above only proves the netmap entry exists; without
@@ -1542,6 +1560,256 @@ def cmd_exit(args, paths):
               % (res.get("revert_unit"), res["armed_revert"]))
     else:
         print("WARNING: apply ran UNGUARDED (no armed revert timer)")
+    return 0
+
+
+def cmd_exit_serve(args, paths, config, feats):
+    """`shomescale exit serve enable|disable|status` — S4 serving side.
+
+    enable drives the SAME authenticated get_peers fetch that carries the
+    server's ``exit_self`` view: the node advertises the wish (the daemon
+    hello turns it into the request), the admin approves, and once the
+    server says "you are serving" the rendered contract
+    (``exit_self.dataplane``) is applied on THIS node by
+    :func:`client_exit.enable_exit_serving`. disable is fully local +
+    withdraws the advertisement (fail-closed teardown must never be
+    blocked by a network). status reconciles fail-closed: a locally
+    enabled serving state whose server view no longer says
+    serving+dataplane (revoked or withdrawn) is torn down to zero orphans
+    the moment the view is fetched.
+    """
+    import client_exit
+    import hashlib
+
+    state_dir = os.path.dirname(paths["config"]) or "."
+    verb = args.serve_command
+    conf_path = os.path.join(args.conf_dir, client_exit.EXIT_CONF_NAME)
+
+    def _fail(msg, code=1):
+        print(f"error: {msg}", file=sys.stderr)
+        sys.exit(code)
+
+    server_host = config.get("server_host")
+    server_port = config.get("server_port", shared.DEFAULT_PORT)
+
+    def _fetch_peers(soft=False):
+        """Authenticated get_peers — the fetch that carries exit_self."""
+        from shomescale_auth import authed_request
+        import shomescale_transport
+        peer_auth = _exit_peer_auth(config, state_dir)
+        if peer_auth is None:
+            if soft:
+                print("warning: no authenticated identity — skipping "
+                      "control-plane view", file=sys.stderr)
+                return None
+            _fail("no authenticated identity (uuid + node key) — re-register",
+                  code=2)
+        insecure = bool(config.get("server_plaintext"))
+        try:
+            resp = authed_request(server_host, server_port,
+                                  {"action": "get_peers"}, peer=peer_auth,
+                                  server_fingerprint=(
+                                      config.get("server_fingerprint") or None),
+                                  insecure_plaintext=insecure,
+                                  tls=not insecure)
+        except (shomescale_transport.TransportError, OSError) as e:
+            if soft:
+                print("warning: control-plane fetch failed (%s) — showing "
+                      "local state only" % e, file=sys.stderr)
+                return None
+            _fail("control-plane fetch failed: %s" % e)
+        if resp.get("status") != "ok":
+            if soft:
+                print("warning: get_peers failed (%s) — local state only"
+                      % resp.get("msg", resp.get("code")), file=sys.stderr)
+                return None
+            _fail("get_peers failed: %s" % resp.get("msg", resp.get("code")))
+        return resp
+
+    if verb == "status":
+        out = dict(client_exit.load_serve_state(config))
+        out.update(client_exit.serve_status(conf_path=conf_path))
+        server_view = None
+        torn_down = None
+        if config.get("uuid") and server_host:
+            resp = _fetch_peers(soft=True)
+            if resp is not None:
+                server_view = resp.get("exit_self") or {}
+                if out["enabled"] and not (server_view.get("serving")
+                                           and server_view.get("dataplane")):
+                    # The authority says this node is NO LONGER a serving
+                    # exit (admin revoke, withdrawn request, policy change):
+                    # tear everything down fail-closed.
+                    tear = client_exit.disable_exit_serving(
+                        conf_path=conf_path,
+                        sysctl_backup=out["sysctl_backup"] or None)
+                    _save_config(paths["config"], client_exit
+                                 .update_serve_config(config, None))
+                    torn_down = {"server_view": server_view,
+                                 "removed": tear["removed"],
+                                 "clean": bool(tear["ok"]),
+                                 "problems": tear["problems"]}
+                    out["enabled"] = False
+        if getattr(args, "json", False):
+            print(json.dumps({"local": out, "server_view": server_view,
+                              "torn_down": torn_down},
+                             indent=2, sort_keys=True))
+        else:
+            print("exit serving:  %s" % ("ENABLED" if out["enabled"]
+                                         else "disabled"))
+            print("interface up:  %s (listen port %s)"
+                  % (out["interface_up"], out["listen_port"] or "-"))
+            print("table %d (%s): %d client route(s)%s"
+                  % (out["route_table"], client_exit.SERVE_RT_TABLE_NAME,
+                     len(out["table_routes"]),
+                     (" [" + ", ".join(out["table_routes"]) + "]")
+                     if out["table_routes"] else ""))
+            print("ip rules:      iif=%s fwmark-return=%s"
+                  % (out["rule_iif"], out["rule_fwmark"]))
+            print("nft:           contract=%s companion=%s "
+                  "(antispoof drops: %s)"
+                  % (out["nft_contract_table"], out["nft_companion_table"],
+                     out["antispoof_drop_packets"]))
+            if server_view:
+                print("server view:   requested=%s approved=%s serving=%s"
+                      % (server_view.get("requested"),
+                         server_view.get("approved"),
+                         server_view.get("serving")))
+            if torn_down is not None:
+                print("RECONCILED: server no longer lists this node as a "
+                      "serving exit — everything was removed "
+                      "(clean=%s)" % torn_down["clean"])
+                for p in torn_down["problems"]:
+                    print("  problem: %s" % p)
+        return 0
+
+    if verb == "disable":
+        if os.geteuid() != 0:
+            _fail("exit serve disable needs root (wg-quick down, nft, ip)")
+        st = client_exit.load_serve_state(config)
+        tear = client_exit.disable_exit_serving(
+            conf_path=conf_path, sysctl_backup=st["sysctl_backup"] or None)
+        _save_config(paths["config"],
+                     client_exit.update_serve_config(config, None))
+        r = tear["removed"]
+        print("exit serving disabled: interface=%s routes=%d rules=%d "
+              "nft=%s sysctls restored=%d%s"
+              % ("gone" if r["interface"] else "check",
+                 r["routes"], r["rules"],
+                 ",".join(r["nft_tables"]) or "none",
+                 r["sysctls"],
+                 " — advertisement WITHDRAWN" if config.get("advertise_exit")
+                 is not False else ""))
+        for p in tear["problems"]:
+            print("  problem: %s" % p, file=sys.stderr)
+        return 0 if tear["ok"] else 1
+
+    # --- serve enable ------------------------------------------------------
+    exit_feats = feats.get("exit") or {}
+    if not exit_feats.get("enabled"):
+        _fail("exit feature is not enabled for this node (features.json: "
+              'exit.enabled = true) — serving an exit is exactly the '
+              'ip_forward-class change the safe-mode gate forbids', code=2)
+    if client_exit.load_exit_state(config)["enabled"]:
+        _fail("this node is itself USING an exit (exit enable is on) — a "
+              "node cannot serve exit traffic while tunnelling its own; "
+              "run 'exit disable' first", code=2)
+    if not config.get("privkey") or not config.get("internal_ip"):
+        _fail("register first (need WG keys + internal_ip in config.json)",
+              code=2)
+    if os.geteuid() != 0:
+        _fail("exit serve enable needs root (wg-quick, ip rule, sysctl, nft)")
+    if not args.yes:
+        print("This SERVES exit traffic: policy-approved tailnet clients "
+              "will route their internet egress through this node "
+              "(NAT/masquerade + antispoof + MSS clamp per the "
+              "server-rendered contract; the mesh and main routing table "
+              "are untouched).")
+        if sys.stdin.isatty():
+            if input("Proceed? [y/N] ").strip().lower() not in ("y", "yes"):
+                print("aborted")
+                return 1
+        else:
+            _fail("non-interactive serve enable requires --yes", code=2)
+
+    # 1) the advertisement (telemetry; the admin approval is the config
+    #    change). Persisted FIRST so the daemon's next hello carries it.
+    if not config.get("advertise_exit"):
+        config["advertise_exit"] = True
+        _save_config(paths["config"], config)
+        print("advertised exit-node request (config advertise_exit=true); "
+              "the daemon's next hello delivers it to the server")
+
+    # 2) the same authenticated fetch that carries exit_self
+    resp = _fetch_peers()
+    view = resp.get("exit_self") or {}
+    if not view or not (view.get("requested") and view.get("present")):
+        _fail("the server has no live exit request for this node yet — "
+              "start the daemon (its hello carries advertise_exit) and "
+              "re-run; then an admin must approve: server approve-exit %s"
+              % config.get("name"), code=3)
+    if not view.get("approved"):
+        _fail("exit request on file but NOT approved — an admin must "
+              "approve it (server approve-exit %s), and the policy must "
+              "name this node in the exit-offering set"
+              % config.get("name"), code=3)
+    if not view.get("serving"):
+        _fail("approved but not currently serving (offline, withdrawn, or "
+              "policy offering set changed)", code=3)
+    dataplane = view.get("dataplane") or {}
+    if not dataplane.get("nft_script"):
+        _fail("server says serving but the exit_self view carries no "
+              "dataplane contract", code=3)
+
+    # 3) contract clients -> netmap pubkeys (fail closed on unknown IPs)
+    want = [str(p.get("endpoint_internal_ip"))
+            for p in ((dataplane.get("interface") or {}).get("peers") or [])
+            if p.get("endpoint_internal_ip")]
+    pk = {}
+    for p in resp.get("peers") or []:
+        if p.get("internal_ip"):
+            pk[str(p["internal_ip"])] = str(p.get("pubkey")
+                                            or p.get("public_key") or "")
+    missing = sorted(ip for ip in want if not pk.get(ip))
+    if missing:
+        _fail("contract clients not in the netmap (no public key): %s"
+              % ", ".join(missing), code=3)
+    client_peers = [{"pubkey": pk[ip], "client_ip": ip} for ip in want]
+
+    persisted = client_exit.load_serve_state(config)
+    port = int(args.listen_port or persisted["listen_port"]
+               or client_exit.SERVE_DEFAULT_PORT)
+    res = client_exit.enable_exit_serving(
+        privkey=config["privkey"], exit_ip=config["internal_ip"],
+        client_peers=client_peers, dataplane=dataplane,
+        listen_port=port, conf_dir=args.conf_dir)
+    if not res["ok"]:
+        for r in res["failures"]:
+            print("refused: %s" % r, file=sys.stderr)
+        if res.get("rolled_back") is False and "failures" in res \
+                and res.get("refused"):
+            return 2
+        return 1
+    contract_hash = hashlib.sha256(
+        (dataplane["nft_script"] + "|" + ",".join(sorted(want)))
+        .encode()).hexdigest()
+    state = {"enabled": True, "listen_port": res["listen_port"],
+             "applied_at": int(time.time()),
+             "contract_sha256": contract_hash,
+             "clients": res["clients"],
+             "sysctl_backup": res["sysctl_backup"]}
+    _save_config(paths["config"],
+                 client_exit.update_serve_config(config, state))
+    print("exit serving ENABLED on %s:%d — %d client(s) %s; NAT via %s, "
+          "antispoof + MSS contract applied VERBATIM; per-client /32 "
+          "routes in table %d (%s), main table untouched"
+          % (client_exit.EXIT_INTERFACE, res["listen_port"],
+             len(res["clients"]), ", ".join(res["clients"]) or "-",
+             res["egress"], client_exit.SERVE_RT_TABLE,
+             client_exit.SERVE_RT_TABLE_NAME))
+    print("exit clients must reach this node at <physical-ip>:%d; if "
+          "their netmap endpoint port differs, they pass --exit-port %d"
+          % (port, port))
     return 0
 
 
@@ -2019,6 +2287,10 @@ def build_client_parser() -> argparse.ArgumentParser:
                          help="armed revert countdown guarding the apply "
                               "(default 180; 0 applies UNGUARDED — "
                               "discouraged)")
+    p_ex_en.add_argument("--exit-port", type=int, default=None, metavar="PORT",
+                         help="serve port of the exit's wg-exit0 when it "
+                              "differs from the netmap (wg0) endpoint port "
+                              "(see 'exit serve status' on the exit node)")
     exit_sub.add_parser(
         "disable", help="wg-quick down wg-exit0, restore the original "
                         "default route, flush the kill switch")
@@ -2026,6 +2298,35 @@ def build_client_parser() -> argparse.ArgumentParser:
         "status", help="local exit dataplane state (no control-plane "
                        "round-trip)")
     p_ex_st.add_argument("--json", action="store_true")
+    # --- S4: SERVING side (consume exit_self.dataplane) ------------------
+    p_ex_serve = exit_sub.add_parser(
+        "serve", help="serve as an exit node: enable|disable|status "
+                      "(dedicated wg-exit0 + table exit/100, main table "
+                      "never touched)")
+    serve_sub = p_ex_serve.add_subparsers(dest="serve_command", required=True)
+    p_sv_en = serve_sub.add_parser(
+        "enable", help="advertise + (once approved and serving) apply the "
+                       "server-rendered exit dataplane on this node")
+    p_sv_en.add_argument("--yes", action="store_true",
+                         help="skip the confirmation prompt (required "
+                              "non-interactively)")
+    p_sv_en.add_argument("--listen-port", type=int, default=None,
+                         metavar="PORT",
+                         help="wg-exit0 UDP port (default: well-known %d; "
+                              "persisted across re-applies)" % 51820)
+    p_sv_en.add_argument("--conf-dir", default="/etc/wireguard",
+                         help="directory for the rendered serving "
+                              "wg-exit0.conf")
+    p_sv_dis = serve_sub.add_parser(
+        "disable", help="remove EVERYTHING the serve apply installed "
+                        "(routes, rules, NAT, nft, wg-exit0) and withdraw "
+                        "the advertisement")
+    p_sv_dis.add_argument("--conf-dir", default="/etc/wireguard")
+    p_sv_st = serve_sub.add_parser(
+        "status", help="serving dataplane state + fail-closed reconcile "
+                       "against the server's exit_self view")
+    p_sv_st.add_argument("--conf-dir", default="/etc/wireguard")
+    p_sv_st.add_argument("--json", action="store_true")
 
     # --- P9: service lifecycle -------------------------------------------
     p_wait = subparsers.add_parser(

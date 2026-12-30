@@ -1074,6 +1074,512 @@ def apply_exit_dataplane(dataplane: Dict[str, Any], *,
 
 
 # --------------------------------------------------------------------------
+# SERVING side (S4): consume exit_self.dataplane — bring up wg-exit0, the
+# per-client /32 host routes, the dedicated `exit` routing table, NAT and
+# the antispoof contract on the node that the server says is serving.
+# --------------------------------------------------------------------------
+#
+# Routing-table choice (S4 binding decision, documented per the card):
+# the mesh wg0 already owns every peer's <client_ip>/32 in the MAIN table,
+# and the exit contract wants the same /32 dev wg-exit0. The exit dataplane
+# therefore installs its per-client /32 host routes in a DEDICATED routing
+# table — name `exit`, numeric id 100 — and NEVER touches the main table
+# (asserted verbatim in the netns rows: `ip -j route show table main` is
+# byte-identical before and after a serve apply/disable). Selection into
+# table 100 is per-session, matching the decision's semantics — "return
+# traffic for sessions that ARRIVED on wg-exit0 resolves via wg-exit0;
+# locally-generated mesh traffic keeps main-table wg0 authority":
+#
+#   * `ip rule iif wg-exit0 lookup 100 priority 100` (mandated) covers the
+#     FORWARD direction: packets that arrived on wg-exit0 resolve their
+#     client-side /32 from table 100; a miss falls through to main.
+#   * Reply packets of an exit session, however, ARRIVE ON THE WAN UPLINK
+#     (iif = egress dev), so an `iif wg-exit0` rule can never match them —
+#     verified on this kernel before writing this comment. The return
+#     selection is therefore completed with a session mark in a companion
+#     nft table (`inet shomescale_exit_serve`, outside the golden contract
+#     table, so the S3-B render is still applied VERBATIM): the first
+#     packet of a session arriving on wg-exit0 stamps conntrack mark 0x1
+#     (`ct mark set`), every later packet of that conn restores it onto
+#     the skb (`ct mark set ct mark`, the documented nft restore idiom),
+#     and `ip rule fwmark 0x1/0x1 lookup 100 priority 101` routes the
+#     reply back out wg-exit0. Sessions that never touched wg-exit0 keep
+#     main-table authority exactly as before.
+#
+# Teardown (serve-disable, and reconcile when the server stops showing a
+# serving contract — revoke/withdraw) removes EVERYTHING the applier owns:
+# wg-exit0, the table-100 /32 routes, both ip rules, both nft tables, and
+# restores the sysctls it changed. The main table is never in that set
+# because it is never in the apply set. Zero orphans is an acceptance row.
+
+SERVE_RT_TABLE = 100                  # numeric id mandated by the decision
+SERVE_RT_TABLE_NAME = "exit"          # rt_tables alias for humans
+SERVE_RULE_IIF_PREF = 100             # iif wg-exit0 lookup 100 (mandated)
+SERVE_RULE_MARK_PREF = 101            # fwmark 0x1 lookup 100 (return path)
+SERVE_CT_MARK = "0x1"
+SERVE_CT_TABLE = "shomescale_exit_serve"
+SERVE_DEFAULT_PORT = 51820            # well-known wg-exit0 listen port
+RT_TABLES_PATH = "/etc/iproute2/rt_tables"
+
+
+def _iface_up(run: Runner, iface: str = EXIT_INTERFACE) -> bool:
+    return run(["ip", "link", "show", iface]).returncode == 0
+
+
+def _table_routes(run: Runner, table: int) -> List[Dict[str, Any]]:
+    return _ip_json(run, "route", "show", "table", str(table)) or []
+
+
+def _ensure_table_route(run: Runner, dst: str, dev: str,
+                        table: int = SERVE_RT_TABLE) -> None:
+    run(["ip", "route", "replace", dst, "dev", dev, "table", str(table)])
+
+
+def _rule_lines(run: Runner) -> List[str]:
+    """`ip rule show` as text lines (robust across iproute2 JSON drift —
+    we match pref + tokens, not key names)."""
+    return (run(["ip", "rule", "show"]).stdout or "").splitlines()
+
+
+def _serve_rule_present(run: Runner, pref: int, token: str) -> bool:
+    return any(line.strip().startswith("%d:" % pref) and token in line
+               for line in _rule_lines(run))
+
+
+def _drop_rule_pref(run: Runner, pref: int) -> None:
+    """Delete every rule at `pref` (idempotent; keeps deleting until the
+    pref is gone — bounded)."""
+    for _ in range(8):
+        if not any(l.strip().startswith("%d:" % pref)
+                   for l in _rule_lines(run)):
+            return
+        run(["ip", "rule", "del", "pref", str(pref)])
+
+
+def _replace_rule(run: Runner, pref: int,
+                  tokens: Sequence[str]) -> None:
+    """Idempotent rule placement. `ip rule replace` DOES NOT EXIST in
+    iproute2 (rc 255 'Command "replace" is unknown' — verified on
+    iproute2-6.19), so a replace is del-everything-at-pref + re-add with
+    the pref pinned. The kernel allows several rules per pref, which is
+    exactly why the del pass is load-bearing for idempotency."""
+    _drop_rule_pref(run, pref)
+    run(["ip", "rule", "add", "priority", str(pref)]
+        + [str(t) for t in tokens])
+
+
+def ensure_table_alias(path: str = RT_TABLES_PATH,
+                       table_id: int = SERVE_RT_TABLE,
+                       name: str = SERVE_RT_TABLE_NAME) -> bool:
+    """Append '<id> <name>' to rt_tables when nothing maps that id yet —
+    a naming ALIAS only (the applier always uses the numeric id, so the
+    dataplane works even where the file is read-only). Returns True when
+    the alias is (now) mapped to `name`. Never rewrites or removes
+    existing mappings; the alias is intentionally left behind by
+    teardown (it is not dataplane state — zero-orphan applies to routes,
+    rules, NAT, nft and the interface)."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            text = f.read()
+    except OSError:
+        return False
+    for line in text.splitlines():
+        line = line.split("#", 1)[0].strip()
+        if not line:
+            continue
+        parts = line.split()
+        if parts and parts[0] == str(table_id):
+            return len(parts) > 1 and parts[1] == name
+    try:
+        with open(path, "a", encoding="utf-8") as f:
+            f.write("%d %s\n" % (table_id, name))
+        return True
+    except OSError:
+        return False
+
+
+def render_serve_wg_conf(privkey: str, exit_ip: str,
+                         client_peers: Sequence[Dict[str, str]], *,
+                         listen_port: int, mtu: int = 1420) -> str:
+    """Render the SERVING-side wg-exit0 wg-quick conf.
+
+    ``Table = off`` is load-bearing: wg-quick must NOT install the peer
+    AllowedIPs /32 routes into the main table — they belong to the
+    dedicated exit table, and the main table is never touched (S4
+    decision). The per-client /32 routes are installed explicitly by
+    :func:`enable_exit_serving`. Peers list ONLY their own /32 (never a
+    default) — AllowedIPs here is the per-client antispoof floor inside
+    WireGuard itself.
+    """
+    if not _SAFE_RE.match(str(privkey)):
+        raise ValueError("refusing to render serve conf: unsafe PrivateKey")
+    try:
+        exit_addr = str(ipaddress.ip_address(exit_ip))
+    except ValueError:
+        raise ValueError("refusing to render serve conf: bad exit_ip %r"
+                         % exit_ip) from None
+    lines = [
+        "[Interface]",
+        "Address = %s/32" % exit_addr,
+        "PrivateKey = %s" % privkey,
+        "Table = off",
+        "MTU = %d" % int(mtu),
+        "ListenPort = %d" % int(listen_port),
+    ]
+    seen = set()
+    for p in client_peers:
+        pub = str(p.get("pubkey") or "")
+        cip = str(p.get("client_ip") or "")
+        if not _SAFE_RE.match(pub):
+            raise ValueError("refusing to render serve conf: unsafe pubkey")
+        try:
+            cip = str(ipaddress.ip_address(cip))
+        except ValueError:
+            raise ValueError("refusing to render serve conf: bad "
+                             "client_ip %r" % cip) from None
+        if cip in seen:
+            continue
+        seen.add(cip)
+        lines += ["", "[Peer]", "PublicKey = %s" % pub,
+                  "AllowedIPs = %s/32" % cip]
+    lines.append("")
+    return "\n".join(lines)
+
+
+def _serve_ct_script() -> str:
+    """Companion conntrack-mark table (S4 return-path completion). Lives
+    OUTSIDE the golden shomescale_exit table so the server-rendered
+    contract is still applied verbatim."""
+    return (
+        "#!/sbin/nft -f\n"
+        "# shomescale exit SERVE companion (S4): per-session stamp/restore\n"
+        "# of connmark %s for sessions that arrive on %s. Rule 1 marks the\n"
+        "# forward direction AND its conntrack entry; rule 2 restores the\n"
+        "# connmark onto every later packet of a marked conn — including\n"
+        "# the replies, which arrive on the WAN uplink and are therefore\n"
+        "# unreachable for any `iif %s` rule (kernel semantics, verified).\n"
+        "table inet %s {\n"
+        "  chain prerouting {\n"
+        "    type filter hook prerouting priority -100; policy accept;\n"
+        "    iifname \"%s\" ct mark set %s\n"
+        "    ct mark != 0 ct mark set ct mark\n"
+        "  }\n"
+        "}\n"
+        % (SERVE_CT_MARK, EXIT_INTERFACE, EXIT_INTERFACE, SERVE_CT_TABLE,
+           EXIT_INTERFACE, SERVE_CT_MARK)
+    )
+
+
+def _nft_table_present(run: Runner, table: str) -> bool:
+    return run(["nft", "list", "table", "inet", table]).returncode == 0
+
+
+def antispoof_drop_counter(run: Runner) -> Optional[int]:
+    """Packets dropped by the contract's antispoof rule (None when the
+    rule is not applied)."""
+    out = run(["nft", "-a", "list", "chain", "inet", NFT_TABLE,
+               "forward"]).stdout or ""
+    m = re.search(r"counter packets (\d+)", out)
+    return int(m.group(1)) if m else None
+
+
+def serve_egress_rule_counter(run: Runner) -> Optional[int]:
+    """Packets hit by the contract's masquerade rule (NAT attribution)."""
+    out = run(["nft", "-a", "list", "chain", "inet", NFT_TABLE,
+               "nat"]).stdout or ""
+    m = re.search(r"masquerade.*?counter packets (\d+)", out)
+    if m:
+        return int(m.group(1))
+    m = re.search(r"counter packets (\d+)", out)
+    return int(m.group(1)) if m else None
+
+
+def _syncconf_text(conf: str) -> str:
+    """`wg syncconf` parses the ``wg showconf`` format — wg-quick-only
+    keys (Address, Table, Pre/PostUp/Down, SaveConfig) are NOT valid
+    there ('Line unrecognized: Address=...', verified on the real wg
+    tool). MTU is rejected there too ('Line unrecognized: MTU=1420',
+    also verified) — and harmlessly so: wg-quick applied the MTU when it
+    created the link, syncconf only syncs keys/peers. Keep only
+    kernel-level config."""
+    quick_only = ("address", "table", "mtu", "preup", "predown", "postup",
+                  "postdown", "saveconfig")
+    out = []
+    for line in conf.splitlines():
+        key = line.split("=", 1)[0].strip().lower() if "=" in line else ""
+        if key in quick_only:
+            continue
+        out.append(line)
+    return "\n".join(out) + "\n"
+
+
+def enable_exit_serving(*, privkey: str, exit_ip: str,
+                        client_peers: Sequence[Dict[str, str]],
+                        dataplane: Dict[str, Any],
+                        listen_port: int = SERVE_DEFAULT_PORT,
+                        conf_dir: str = DEFAULT_CONF_DIR,
+                        run: Runner = default_runner,
+                        nft_path: str = "/run/shomescale-exit-serve.nft",
+                        ct_nft_path: str = "/run/shomescale-exit-serve-ct.nft",
+                        rt_tables_path: str = RT_TABLES_PATH,
+                        mtu: int = 1420) -> Dict[str, Any]:
+    """Apply the server-rendered contract on THIS node as the SERVING exit.
+
+    Idempotent: a re-apply on a contract change rewrites the conf, syncs
+    wg peers live (``wg syncconf``), re-places every route/rule (replace,
+    not add) and re-loads the golden nft script (whose table/chain
+    definitions are themselves atomic replaces). Re-apply on a CHANGED
+    listen port is refused (the port is wg-quick-up state; teardown then
+    enable is the honest path).
+
+    Failure at any verification step rolls back through the full
+    teardown — a serving node never half-serves. Returns
+    {ok, refused?, failures, egress, listen_port, clients, sysctl_backup}.
+    """
+    if (apparmor_confines_wg_quick()
+            and os.path.realpath(conf_dir) != _ETC_WIREGUARD
+            and not os.path.realpath(conf_dir).startswith(
+                _ETC_WIREGUARD + os.sep)):
+        return {"ok": False, "refused": True,
+                "failures": ["this host confines wg-quick with an AppArmor "
+                             "profile (enforce mode): the serve conf must "
+                             "live under %s" % _ETC_WIREGUARD]}
+    peers = [{"pubkey": str(p["pubkey"]), "client_ip": str(p["client_ip"])}
+             for p in client_peers]
+    try:
+        conf = render_serve_wg_conf(privkey, exit_ip, peers,
+                                    listen_port=int(listen_port), mtu=mtu)
+    except ValueError as exc:
+        return {"ok": False, "refused": True, "failures": [str(exc)]}
+
+    conf_path = os.path.join(conf_dir, EXIT_CONF_NAME)
+    live_port = _serve_listen_port(run)
+    if _iface_up(run) and live_port is not None \
+            and live_port != int(listen_port):
+        return {"ok": False, "refused": True,
+                "failures": ["%s is already up on port %d but %d was "
+                             "requested — run serve disable first (a live "
+                             "listen-port change is a teardown, not a "
+                             "re-apply)"
+                             % (EXIT_INTERFACE, live_port, listen_port)]}
+
+    # Remember the sysctls the contract will change, so teardown restores
+    # THIS node's prior values instead of guessing.
+    sysctl_backup: Dict[str, Optional[str]] = {}
+    for key in (dataplane.get("sysctls") or {}):
+        key = str(key)
+        if ".conf.%s." % EXIT_INTERFACE in key:  # per-interface: dies
+            continue                            # with wg-exit0; GLOBAL
+                                                # conf.all.* keys do NOT
+                                                # match this and are
+                                                # backed up + restored
+        probe = run(["sysctl", "-e", "-n", key])
+        v = (probe.stdout or "").strip()
+        sysctl_backup[key] = v if v else None
+
+    ensure_table_alias(rt_tables_path)
+    path = write_exit_conf(conf, conf_dir=conf_dir, name=EXIT_CONF_NAME)
+
+    failures: List[str] = []
+    if _iface_up(run):
+        # re-apply rides a syncconf-format COPY of the conf (see
+        # _syncconf_text); the wg-quick conf on disk stays the teardown
+        # handle and keeps its Address/Table keys.
+        sync_path = path + ".sync"
+        with open(sync_path, "w") as f:
+            f.write(_syncconf_text(conf))
+        sync = run(["wg", "syncconf", EXIT_INTERFACE, sync_path])
+        try:
+            os.unlink(sync_path)
+        except OSError:
+            pass
+        if sync.returncode != 0:
+            failures.append("wg syncconf failed: %s"
+                            % ((sync.stderr or sync.stdout or "").strip()))
+    else:
+        up = run(["wg-quick", "up", path])
+        if up.returncode != 0:
+            return {"ok": False, "refused": False,
+                    "failures": ["wg-quick up failed: %s"
+                                 % (up.stderr or up.stdout or "").strip()],
+                    "sysctl_backup": sysctl_backup}
+
+    # dedicated table selection (see the section comment for WHY both)
+    _replace_rule(run, SERVE_RULE_IIF_PREF,
+                  ["iif", EXIT_INTERFACE, "lookup", str(SERVE_RT_TABLE)])
+    _replace_rule(run, SERVE_RULE_MARK_PREF,
+                  ["fwmark", "%s/%s" % (SERVE_CT_MARK, SERVE_CT_MARK),
+                   "lookup", str(SERVE_RT_TABLE)])
+
+    # per-client /32 host routes -> table exit (100); NEVER the main table
+    for p in peers:
+        _ensure_table_route(run, "%s/32" % p["client_ip"], EXIT_INTERFACE)
+
+    # companion connmark table, then the GOLDEN contract VERBATIM
+    with open(ct_nft_path, "w") as f:
+        f.write(_serve_ct_script())
+    ct = run(["nft", "-f", ct_nft_path])
+    if ct.returncode != 0:
+        failures.append("nft -f %s: %s"
+                        % (ct_nft_path, (ct.stderr or "").strip()))
+    try:
+        applied = apply_exit_dataplane(dataplane, run=run, nft_path=nft_path)
+    except (ValueError, OSError) as exc:
+        # unresolvable egress placeholder / unwritable script home: same
+        # fail-closed rollback path as any other verification failure
+        applied = {"failures": ["apply_exit_dataplane: %s" % exc]}
+    failures += applied.get("failures") or []
+
+    # verification (fail-closed: anything wrong => full rollback)
+    if not _iface_up(run):
+        failures.append("%s not up after apply" % EXIT_INTERFACE)
+    # the kernel prints host routes WITHOUT the /32 (dst
+    # '100.64.71.10'), so compare the bare address, not the rendered cidr
+    table_dsts = {str(r.get("dst") or "").split("/")[0]
+                  for r in _table_routes(run, SERVE_RT_TABLE)}
+    for p in peers:
+        if p["client_ip"] not in table_dsts:
+            failures.append("table %d missing route for %s"
+                            % (SERVE_RT_TABLE, p["client_ip"]))
+    if not _serve_rule_present(run, SERVE_RULE_IIF_PREF,
+                               "iif %s" % EXIT_INTERFACE):
+        failures.append("ip rule pref %d (iif %s lookup %d) missing"
+                        % (SERVE_RULE_IIF_PREF, EXIT_INTERFACE,
+                           SERVE_RT_TABLE))
+    if not _serve_rule_present(run, SERVE_RULE_MARK_PREF, "fwmark"):
+        failures.append("ip rule pref %d (fwmark return path) missing"
+                        % SERVE_RULE_MARK_PREF)
+    if not _nft_table_present(run, SERVE_CT_TABLE):
+        failures.append("companion nft table inet %s missing"
+                        % SERVE_CT_TABLE)
+    if not _nft_table_present(run, NFT_TABLE):
+        failures.append("contract nft table inet %s missing" % NFT_TABLE)
+
+    if failures:
+        logger.error("exit serve apply failed: %s — rolling back", failures)
+        tear = disable_exit_serving(run=run, conf_path=conf_path,
+                                    sysctl_backup=sysctl_backup)
+        return {"ok": False, "refused": False, "failures": failures,
+                "rolled_back": bool(tear.get("ok")),
+                "sysctl_backup": None}
+
+    return {"ok": True, "refused": False, "failures": [],
+            "conf_path": path, "egress": applied.get("egress"),
+            "listen_port": int(listen_port),
+            "clients": [p["client_ip"] for p in peers],
+            "route_table": SERVE_RT_TABLE, "sysctl_backup": sysctl_backup}
+
+
+def _serve_listen_port(run: Runner) -> Optional[int]:
+    out = run(["wg", "show", EXIT_INTERFACE]).stdout or ""
+    m = re.search(r"listening port:\s*(\d+)", out)
+    return int(m.group(1)) if m else None
+
+
+def disable_exit_serving(*, run: Runner = default_runner,
+                         conf_path: str = os.path.join(
+                             DEFAULT_CONF_DIR, EXIT_CONF_NAME),
+                         sysctl_backup: Optional[Dict[str, Optional[str]]]
+                         = None) -> Dict[str, Any]:
+    """Remove EVERYTHING the serving applier owns — fail-closed, no
+    reliance on any persisted state, safe to run repeatedly and after a
+    crash. The main table is never touched (nothing to undo there — it
+    was never changed). Per-interface sysctls die with wg-exit0; global
+    sysctls are restored from `sysctl_backup` when supplied."""
+    removed: Dict[str, Any] = {"interface": False, "routes": 0, "rules": 0,
+                               "nft_tables": [], "sysctls": 0}
+    problems: List[str] = []
+
+    if os.path.exists(conf_path):
+        run(["wg-quick", "down", conf_path])
+    if _iface_up(run):
+        # conf gone or wg-quick failed: the kernel-level delete is the
+        # fail-closed path (device-bound routes die with it)
+        d = run(["ip", "link", "del", EXIT_INTERFACE])
+        if d.returncode != 0 and _iface_up(run):
+            problems.append("could not remove %s: %s"
+                            % (EXIT_INTERFACE, (d.stderr or "").strip()))
+        else:
+            removed["interface"] = True
+
+    for pref in (SERVE_RULE_IIF_PREF, SERVE_RULE_MARK_PREF):
+        before = len(_rule_lines(run))
+        _drop_rule_pref(run, pref)
+        after = len(_rule_lines(run))
+        removed["rules"] += max(0, before - after)
+
+    for r in _table_routes(run, SERVE_RT_TABLE):
+        if r.get("dev") == EXIT_INTERFACE and r.get("dst"):
+            run(["ip", "route", "del", str(r["dst"]), "table",
+                 str(SERVE_RT_TABLE)])
+            removed["routes"] += 1
+    left = [r for r in _table_routes(run, SERVE_RT_TABLE)
+            if r.get("dev") == EXIT_INTERFACE]
+    if left:
+        problems.append("table %d still holds %d %s route(s)"
+                        % (SERVE_RT_TABLE, len(left), EXIT_INTERFACE))
+
+    for table in (NFT_TABLE, SERVE_CT_TABLE):
+        if _nft_table_present(run, table):
+            d = run(["nft", "delete", "table", "inet", table])
+            if d.returncode == 0 or not _nft_table_present(run, table):
+                removed["nft_tables"].append(table)
+            else:
+                problems.append("nft delete table inet %s failed: %s"
+                                % (table, (d.stderr or "").strip()))
+
+    for key, value in (sysctl_backup or {}).items():
+        if value is None:
+            continue
+        if run(["sysctl", "-qw", "%s=%s" % (key, value)]).returncode == 0:
+            removed["sysctls"] += 1
+        else:
+            problems.append("sysctl restore failed for %s" % key)
+
+    return {"ok": not problems, "removed": removed, "problems": problems}
+
+
+def serve_status(*, run: Runner = default_runner,
+                 conf_path: str = os.path.join(DEFAULT_CONF_DIR,
+                                               EXIT_CONF_NAME)
+                 ) -> Dict[str, Any]:
+    """Local serving state (no control-plane round-trip): what is ACTUALLY
+    installed right now."""
+    up = _iface_up(run)
+    routes = _table_routes(run, SERVE_RT_TABLE)
+    st = {
+        "interface_up": up,
+        "listen_port": _serve_listen_port(run) if up else None,
+        "route_table": SERVE_RT_TABLE,
+        "table_routes": [str(r.get("dst") or "").split("/")[0]
+                         for r in routes
+                         if r.get("dev") == EXIT_INTERFACE],
+        "rule_iif": _serve_rule_present(run, SERVE_RULE_IIF_PREF,
+                                        "iif %s" % EXIT_INTERFACE),
+        "rule_fwmark": _serve_rule_present(run, SERVE_RULE_MARK_PREF,
+                                           "fwmark"),
+        "nft_contract_table": _nft_table_present(run, NFT_TABLE),
+        "nft_companion_table": _nft_table_present(run, SERVE_CT_TABLE),
+        "antispoof_drop_packets": (antispoof_drop_counter(run)
+                                   if _nft_table_present(run, NFT_TABLE)
+                                   else None),
+        "conf_path": conf_path,
+    }
+    st["serving_locally"] = bool(up and st["rule_iif"]
+                                 and st["nft_contract_table"])
+    return st
+
+
+def serving_active(run: Runner = default_runner) -> bool:
+    """True when THIS node currently has the exit serving dataplane.
+    Best-effort by design: a host missing the tooling is not serving."""
+    try:
+        return bool(serve_status(run=run)["serving_locally"])
+    except OSError:
+        return False
+
+
+# --------------------------------------------------------------------------
 # config.json state (design §4.3.7 state model)
 # --------------------------------------------------------------------------
 
@@ -1107,6 +1613,33 @@ def load_exit_state(config: Optional[Dict[str, Any]]) -> Dict[str, Any]:
         "route_ipv6": bool(block.get("route_ipv6", False)),
         "dns_through_exit": bool(block.get("dns_through_exit", False)),
         "armed_revert": block.get("armed_revert"),
+    }
+
+
+def update_serve_config(config: Dict[str, Any],
+                        state: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """Pure config.json edit for the SERVING state (S4). state=None
+    CLEARS (same present-falsy contract as update_exit_config). Also
+    carries the exit-node ADVERTISEMENT flag: serve-enable sets it (the
+    daemon hello turns it into the server-side request the admin
+    approves), serve-disable withdraws it."""
+    out = dict(config)
+    out["advertise_exit"] = bool(state)
+    out["exit_serving"] = state
+    return out
+
+
+def load_serve_state(config: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """Restore the serving state from config.json (round-trips every
+    field the serve enable persists)."""
+    block = (config or {}).get("exit_serving") or {}
+    return {
+        "enabled": bool(block.get("enabled")),
+        "listen_port": block.get("listen_port"),
+        "applied_at": block.get("applied_at"),
+        "contract_sha256": block.get("contract_sha256"),
+        "clients": list(block.get("clients") or []),
+        "sysctl_backup": dict(block.get("sysctl_backup") or {}),
     }
 
 
