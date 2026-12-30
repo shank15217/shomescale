@@ -40,12 +40,15 @@ class FakeNet:
     """Tiny deterministic stand-in for iproute2 + nft + wg-quick."""
 
     def __init__(self, gw="192.168.1.1", dev="eth0", control_open=True,
-                 has_default=True, bypass_broken=False):
+                 has_default=True, bypass_broken=False,
+                 has_v6_default=False, systemd_ok=True):
         self.gw = gw
         self.dev = dev
         self.has_default = has_default
         self.control_open = control_open
         self.bypass_broken = bypass_broken   # route get always exits tunnel
+        self.has_v6_default = has_v6_default  # dual-stack client (S3-D)
+        self.systemd_ok = systemd_ok          # host has systemd-run (§7.2)
         self.rules = [{"priority": 0, "dst": None, "table": "local"},
                       {"priority": 32766, "dst": None, "table": "main"}]
         self.routes = []          # main-table extra routes: {dst, via, dev}
@@ -53,14 +56,22 @@ class FakeNet:
                         "net.ipv4.conf.eth0.rp_filter": 0}
         self.sysctl_order = []
         self.exit_up = False
+        self.tunnel_v6 = False    # up conf routed ::/0 (parsed at up)
         self.nft_ks_rule = False
         self.wgquick_calls = []
         self.conf_written = None
         self.conf_dir = None
+        # armed-revert (§7.2) world: one transient unit, stop-on-absent
+        # returns rc 5 like the real systemctl
+        self.timer_active = False
+        self.armed_cmd = None
+        self.systemd_calls = []
+        self.call_log = []        # every argv, in order (interleaving)
 
     # -- runner entrypoint -------------------------------------------------
     def run(self, cmd):
         argv = [str(a) for a in cmd]
+        self.call_log.append(list(argv))
         out, err, rc = "", "", 0
 
         def j(payload):
@@ -136,6 +147,7 @@ class FakeNet:
                 self.conf_written = conf
                 if "PostUp" in conf and "counter drop" in conf:
                     self.nft_ks_rule = True
+                self.tunnel_v6 = "0.0.0.0/0, ::/0" in conf
                 self.exit_up = True
             else:
                 self.exit_up = False
@@ -152,6 +164,37 @@ class FakeNet:
                 self.nft_ks_rule = True
             elif argv[1:3] == ["flush", "chain"]:
                 self.nft_ks_rule = False
+        elif argv[:2] == ["ip", "-j"] and argv[2:6] == ["-6", "route",
+                                                        "show", "default"]:
+            j([{"gateway": "fe80::1", "dev": self.dev, "table": "main"}]
+              if self.has_v6_default else [])
+        elif argv[:3] == ["ip", "-6", "route"] and argv[3:4] == ["get"]:
+            if self.exit_up and self.tunnel_v6:
+                out = "%s dev wg-exit0" % argv[4]
+            elif self.has_v6_default:
+                out = "%s via fe80::1 dev %s" % (argv[4], self.dev)
+            else:
+                out = "unreachable %s dev lo" % argv[4]
+        elif argv[:1] == ["systemd-run"] and argv[1:2] == ["--version"]:
+            out = "systemd 255"
+            rc = 0 if self.systemd_ok else 127
+        elif argv[:1] == ["systemd-run"]:
+            self.systemd_calls.append(argv)
+            if not self.systemd_ok:
+                rc = 1
+            else:
+                self.timer_active = True
+                self.armed_cmd = (argv[argv.index("--") + 1:]
+                                  if "--" in argv else list(argv[1:]))
+        elif argv[:2] == ["systemctl", "stop"]:
+            self.systemd_calls.append(argv)
+            if self.timer_active:
+                self.timer_active = False
+            else:
+                rc = 5  # real systemctl: unit not loaded
+        elif argv[:2] == ["systemctl", "is-active"]:
+            out = "active" if self.timer_active else "inactive"
+            rc = 0 if self.timer_active else 3
         else:
             raise AssertionError("FakeNet: unhandled command %r" % argv)
         return subprocess.CompletedProcess(argv, rc, out, err)
@@ -228,14 +271,28 @@ def render(**kw):
 
 class TestRender:
     def test_interface_contract(self):
-        conf = render()
+        conf = render(route_ipv6=True, client_ipv6="fd50:abcd::5")
         assert "Table = auto" in conf
-        assert "Address = 100.64.0.5/32" in conf
-        # the default-route decision lives on the SINGLE exit peer:
+        assert "Address = 100.64.0.5/32, fd50:abcd::5/128" in conf
+        # the default-route decision lives on the SINGLE exit peer; ::/0
+        # appears ONLY when route_ipv6 is explicitly opted in (S3-D):
         assert "AllowedIPs = 0.0.0.0/0, ::/0" in conf
         assert conf.count("[Peer]") == 1
         assert "Endpoint = 203.0.113.7:51820" in conf
         assert "PersistentKeepalive = 25" in conf
+
+    def test_v4_only_default_never_claims_inet6(self):
+        conf = render()
+        assert "AllowedIPs = 0.0.0.0/0\n" in conf + "\n"
+        assert "::/0" not in conf
+        assert "Address = 100.64.0.5/32" in conf
+
+    def test_route_ipv6_without_v6_address_refuses(self):
+        # a ::/0 route without a v6 address is a silent no-op — refuse
+        with pytest.raises(ValueError):
+            render(route_ipv6=True)
+        with pytest.raises(ValueError):
+            render(route_ipv6=True, client_ipv6="10.0.0.5")
 
     def test_kill_switch_postup_predown(self):
         conf = render(dns_ip="1.1.1.1")
@@ -428,17 +485,28 @@ class TestStateModel:
     def test_set_and_clear(self):
         cfg = {"name": "me", "exit_node": None}
         st = {"enabled": True, "peer_name": "exitbox", "peer_uuid": "u1",
-              "kill_switch": True, "route_ipv6": False}
+              "kill_switch": True, "route_ipv6": False,
+              "dns_through_exit": True, "armed_revert": 1798590000}
         out = client_exit.update_exit_config(cfg, st)
         assert out["exit_node"] == "exitbox" and out["exit"]["enabled"]
+        # S3-D flags round-trip through the persistence contract
+        back = client_exit.load_exit_state(out)
+        assert back["dns_through_exit"] is True
+        assert back["armed_revert"] == 1798590000
+        assert back["route_ipv6"] is False and back["kill_switch"] is True
         # S3-B contract: clear is PRESENT-FALSY, not absent
         cleared = client_exit.update_exit_config(out, None)
         assert cleared["exit_node"] is None
         assert cleared["exit"] == {"enabled": False}
+        reset = client_exit.load_exit_state(cleared)
+        assert reset["dns_through_exit"] is False
+        assert reset["armed_revert"] is None
 
     def test_load_defaults(self):
         s = client_exit.load_exit_state({})
         assert s["enabled"] is False and s["kill_switch"] is True
+        assert s["dns_through_exit"] is False and s["route_ipv6"] is False
+        assert s["armed_revert"] is None
 
 
 # ---------------------------------------------------------------------------

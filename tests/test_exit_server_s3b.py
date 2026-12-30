@@ -322,7 +322,11 @@ class TestFeatureDefaults:
         feats = client_features.load_features(None)
         assert feats["exit"] == {"enabled": False, "allow_peers": [],
                                  "kill_switch": True,
-                                 "require_ipv6_route": True}
+                                 "require_ipv6_route": True,
+                                 # S3-D safe edges: DNS stays on the
+                                 # direct bypass; every apply is armed
+                                 "dns_through_exit": False,
+                                 "armed_revert_seconds": 180}
         assert "exit=off" in client_features.effective_feature_set(feats)
 
     def test_safe_mode_forces_exit_off(self, tmp_path):

@@ -32,10 +32,31 @@ Implements the S3 design (§4.3, §6.2, §6.4, §6.5) on the CLIENT side:
   the sysctl block in the rendered order and loads the nft script as-is
   (single table ``inet shomescale_exit``, idempotent).
 
-Out of scope for S3-C (S3-D owns them): DNS-through-exit policy, the IPv6
-leak decision (``exit.route_ipv6`` / ``require_ipv6_route`` enforcement),
-and the armed-revert timer wrapper (design §7.2). IPv6 is not enforced
-yet; the peer still advertises ``::/0`` per the card contract.
+S3-D policy + safety layer (this module, same runners):
+
+* **IPv6 is refuse-or-route, never half-tunnelled** (design §4.3.6, T13).
+  With ``route_ipv6=True`` the peer advertises ``::/0`` as well (and a v6
+  tunnel address must be supplied, else the enable REFUSES — a v6 default
+  route without an address is a silent no-op). With ``route_ipv6=False``
+  and the policy ``require_ipv6_route=True`` (features default), a client
+  that HAS an IPv6 default route is REFUSED before anything changes; a
+  v4-only client is allowed and gets an nft v6 OUTPUT guard so an RA
+  appearing mid-session cannot leak.
+* **DNS default is unchanged**: dnsmasq keeps serving ``.shomescale`` and
+  the directory/upstream DNS stays reachable through the pref-101 bypass.
+  ``dns_through_exit=True`` is an explicit opt-in (disclosed as "the exit
+  node now sees your queries"): no DNS bypass is installed and the DNS IP
+  loses its kill-switch exemption, so DNS can only go through the tunnel
+  or be dropped — never leak direct.
+* **Armed revert (design §7.2)** wraps every apply: before any dataplane
+  change a transient ``systemd-run --unit=shomescale-exit-revert
+  --on-active=180`` timer is armed whose payload reverts exactly what an
+  enable installs (``wg-quick down`` + bypass removal, idempotent). Only
+  after every post-up verification passes is the timer disarmed. A
+  rollback that fails leaves the timer ARMED so the revert fires by
+  itself; a host without ``systemd-run`` REFUSES to apply at all.
+  The module doubles as the timer's executable payload
+  (``python client_exit.py revert --conf ... --server-ip ...``).
 
 All privileged IO flows through an injectable ``run`` runner
 (``Sequence[str] -> CompletedProcess``, no shell), so the netns L2 tests
@@ -71,6 +92,10 @@ NFT_CHAIN = "ks"
 
 DEFAULT_CONF_DIR = "/etc/wireguard"
 EXIT_CONF_NAME = "wg-exit0.conf"
+
+# Armed-revert (§7.2): transient systemd unit guarding every apply.
+REVERT_UNIT = "shomescale-exit-revert"
+ARMED_REVERT_DEFAULT_S = 180
 
 # Placeholder the S3-B render leaves in the dataplane contract.
 EGRESS_AUTO = "auto:default-route"
@@ -130,6 +155,25 @@ def detect_default_gateway(run: Runner) -> Optional[Tuple[str, str]]:
         gw, dev = ent.get("gateway"), ent.get("dev")
         if dev:
             return (gw or "", str(dev))
+    return None
+
+
+def detect_ipv6_egress(run: Runner) -> Optional[Tuple[str, str]]:
+    """``(gateway, dev)`` of a MAIN-TABLE IPv6 default route outside the
+    tunnel, or None when the client is effectively v4-only.
+
+    This is the dual-stack leak test (T13): a v6 default route that does
+    NOT use ``wg-exit0`` means routing only v4 into the exit leaves v6
+    traffic escaping direct — a half-tunnel, never a partial feature.
+    Detection runs BEFORE wg-quick's tables exist; ``wg-exit0`` defaults
+    are ignored so a re-apply on an already-enabled client still sees the
+    physical v6 path.
+    """
+    for ent in _ip_json(run, "-6", "route", "show", "default",
+                        "table", "main"):
+        dev = str(ent.get("dev") or "")
+        if dev and dev != EXIT_INTERFACE:
+            return (str(ent.get("gateway") or ""), dev)
     return None
 
 
@@ -361,14 +405,26 @@ def render_exit_wg_conf(privkey: str, client_ip: str, peer_pubkey: str,
                         dns_ip: Optional[str] = None,
                         kill_switch: bool = True,
                         mtu: int = 1420,
-                        listen_port: Optional[int] = None) -> str:
+                        listen_port: Optional[int] = None,
+                        route_ipv6: bool = False,
+                        client_ipv6: Optional[str] = None,
+                        ipv6_guard: bool = False) -> str:
     """Render the wg-quick config for ``wg-exit0``.
 
     Hardening mirrors :func:`client_wireguard.generate_conf`: any Interface
     field that is not in the safe charset aborts generation; the peer
     endpoint must be a canonical ``IPv4:port``. The single peer owns
-    ``0.0.0.0/0, ::/0`` — the default-route decision lives here on the
-    client, never on wg0.
+    ``0.0.0.0/0`` — and ``::/0`` only when ``route_ipv6`` (S3-D: v6 is
+    refuse-or-route, the AllowedIPs line states the policy, it never
+    silently half-tunnels). ``client_ipv6`` is required by the caller
+    whenever ``route_ipv6`` is set — without a v6 address wg-quick would
+    install NO v6 default and the promise would be a silent no-op.
+
+    ``ipv6_guard`` (set when v6 must NOT egress direct while the exit is
+    active) adds an nft rule dropping every IPv6 OUTPUT packet that does
+    not leave via the tunnel — the design's "disable v6 on the uplink
+    while the exit is active", realised in the fail-closed hook so an RA
+    appearing mid-session cannot leak. Flushed with the chain in PreDown.
     """
     for label, value in (("PrivateKey", privkey), ("Address", client_ip),
                          ("PublicKey", peer_pubkey)):
@@ -380,6 +436,24 @@ def render_exit_wg_conf(privkey: str, client_ip: str, peer_pubkey: str,
     if canon is None:
         raise ValueError("refusing to render wg-exit0.conf: endpoint %r is "
                          "not a canonical IPv4:port" % peer_endpoint)
+    addresses = ["%s/32" % client_ip]
+    if route_ipv6:
+        if not client_ipv6:
+            raise ValueError("refusing to render route_ipv6 exit: no "
+                             "client_ipv6 tunnel address (a ::/0 route "
+                             "without a v6 address is a silent no-op)")
+        try:
+            v6 = ipaddress.ip_network(client_ipv6 if "/" in client_ipv6
+                                      else "%s/128" % client_ipv6,
+                                      strict=False)
+        except ValueError:
+            raise ValueError("refusing to render wg-exit0.conf: unsafe "
+                             "client_ipv6 %r" % client_ipv6) from None
+        if v6.version != 6:
+            raise ValueError("refusing to render wg-exit0.conf: client_ipv6 "
+                             "%r is not IPv6" % client_ipv6)
+        addresses.append(str(v6))
+
 
     exempt: List[str] = []
     for cidr in lan_cidrs:
@@ -396,7 +470,7 @@ def render_exit_wg_conf(privkey: str, client_ip: str, peer_pubkey: str,
 
     lines = [
         "[Interface]",
-        "Address = %s/32" % client_ip,
+        "Address = %s" % ", ".join(addresses),
         "PrivateKey = %s" % privkey,
         "Table = auto",
         "MTU = %d" % int(mtu),
@@ -425,15 +499,24 @@ def render_exit_wg_conf(privkey: str, client_ip: str, peer_pubkey: str,
             % (EXIT_INTERFACE, NFT_TABLE,
                NFT_TABLE, NFT_CHAIN, NFT_TABLE, NFT_CHAIN, EXIT_INTERFACE,
                NFT_TABLE, NFT_CHAIN, EXIT_INTERFACE, ", ".join(exempt)))
+        if ipv6_guard:
+            # IPv6 has no exemptions: while the exit is active, v6 egress
+            # is either the tunnel or nothing (design §4.3.6 alternative,
+            # applied because we REFUSE instead of half-tunnelling). The
+            # rule is family-qualified so the v4 rule above is untouched.
+            post += (" && nft add rule inet %s %s meta nfproto ipv6 "
+                     'oifname != "%s" fib daddr type != local counter drop'
+                     % (NFT_TABLE, NFT_CHAIN, EXIT_INTERFACE))
         lines.append("PostUp = " + post)
         lines.append("PreDown = nft flush chain inet %s %s"
                      % (NFT_TABLE, NFT_CHAIN))
 
+    allowed = "0.0.0.0/0, ::/0" if route_ipv6 else "0.0.0.0/0"
     lines += [
         "",
         "[Peer]",
         "PublicKey = %s" % peer_pubkey,
-        "AllowedIPs = 0.0.0.0/0, ::/0",
+        "AllowedIPs = %s" % allowed,
         "Endpoint = %s" % canon,
         "PersistentKeepalive = 25",
         "",
@@ -517,6 +600,78 @@ def resolve_exit_target(peers: Sequence[Dict[str, Any]],
 
 
 # --------------------------------------------------------------------------
+# Armed revert (design §7.2): every apply runs under a countdown that
+# restores the previous state WITHOUT a human if we never disarm
+# --------------------------------------------------------------------------
+
+def systemd_available(run: Runner) -> bool:
+    """True when this host has systemd-run (the §7.2 timer mechanism)."""
+    return run(["systemd-run", "--version"]).returncode == 0
+
+
+def revert_argv(*, conf_path: str, server_ip: Optional[str] = None,
+                dns_ip: Optional[str] = None,
+                netns: Optional[str] = None,
+                python: Optional[str] = None) -> List[str]:
+    """The revert payload executed when the armed timer fires.
+
+    Runs THIS module as a script (``revert`` subcommand) so the timer's
+    command line is a plain, review-visible argv — no shell, no import
+    path tricks. ``netns`` wraps it in ``ip netns exec`` for harnesses
+    that keep the dataplane in a namespace the systemd service would not
+    otherwise see.
+    """
+    argv = [python or sys.executable, os.path.abspath(__file__),
+            "revert", "--conf", conf_path]
+    if server_ip:
+        argv += ["--server-ip", server_ip]
+    if dns_ip:
+        argv += ["--dns-ip", dns_ip]
+    if netns:
+        argv = ["ip", "netns", "exec", netns] + argv
+    return argv
+
+
+def arm_revert_timer(run: Runner, cmd: Sequence[str], *,
+                     on_active_s: int = ARMED_REVERT_DEFAULT_S,
+                     unit: str = REVERT_UNIT) -> Dict[str, Any]:
+    """Arm a one-shot systemd timer: ``cmd`` fires in ``on_active_s``.
+
+    Any stale unit is stopped first (systemd-run refuses to reuse an
+    existing unit name). Returns the epoch at which the revert becomes
+    due — persisted in the exit state so a later ``status`` can show an
+    apply that was never disarmed.
+    """
+    run(["systemctl", "stop", "%s.timer" % unit])
+    # --accuracy-usec: systemd coalesces timers to a 1min grid BY DEFAULT
+    # (AccuracySec=1min) — a 180s no-lockout watchdog must actually fire
+    # AT 180s, not up to a minute later (proven by the S3-D netns harness
+    # where a 6s timer fired at +22s on default accuracy).
+    proc = run(["systemd-run", "--quiet", "--unit", unit,
+                "--on-active=%d" % int(on_active_s),
+                "--timer-property=AccuracySec=1s", "--collect",
+                "--", *[str(c) for c in cmd]])
+    if proc.returncode != 0:
+        return {"ok": False, "unit": unit,
+                "error": (proc.stderr or proc.stdout or "").strip()}
+    return {"ok": True, "unit": unit,
+            "due_epoch": int(time.time()) + int(on_active_s)}
+
+
+def disarm_revert_timer(run: Runner, unit: str = REVERT_UNIT) -> bool:
+    """Cancel the countdown (apply verified good). Idempotent: a unit
+    that already fired or never existed makes no difference."""
+    a = run(["systemctl", "stop", "%s.timer" % unit])
+    run(["systemctl", "stop", "%s.service" % unit])
+    return a.returncode == 0
+
+
+def revert_timer_active(run: Runner, unit: str = REVERT_UNIT) -> bool:
+    proc = run(["systemctl", "is-active", "%s.timer" % unit])
+    return (proc.stdout or "").strip() == "active"
+
+
+# --------------------------------------------------------------------------
 # enable / disable / status orchestration
 # --------------------------------------------------------------------------
 
@@ -528,11 +683,31 @@ def enable_exit(*, privkey: str, client_ip: str, target: Dict[str, Any],
                 conf_dir: str = DEFAULT_CONF_DIR,
                 run: Runner = default_runner,
                 mtu: int = 1420,
-                probe_dst: str = "8.8.8.8") -> Dict[str, Any]:
+                probe_dst: str = "8.8.8.8",
+                probe_dst6: str = "2001:4860:4860::8888",
+                route_ipv6: bool = False,
+                client_ipv6: Optional[str] = None,
+                require_ipv6_route: bool = True,
+                dns_through_exit: bool = False,
+                armed_revert_s: Optional[int] = ARMED_REVERT_DEFAULT_S,
+                revert_netns: Optional[str] = None) -> Dict[str, Any]:
     """Turn the exit on. Refuses (ok=False + reasons) or rolls back.
 
     Never leaves a half-enabled state: a failed post-up verification runs
-    the full disable path before returning.
+    the full disable path before returning, and the whole apply runs
+    under the armed revert timer (§7.2) unless explicitly disabled with
+    ``armed_revert_s=0`` — a host without systemd-run is then refused
+    outright, because an unguarded apply is exactly the lockout class the
+    design forbids.
+
+    S3-D policy knobs (defaults are the safe edge):
+      * ``route_ipv6`` + ``client_ipv6``: route ``::/0`` into the exit.
+        Without them, a dual-stack client is REFUSED when the feature
+        policy ``require_ipv6_route`` (default true) is in force —
+        half-tunnelled v6 is a leak, never a partial feature. A v4-only
+        client is allowed and gets the nft v6 guard against RA surprise.
+      * ``dns_through_exit``: opt out of the DNS bypass — the exit node
+        then sees the client's DNS queries (disclosed in the result).
     """
     rp_conf = os.path.realpath(conf_dir)
     if (apparmor_confines_wg_quick()
@@ -543,38 +718,105 @@ def enable_exit(*, privkey: str, client_ip: str, target: Dict[str, Any],
                              "profile (enforce mode): the wg-exit0 conf "
                              "must live under %s — the confined wg-quick "
                              "cannot read %s" % (_ETC_WIREGUARD, conf_dir)]}
+
+    # ---- S3-D IPv6 refuse-or-route gate (T13), BEFORE any change -------
+    v6_direct = detect_ipv6_egress(run)
+    if route_ipv6 and not client_ipv6:
+        return {"ok": False,
+                "refusals": ["route_ipv6 requires client_ipv6 (a v6 tunnel "
+                             "address): wg-quick installs no v6 default "
+                             "route without one, so the promise would be a "
+                             "silent no-op"]}
+    if v6_direct and not route_ipv6 and require_ipv6_route:
+        return {"ok": False,
+                "refusals": ["dual-stack client: IPv6 default route via %s "
+                             "would bypass the exit (half-tunnel = leak). "
+                             "Set exit.route_ipv6=true (with a v6 tunnel "
+                             "address) to route ::/0 through the exit; an "
+                             "operator may instead clear features "
+                             "exit.require_ipv6_route to accept direct v6 "
+                             "explicitly"
+                             % ("dev %s" % v6_direct[1])]}
+    if not route_ipv6 and v6_direct and not require_ipv6_route:
+        logger.warning("require_ipv6_route disabled: IPv6 keeps egressing "
+                       "direct (dev %s) while the exit is active",
+                       v6_direct[1])
+    # Fail-closed v6 guard: policy in force and v6 not tunnelled => v6
+    # egress is tunnel-or-nothing for the life of the exit (kills the
+    # RA-appears-mid-session leak too). Needs the kill-switch chain home.
+    ipv6_guard = bool(kill_switch and require_ipv6_route and not route_ipv6)
+
+    # ---- armed revert (§7.2): arm BEFORE touching the dataplane --------
+    armed_revert: Optional[int] = None
+    revert_unit: Optional[str] = None
+    guarded = bool(armed_revert_s and int(armed_revert_s) > 0)
+    conf_path = os.path.join(conf_dir, EXIT_CONF_NAME)
+    dns_local = dns_is_local(run, dns_ip) if dns_ip else False
+    bypass_dns = None if (dns_through_exit or not dns_ip or dns_local) \
+        else dns_ip
+    if guarded:
+        if not systemd_available(run):
+            return {"ok": False,
+                    "refusals": ["this host has no systemd-run: applying "
+                                 "the exit without the armed revert timer "
+                                 "(design §7.2) risks locking out the "
+                                 "control plane — refusing. (Explicit "
+                                 "unguarded apply: armed_revert_s=0.)"]}
+        payload = revert_argv(conf_path=conf_path, server_ip=server_ip,
+                              dns_ip=bypass_dns, netns=revert_netns)
+        arm = arm_revert_timer(run, payload,
+                               on_active_s=int(armed_revert_s or 0))
+        if not arm["ok"]:
+            return {"ok": False,
+                    "refusals": ["cannot arm the revert timer: %s"
+                                 % arm.get("error")]}
+        armed_revert, revert_unit = int(arm["due_epoch"]), str(arm["unit"])
+
     gw = detect_default_gateway(run)
     if gw is None:
+        if guarded:
+            disarm_revert_timer(run)
         return {"ok": False, "refusals": ["no main-table default route — "
                                           "cannot compute a physical "
                                           "bypass gateway"]}
     gateway, phys = gw
     lan = list(lan_cidrs) if lan_cidrs is not None else detect_lan_cidrs(run)
 
-    plan = ensure_bypass(run, server_ip, gateway, phys, dns_ip=dns_ip)
+    plan = ensure_bypass(run, server_ip, gateway, phys, dns_ip=bypass_dns)
     refusals = preflight(run, plan, server_ip, control_port)
     if refusals:
-        remove_bypass(run, server_ip, dns_ip=None if not dns_ip or
-                      dns_is_local(run, dns_ip) else dns_ip)
+        remove_bypass(run, server_ip, dns_ip=bypass_dns)
+        if guarded:
+            disarm_revert_timer(run)
         return {"ok": False, "refusals": refusals}
 
     try:
         conf = render_exit_wg_conf(
             privkey, client_ip, target["pubkey"], target["endpoint"],
             server_ip=server_ip, lan_cidrs=lan,
-            dns_ip=None if not dns_ip or dns_is_local(run, dns_ip)
-            else dns_ip,
-            kill_switch=kill_switch, mtu=mtu)
+            dns_ip=bypass_dns,
+            kill_switch=kill_switch, mtu=mtu,
+            route_ipv6=route_ipv6,
+            client_ipv6=client_ipv6 if route_ipv6 else None,
+            ipv6_guard=ipv6_guard)
     except ValueError as exc:
         remove_bypass(run, server_ip)
+        if guarded:
+            disarm_revert_timer(run)
         return {"ok": False, "refusals": [str(exc)]}
 
     path = write_exit_conf(conf, conf_dir=conf_dir)
     up = run(["wg-quick", "up", path])
     if up.returncode != 0:
+        # Bypass (harmless) may exist and the conf is written; leave the
+        # timer ARMED — its payload is exactly this cleanup. The revert
+        # fires within the window with no human.
         return {"ok": False,
                 "refusals": ["wg-quick up failed: %s"
-                             % (up.stderr or up.stdout or "").strip()]}
+                             % (up.stderr or up.stdout or "").strip()],
+                "armed_revert": armed_revert,
+                "cleanup": ("armed revert will clean up by epoch %d"
+                            % armed_revert) if armed_revert else None}
 
     # enable owns the documented sysctls too (PostUp set them, but the
     # return value must REPORT them and they must hold even if a conf
@@ -607,17 +849,77 @@ def enable_exit(*, privkey: str, client_ip: str, target: Dict[str, Any],
                      NFT_CHAIN])
         if "drop" not in (chain.stdout or ""):
             problems.append("kill-switch chain missing its drop rule")
+    # 5. S3-D: the IPv6 promise kept in BOTH directions
+    got6 = run(["ip", "-6", "route", "get", probe_dst6])
+    out6 = got6.stdout or ""
+    if route_ipv6:
+        if ("dev %s" % EXIT_INTERFACE) not in out6:
+            problems.append("route_ipv6 set but %s does not resolve via %s "
+                            "(got: %r)" % (probe_dst6, EXIT_INTERFACE,
+                                           out6.strip()))
+    elif ipv6_guard and ("dev %s " % phys) in out6:
+        problems.append("IPv6 to %s resolves direct via %s while the exit "
+                        "is active (v6 guard ineffective?)"
+                        % (probe_dst6, phys))
+    # 6. S3-D: the safety net must still be armed at verification time —
+    # a vanished timer means we are applying unguarded (§7.2 forbids)
+    if guarded and not revert_timer_active(run):
+        problems.append("armed revert timer %s is not active — refusing "
+                        "to keep an unguarded apply" % REVERT_UNIT)
 
     if problems:
         logger.error("exit enable verification failed: %s — rolling back",
                      problems)
-        disable_exit(conf_path=path, server_ip=server_ip, dns_ip=dns_ip,
-                     run=run)
-        return {"ok": False, "refusals": problems, "rolled_back": True}
+        res = disable_exit(conf_path=path, server_ip=server_ip,
+                           dns_ip=bypass_dns, run=run)
+        rolled_back = bool(res["ok"])
+        # A FAILED rollback leaves the timer ARMED on purpose: the armed
+        # payload is idempotent and is then the only cleanup — exactly
+        # the §7.2 contract. (A disarm that fails after a good rollback
+        # is harmless: the fired payload finds everything already down.)
+        disarmed = not guarded
+        if rolled_back and guarded:
+            disarmed = disarm_revert_timer(run)
+        out = {"ok": False, "refusals": problems,
+               "rolled_back": rolled_back,
+               "armed_revert": None if disarmed else armed_revert}
+        if guarded and not disarmed:
+            out["armed_revert_note"] = (
+                "armed revert still fires by epoch %d%s"
+                % (int(armed_revert or 0),
+                  "" if rolled_back else
+                  " — the rollback also failed, so the countdown is the "
+                  "only cleanup"))
+        return out
 
+    # verified good — ONLY now cancel the countdown
+    if guarded and not disarm_revert_timer(run):
+        disable_exit(conf_path=path, server_ip=server_ip,
+                     dns_ip=bypass_dns, run=run)
+        disarm_revert_timer(run)
+        return {"ok": False,
+                "refusals": ["could not disarm the revert timer — a "
+                             "verified exit would still be torn down by "
+                             "the countdown; rolled back"],
+                "rolled_back": True}
+
+    disclosures = []
+    if dns_through_exit:
+        disclosures.append("the exit node now sees your DNS queries "
+                           "(exit.dns_through_exit=true)")
+    if not route_ipv6:
+        disclosures.append("IPv6 is not routed through the exit (%s)"
+                           % ("dropped while active (v6 guard)"
+                              if ipv6_guard else
+                              "operator waived require_ipv6_route"))
     return {"ok": True, "refusals": [], "conf_path": path,
             "gateway": gateway, "phys_if": phys, "lan_cidrs": lan,
-            "kill_switch": kill_switch}
+            "kill_switch": kill_switch,
+            "route_ipv6": bool(route_ipv6),
+            "dns_through_exit": bool(dns_through_exit),
+            "ipv6_guard": ipv6_guard,
+            "armed_revert": armed_revert, "revert_unit": revert_unit,
+            "disclosures": disclosures}
 
 
 def disable_exit(*, conf_path: str = os.path.join(DEFAULT_CONF_DIR,
@@ -674,6 +976,7 @@ def exit_status(*, conf_path: str = os.path.join(DEFAULT_CONF_DIR,
         "control_via_exit": EXIT_INTERFACE in route_get,
         "rp_filter": read_rp_filter(run),
         "conf_exists": os.path.exists(conf_path),
+        "revert_timer_active": revert_timer_active(run),
     }
 
 
@@ -738,6 +1041,12 @@ def update_exit_config(config: Dict[str, Any],
 
 
 def load_exit_state(config: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """Restore the exit mode + config flags from config.json (§4.3.7).
+
+    The returned dict is the persistence contract shared by the CLI
+    status, the enable defaults (re-apply without repeating every flag)
+    and the tests: enable/update must round-trip every field.
+    """
     block = (config or {}).get("exit") or {}
     return {
         "enabled": bool(block.get("enabled")),
@@ -745,4 +1054,41 @@ def load_exit_state(config: Optional[Dict[str, Any]]) -> Dict[str, Any]:
         "peer_name": block.get("peer_name"),
         "kill_switch": bool(block.get("kill_switch", True)),
         "route_ipv6": bool(block.get("route_ipv6", False)),
+        "dns_through_exit": bool(block.get("dns_through_exit", False)),
+        "armed_revert": block.get("armed_revert"),
     }
+
+
+# --------------------------------------------------------------------------
+# timer payload entry point: `python client_exit.py revert --conf ... `
+# (this exact argv is what the armed systemd timer executes; it must be
+# idempotent and must never exit non-zero — a failing revert inside the
+# safety net would defeat the whole point)
+# --------------------------------------------------------------------------
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    import argparse
+    p = argparse.ArgumentParser(
+        prog="client_exit",
+        description="shomescale exit client dataplane helper "
+                    "(armed-revert payload)")
+    sub = p.add_subparsers(dest="command", required=True)
+    r = sub.add_parser("revert", help="wg-quick down + bypass removal "
+                                      "(idempotent, always exit 0)")
+    r.add_argument("--conf", default=os.path.join(DEFAULT_CONF_DIR,
+                                                  EXIT_CONF_NAME))
+    r.add_argument("--server-ip", default=None)
+    r.add_argument("--dns-ip", default=None)
+    args = p.parse_args(argv)
+    try:
+        res = disable_exit(conf_path=args.conf, server_ip=args.server_ip,
+                           dns_ip=args.dns_ip)
+        logger.info("armed revert ran: %s", res)
+    except Exception as exc:  # noqa: BLE001 — timer payload, never raise
+        logger.error("armed revert hit an error (continuing): %s", exc)
+    return 0
+
+
+if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO)
+    raise SystemExit(main())

@@ -1388,7 +1388,11 @@ def cmd_exit(args, paths):
             print(f"exit enabled:    {out['enabled']} "
                   f"(peer: {out.get('peer_name') or out.get('peer_uuid') or '-'}, "
                   f"kill switch: {out['kill_switch']}, "
-                  f"route_ipv6: {out['route_ipv6']})")
+                  f"route_ipv6: {out['route_ipv6']}, "
+                  f"dns_through_exit: {out['dns_through_exit']})")
+            if out.get("armed_revert"):
+                print(f"armed revert:    due epoch {out['armed_revert']} "
+                      f"(timer active: {out.get('revert_timer_active')})")
             print(f"interface up:    {out['interface_up']} "
                   f"(fwmark {out['fwmark'] or '-'})")
             print(f"kill switch:     "
@@ -1462,18 +1466,39 @@ def cmd_exit(args, paths):
         _fail(err)
 
     dns_ip = args.dns_ip or _exit_detect_dns_ip()
+    persisted = client_exit.load_exit_state(config)
+    route_ipv6 = bool(args.route_ipv6 or persisted["route_ipv6"])
+    client_ipv6 = args.client_ipv6 or config.get("internal_ip6") or None
+    dns_through_exit = bool(args.dns_through_exit
+                            or exit_feats.get("dns_through_exit", False))
+    require_ipv6_route = bool(exit_feats.get("require_ipv6_route", True))
+    armed_s = (args.armed_revert_seconds
+               if args.armed_revert_seconds is not None
+               else int(exit_feats.get("armed_revert_seconds",
+                                       client_exit.ARMED_REVERT_DEFAULT_S)))
+    if dns_through_exit:
+        print("NOTICE: --dns-through-exit — the exit node now sees your "
+              "DNS queries (that is what the opt-in buys; default keeps "
+              "DNS on the direct bypass).")
     res = client_exit.enable_exit(
         privkey=config["privkey"], client_ip=config["internal_ip"],
         target=target, server_ip=server_ip, control_port=server_port,
         dns_ip=dns_ip, lan_cidrs=list(args.lan) or None,
-        kill_switch=kill_switch, conf_dir=args.conf_dir)
+        kill_switch=kill_switch, conf_dir=args.conf_dir,
+        route_ipv6=route_ipv6, client_ipv6=client_ipv6,
+        require_ipv6_route=require_ipv6_route,
+        dns_through_exit=dns_through_exit,
+        armed_revert_s=armed_s)
     if not res["ok"]:
         for r in res["refusals"]:
             print(f"refused: {r}", file=sys.stderr)
         return 1
     state = {"enabled": True, "peer_uuid": target.get("uuid"),
              "peer_name": target.get("name"),
-             "kill_switch": kill_switch, "route_ipv6": False,
+             "kill_switch": kill_switch,
+             "route_ipv6": bool(res["route_ipv6"]),
+             "dns_through_exit": bool(res["dns_through_exit"]),
+             "armed_revert": res.get("armed_revert"),
              "applied_at": int(time.time())}
     _save_config(paths["config"],
                  client_exit.update_exit_config(config, state))
@@ -1482,9 +1507,16 @@ def cmd_exit(args, paths):
           f"exit; kill switch {'on' if kill_switch else 'OFF'}; "
           "control bypass pref %d%s"
           % (client_exit.RULE_PREF_CONTROL,
-             ("/%d" % client_exit.RULE_PREF_DNS) if dns_ip else ""))
-    print("note: armed revert (§7.2) lands with S3-D; verify reachability "
-          "before closing this session")
+             ("/%d" % client_exit.RULE_PREF_DNS)
+             if res.get("dns_through_exit") is False and dns_ip else ""))
+    for d in res.get("disclosures") or []:
+        print("note: %s" % d)
+    if res.get("armed_revert"):
+        print("armed revert: timer %s armed, would have fired at epoch "
+              "%d; disarmed after verification — the apply is safe now"
+              % (res.get("revert_unit"), res["armed_revert"]))
+    else:
+        print("WARNING: apply ran UNGUARDED (no armed revert timer)")
     return 0
 
 
@@ -1947,6 +1979,21 @@ def build_client_parser() -> argparse.ArgumentParser:
                               "auto-detect from resolv.conf)")
     p_ex_en.add_argument("--conf-dir", default="/etc/wireguard",
                          help="directory for the rendered wg-exit0.conf")
+    p_ex_en.add_argument("--route-ipv6", action="store_true",
+                         help="route ::/0 through the exit (needs a v6 "
+                              "tunnel address); without it a dual-stack "
+                              "client REFUSES to enable (no half-tunnel)")
+    p_ex_en.add_argument("--client-ipv6", default=None, metavar="ADDR",
+                         help="v6 tunnel address for --route-ipv6 "
+                              "(required with it)")
+    p_ex_en.add_argument("--dns-through-exit", action="store_true",
+                         help="opt in: send DNS through the exit — THE "
+                              "EXIT NODE THEN SEES YOUR QUERIES (default "
+                              "keeps the pref-101 DNS bypass)")
+    p_ex_en.add_argument("--armed-revert-seconds", type=int, default=None,
+                         help="armed revert countdown guarding the apply "
+                              "(default 180; 0 applies UNGUARDED — "
+                              "discouraged)")
     exit_sub.add_parser(
         "disable", help="wg-quick down wg-exit0, restore the original "
                         "default route, flush the kill switch")

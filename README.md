@@ -256,9 +256,37 @@ Key semantics:
   parses the machine-format transfer counters and the `flags` token because
   a live `wg-exit0` prints `state UNKNOWN`). Enable additionally requires
   the feature grant (`features.json: exit.enabled`), root, and interactive
-  confirmation (`--yes` to script it). Exit **DNS/IPv6 policy hardening and
-  armed-revert safety remain S3-D** — the `::/0` AllowedIPs entry is
-  rendered but no IPv6 route is managed yet.
+  confirmation (`--yes` to script it).
+* **Exit policy & safety (S3-D)** closes the two leak classes and the
+  lockout class on the client. **IPv6 is refuse-or-route, never
+  half-tunnelled:** with `exit.route_ipv6` the peer advertises `::/0` and
+  a v6 tunnel address is mandatory (a `::/0` route without an address is
+  a silent no-op, so that combination REFUSES); without it, a client that
+  has a real IPv6 default route is refused up front while the policy
+  `exit.require_ipv6_route` (default on) is in force — an operator who
+  explicitly waives it gets v6 staying direct, disclosed, never silent. A
+  v4-only enable renders a fail-closed nft IPv6 OUTPUT guard so an RA
+  appearing mid-session cannot leak. **DNS default is unchanged** —
+  dnsmasq keeps `.shomescale` and the pref-101 bypass plus the DNS
+  kill-switch exemption keep directory/upstream DNS reachable direct (the
+  exit does NOT see queries); `exit.dns_through_exit` is an explicit
+  opt-in that removes both and discloses it: *the exit node now sees your
+  DNS queries*. **Armed revert (design §7.2) wraps every apply:** before
+  any dataplane change a transient `systemd-run --on-active=180` timer
+  (`AccuracySec=1s`; coalesced timers are not a watchdog) is armed whose
+  payload — `python client_exit.py revert`, idempotent and
+  never-failing — tears down exactly what enable installs; the timer is
+  disarmed only after every post-up verification passes, a rollback that
+  fails deliberately leaves it armed as the only cleanup, a vanished
+  timer or failed disarm forces a rollback, and a host without
+  `systemd-run` refuses the apply outright. Exit mode and every policy
+  flag persist to `config.json` (`exit.dns_through_exit`,
+  `route_ipv6`, `armed_revert`) and round-trip through
+  `load_exit_state`. The netns rows add dual-stack refusal with zero
+  residue, DNS default-vs-opt-in on the real dataplane, and a live
+  systemd-timer harness proving the armed revert restores connectivity
+  inside its window with no human action
+  (`tests/test_netns_exit_s3c.py` rows 7–9).
 * **Visibility is bidirectional** (P2-6): a one-direction grant shows no
   peer, because the WireGuard tunnel could not carry return traffic.
 * **Legacy migration:** `compile_policy("acls.json", device_names=[...])`

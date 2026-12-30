@@ -25,6 +25,12 @@ Covers every S3-C acceptance row:
 
 Driven through the real :mod:`client_exit` module via
 ``netns_runner(ns)`` — the same code path the CLI dispatches.
+
+S3-D rows (7-9) add the policy/safety acceptance edges: dual-stack
+REFUSAL with no residue (plus the explicit policy-waiver path), DNS
+through the exit when opted in (and only then), and the §7.2 armed-revert
+harness proving a real systemd timer restores the previous state inside
+its window with no human action.
 """
 import ipaddress
 import json
@@ -47,8 +53,9 @@ pytestmark = pytest.mark.skipif(
          and os.environ.get("SHOMESCALE_NETNS_TESTS") == "1"
          and shutil.which("ip") and shutil.which("nft")
          and shutil.which("wg") and shutil.which("wg-quick")
-         and shutil.which("curl")),
-    reason="needs root + ip/nft/wg/wg-quick/curl + SHOMESCALE_NETNS_TESTS=1")
+         and shutil.which("curl") and shutil.which("systemd-run")),
+    reason="needs root + ip/nft/wg/wg-quick/curl/systemd-run + "
+           "SHOMESCALE_NETNS_TESTS=1")
 
 CLI, NET, INT = "s3c_cli", "s3c_net", "s3c_int"
 SCRATCH = "/tmp/s3ct"
@@ -186,7 +193,11 @@ def topo():
     _run(NET, ["addr", "add", "%s/32" % DNS_IP, "dev", "lo"], check=True)
     _run(NET, ["route", "add", "default", "via", "10.99.91.2"], check=True)
     _run(NET, ["sysctl", "-qw", "net.ipv4.ip_forward=1"], check=True)
-    # baseline router policy (pre-exit): everything forwards+masquerades
+    # baseline router policy (pre-exit): everything forwards+masquerades.
+    # (NOTE: a chain `policy accept` / `accept` here is NOT a final
+    # verdict in nftables — chains from other tables on the same hook
+    # still run. That is why the direct-underlay companion accept lives
+    # INSIDE the exit table in ensure_exit_side(), not here.)
     base = os.path.join(SCRATCH, "baseline.nft")
     with open(base, "w") as f:
         f.write('table inet s3cbase {\n'
@@ -232,6 +243,46 @@ def start_control(t):
         ["ip", "netns", "exec", NET, sys.executable, "-c", CTRL_SRC,
          SERVER_IP, str(CTRL_PORT)])
     assert _wait_port(CLI, SERVER_IP, CTRL_PORT)
+
+
+def ensure_exit_side(t):
+    """Bring up the exit NODE side (NET namespace) once: dedicated
+    interface + the S3-B rendered dataplane applied VERBATIM. Idempotent
+    across rows, and every exit-client row calls it so rows stay
+    individually runnable (standalone, not only in file order)."""
+    exit_conf = os.path.join(EXIT_CONF_DIR, "wg-exit0.conf")
+    if _run(NET, ["link", "show", "wg-exit0"]).returncode == 0:
+        return
+    os.makedirs(os.path.dirname(exit_conf), exist_ok=True)
+    with open(exit_conf, "w") as f:
+        f.write("[Interface]\nAddress = %s/32\nPrivateKey = %s\n"
+                "ListenPort = 51820\n\n[Peer]\nPublicKey = %s\n"
+                "AllowedIPs = %s/32\nPersistentKeepalive = 25\n"
+                % (EXIT_IP, t.exit_priv, t.client_pub, CLIENT_IP))
+    p = _run(NET, ["wg-quick", "up", exit_conf])
+    assert p.returncode == 0, p.stderr
+    dp = render_exit_dataplane(EXIT_IP, [CLIENT_IP])
+    res = client_exit.apply_exit_dataplane(
+        dp, run=t.run_net,
+        nft_path=os.path.join(SCRATCH, "exit-dataplane.nft"))
+    assert res["ok"], res
+    assert res["egress"] == "n1"   # auto:default-route resolved on-host
+    # Companion accept for the UNDERLAY direct path, INSIDE the exit
+    # table: the S3-B forward chain is `policy drop`, and in nftables an
+    # `accept` in another table is not a final verdict — every chain on
+    # the forward hook still runs, so a policy-drop table drops ALL
+    # non-exit forwarding on the host no matter what other tables say.
+    # (On a real exit host that is a product residual — its renderer
+    # comment claims mesh-to-mesh forwarding is "wg0 policy" but the
+    # chain policy contradicts that; flagged to the orchestrator, out of
+    # S3-D scope to change S3-B.) The harness NEEDS it because NET is
+    # the only router and rows 7/9 assert the client's DIRECT egress
+    # while the exit side is loaded. Scoped to iif n0 + underlay
+    # sources: the tunnel path and the antispoof drop stay fully under
+    # the exit table's control.
+    _run(NET, ["nft", "add", "rule", "inet", "shomescale_exit", "forward",
+               "iifname", "n0", "ip", "saddr", "172.16.0.0/24", "accept"],
+         check=True)
 
 
 def stop_control(t):
@@ -290,23 +341,8 @@ def test_1_preflight_refuses_dead_control_plane(topo):
 def test_2_enable_and_egress_via_wg_exit0(topo):
     """Acceptance: curl egresses via wg-exit0 (route lookup AND the exit
     node's WireGuard transfer counters, not just a config claim)."""
-    # bring up the exit node itself: dedicated interface + S3-B rendered
-    # dataplane applied VERBATIM (placeholder resolved on-host)
-    exit_conf = os.path.join(EXIT_CONF_DIR, "wg-exit0.conf")
-    os.makedirs(os.path.dirname(exit_conf), exist_ok=True)
-    with open(exit_conf, "w") as f:
-        f.write("[Interface]\nAddress = %s/32\nPrivateKey = %s\n"
-                "ListenPort = 51820\n\n[Peer]\nPublicKey = %s\n"
-                "AllowedIPs = %s/32\nPersistentKeepalive = 25\n"
-                % (EXIT_IP, topo.exit_priv, topo.client_pub, CLIENT_IP))
-    p = _run(NET, ["wg-quick", "up", exit_conf])
-    assert p.returncode == 0, p.stderr
-    dp = render_exit_dataplane(EXIT_IP, [CLIENT_IP])
-    res = client_exit.apply_exit_dataplane(
-        dp, run=topo.run_net,
-        nft_path=os.path.join(SCRATCH, "exit-dataplane.nft"))
-    assert res["ok"], res
-    assert res["egress"] == "n1"   # auto:default-route resolved on-host
+    # bring up the exit node itself (idempotent helper, S3-D)
+    ensure_exit_side(topo)
 
     rx_before = _wg_rx(NET)
     res = enable(topo)
@@ -456,3 +492,174 @@ def test_6_disable_restores_original_state_under_1s(topo):
     assert st["interface_up"] is False
     assert st["kill_switch_rule"] is False       # PreDown flushed the chain
     assert st["bypass_rules"] == []              # bypass fully removed
+
+
+# ---------------------------------------------------------------------------
+# S3-D rows: IPv6/DNS policy + armed-revert (each row is self-contained:
+# these run after test_6, with the exit fully OFF and control ON)
+# ---------------------------------------------------------------------------
+
+def test_7_dual_stack_refusal_and_explicit_waiver(topo):
+    """S3-D acceptance: a dual-stack client WITHOUT exit.route_ipv6
+    REFUSES to enable the exit — before any change (no bypass, no conf,
+    no interface) — because half-tunnelled v6 is a leak. An operator may
+    waive the policy explicitly; that path enables with v6 staying
+    direct and the conf never claiming ::/0."""
+    ensure_exit_side(topo)
+    conf = os.path.join(CONF_DIR, "wg-exit0.conf")
+    # make the client dual-stack: a v6 default via the physical veth
+    _run(CLI, ["-6", "route", "add", "default", "via", "fe80::1234",
+               "dev", "c0"], check=True)
+    try:
+        # drop any conf left by earlier rows: the refusal must not CREATE
+        # one (disable deliberately keeps the inert conf, so existence of
+        # a stale file is not the assertion — creation is)
+        try:
+            os.remove(conf)
+        except FileNotFoundError:
+            pass
+        res = enable(topo)
+        assert res["ok"] is False
+        assert any("dual-stack" in r for r in res["refusals"])
+        assert _run(CLI, ["link", "show", "wg-exit0"]).returncode != 0
+        prefs = [r.get("priority") for r in _gj(CLI, "rule", "show")]
+        assert client_exit.RULE_PREF_CONTROL not in prefs
+        assert not os.path.exists(conf)
+        assert curl(CLI), "refusal must leave the node fully working"
+
+        # explicit policy waiver = accepted half-tunnel by decision, with
+        # the state HONEST about it (v6 direct, conf without ::/0)
+        res = enable(topo, require_ipv6_route=False)
+        assert res["ok"], res
+        try:
+            assert res["ipv6_guard"] is False
+            assert any("waived" in d for d in res["disclosures"])
+            text = open(conf).read()
+            assert "AllowedIPs = 0.0.0.0/0" in text
+            assert "::/0" not in text
+            got = _run(CLI, ["-6", "route", "get", "2001:4860:4860::8888"],
+                       check=True).stdout
+            assert "dev c0" in got and "wg-exit0" not in got, got
+            assert curl(CLI)
+        finally:
+            client_exit.disable_exit(conf_path=conf, server_ip=SERVER_IP,
+                                     dns_ip=DNS_IP, run=topo.run_cli)
+        prefs = [r.get("priority") for r in _gj(CLI, "rule", "show")]
+        assert client_exit.RULE_PREF_CONTROL not in prefs
+    finally:
+        _run(CLI, ["-6", "route", "del", "default", "via", "fe80::1234",
+                   "dev", "c0"])
+
+
+def test_8_dns_default_vs_through_exit(topo):
+    """S3-D DNS policy: DEFAULT keeps pref-101 bypass + DNS exemption
+    (exit does NOT see queries); ``dns_through_exit=True`` removes both,
+    so resolver traffic resolves via the tunnel and a direct DNS packet
+    would be kill-switched, and it is disclosed."""
+    ensure_exit_side(topo)
+    conf = os.path.join(CONF_DIR, "wg-exit0.conf")
+
+    res = enable(topo)
+    assert res["ok"], res
+    try:
+        assert res["dns_through_exit"] is False
+        rules = {r.get("priority") for r in _gj(CLI, "rule", "show")}
+        assert client_exit.RULE_PREF_DNS in rules
+        got = _run(CLI, ["route", "get", DNS_IP], check=True).stdout
+        assert "dev c0" in got and "wg-exit0" not in got
+        assert "meta nfproto ipv6" in open(conf).read()  # v6 guard live
+    finally:
+        client_exit.disable_exit(conf_path=conf, server_ip=SERVER_IP,
+                                 dns_ip=DNS_IP, run=topo.run_cli)
+
+    res = enable(topo, dns_through_exit=True)
+    assert res["ok"], res
+    try:
+        assert res["dns_through_exit"] is True
+        assert any("exit node now sees your DNS queries" in d
+                   for d in res["disclosures"])
+        # no pref-101 rule at all; control pref-100 stays (bypass is
+        # still non-negotiable for the control plane)
+        rules = {r.get("priority"): r.get("dst")
+                 for r in _gj(CLI, "rule", "show")}
+        assert client_exit.RULE_PREF_DNS not in rules
+        assert client_exit.RULE_PREF_CONTROL in rules
+        got = _run(CLI, ["route", "get", DNS_IP], check=True).stdout
+        assert "dev wg-exit0" in got, got
+        # DNS IP is NOT in the kill-switch exemption set: a direct query
+        # cannot leak, only tunnel or drop
+        assert ("%s/32" % DNS_IP) not in open(conf).read()
+        # control plane still answers through pref-100 while DNS tunnels
+        assert client_exit.tcp_probe(topo.run_cli, SERVER_IP, CTRL_PORT)
+        assert curl(CLI)
+    finally:
+        client_exit.disable_exit(conf_path=conf, server_ip=SERVER_IP,
+                                 run=topo.run_cli)
+    assert client_exit.tcp_probe(topo.run_cli, SERVER_IP, CTRL_PORT)
+
+
+def test_9_armed_revert_restores_without_human(topo):
+    """§7.2 harness acceptance: the apply ran under the armed countdown,
+    the countdown was NEVER disarmed (simulating a crashed confirmer),
+    connectivity then breaks — and the systemd timer alone restores the
+    pre-apply state inside its window: interface gone, bypass rules
+    gone, direct egress and control reachable again. No human action.
+
+    The BREAK is the realistic incident: the exit node DIES under the
+    client (tunnel blackholed — and the kill switch correctly DROPS
+    rather than leaks, so the client is locked out of internet egress
+    until revert runs). Breaking the physical uplink instead would be
+    testing the wrong promise: the kernel purges device-bound routes on
+    link-down and never restores them; §7.2 restores the state the exit
+    CHANGED, not the operator's cabling."""
+    ensure_exit_side(topo)
+    conf = os.path.join(CONF_DIR, "wg-exit0.conf")
+    assert client_exit.systemd_available(topo.run_cli)
+
+    res = enable(topo)
+    assert res["ok"] and res["armed_revert"], res
+    assert client_exit.exit_status(conf_path=conf, server_ip=SERVER_IP,
+                                   run=topo.run_cli)["interface_up"]
+    # re-arm a SHORT countdown running the module's real payload inside
+    # the client namespace — exactly what an enable that never got its
+    # confirmation leaves behind
+    payload = client_exit.revert_argv(conf_path=conf, server_ip=SERVER_IP,
+                                      dns_ip=DNS_IP, netns=CLI)
+    arm = client_exit.arm_revert_timer(topo.run_cli, payload,
+                                       on_active_s=6)
+    assert arm["ok"], arm
+    assert client_exit.revert_timer_active(topo.run_cli)
+    t0 = time.time()
+    try:
+        # connectivity BREAKS after apply: the exit node dies. Egress is
+        # now blackholed (kill-switch drop, not leak) — the state the
+        # countdown must undo.
+        _run(NET, ["link", "set", "wg-exit0", "down"], check=True)
+        assert not curl(CLI, timeout=3), \
+            "fixture: exit death must blackhole the tunnel"
+        deadline = time.time() + 25
+        done_at = None
+        # poll for the revert COMPLETE (interface gone AND bypass prefs
+        # gone) — the payload runs wg-quick down first and remove_bypass
+        # second, so sampling prefs the instant the link vanishes races
+        # the middle of disable_exit (seen as a flake on the first
+        # S3-D run). The window assertion applies to full restoration.
+        while time.time() < deadline:
+            gone = _run(CLI, ["link", "show", "wg-exit0"]).returncode != 0
+            prefs = [r.get("priority") for r in _gj(CLI, "rule", "show")]
+            if (gone and client_exit.RULE_PREF_CONTROL not in prefs
+                    and client_exit.RULE_PREF_DNS not in prefs):
+                done_at = time.time() - t0
+                break
+            time.sleep(0.5)
+        assert done_at is not None, \
+            "armed revert did NOT fully restore state within the window"
+        assert done_at < 15.0, \
+            "revert completed outside its window (%.1fs)" % done_at
+        assert not client_exit.revert_timer_active(topo.run_cli)
+    finally:
+        _run(NET, ["link", "set", "wg-exit0", "up"], check=True)
+    # restored state == previous state: default egress direct again and
+    # the control plane answers, with no human touching anything
+    assert client_exit.tcp_probe(topo.run_cli, SERVER_IP, CTRL_PORT)
+    assert curl(CLI)
