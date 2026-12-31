@@ -1576,6 +1576,16 @@ class PgStore:
             base = next((snap for sq, snap in win if sq == since_seq),
                         win[-1][1])
             currsnap = win[-1][1]
+            # R8-QA defect 2: gone names are absent from currsnap by
+            # construction, so gating removals on `vis` (computed over
+            # current names only) was unsatisfiable and the delta NEVER
+            # reported a removal. Removal visibility is computed over
+            # `base` instead: each gone name is re-checked through the
+            # CURRENT ACL policy (a peer the viewer may not see stays
+            # absent — hidden-peer non-leak invariant, QA probe A2j).
+            gone = {n: e for n, e in base.items() if n not in currsnap}
+            removed_vis = (self._viewer_visible_names(
+                conn, viewer_uuid, gone) if gone else set())
             frame.update({
                 "kind": "delta",
                 "added": [e for n, e in currsnap.items()
@@ -1583,7 +1593,7 @@ class PgStore:
                 "updated": [e for n, e in currsnap.items()
                             if n in base and e != base[n] and n in vis],
                 "removed": [n for n in base
-                            if n not in currsnap and n in vis],
+                            if n not in currsnap and n in removed_vis],
             })
         else:
             frame.update({"kind": "full",

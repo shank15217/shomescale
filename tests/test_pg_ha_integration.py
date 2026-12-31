@@ -470,3 +470,52 @@ def test_pg_healthy_writer_renew_path_unchanged(clean_pg_dsn):
         ok, resp = a.register(f"c{i}", f"pk-{i}", "203.0.113.5:51820")
         assert ok, resp
     assert a.is_standby is False
+
+
+def test_watch_delta_removed_surfaces_and_no_hidden_leak_pg(clean_pg_dsn,
+                                                            tmp_path):
+    """R9 (R8-QA defect 2, PG backend): a delta frame MUST report peers
+    that vanished from the netmap (revoked) — the old vis-subset-of-
+    current predicate made `removed` unsatisfiable — while a peer the
+    viewer cannot see NEVER leaks through the removal channel, revoked
+    or not (QA probe A2j invariant)."""
+    import base64
+    import json as json_mod
+    import os
+
+    from shomescale_store_pg import PgStore
+
+    acls = tmp_path / "acls.json"
+    acls.write_text(json_mod.dumps({
+        "groups": {"g-a": ["alice"], "g-m": ["mallory"]},
+        "isolate": [{"group_a": "g-a", "group_b": "g-m"}]}))
+    store = PgStore(clean_pg_dsn, acls_file=str(acls))
+    assert store.is_standby is False
+
+    def reg(name, octet):
+        ok, r = store.register(name,
+                               base64.b64encode(os.urandom(32)).decode(),
+                               "10.0.0.%d:51820" % octet)
+        assert ok, r
+        return r["uuid"]
+
+    alice = reg("alice", 2)
+    reg("bob", 3)
+    reg("mallory", 4)
+
+    f0 = store.watch_netmap(viewer_uuid=alice)
+    names = {p["name"] for p in f0["peers"]}
+    assert "bob" in names and "mallory" not in names, names
+
+    ok, _ = store.revoke_peer("mallory")
+    assert ok
+    d = store.watch_netmap(since_seq=f0["seq"], viewer_uuid=alice)
+    assert d["kind"] == "delta"
+    assert "mallory" not in d["removed"] and \
+        "mallory" not in {p["name"] for p in d["added"] + d["updated"]}, d
+
+    ok, _ = store.revoke_peer("bob")
+    assert ok
+    d2 = store.watch_netmap(since_seq=f0["seq"], viewer_uuid=alice)
+    assert "bob" in d2["removed"], \
+        "revoked ACL-visible peer must reach the PG stream: %r" % d2
