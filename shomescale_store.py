@@ -1751,7 +1751,9 @@ class PeersStore(RoutesStoreMixin, ExitStoreMixin, DnsPolicyStoreMixin):
 
         Deny-by-default: a request whose identity cannot be resolved gets an
         empty list — anonymous peer-list requests must never bypass ACL
-        filtering. The requester's own entry is excluded unless
+        filtering. A pending_approval requester likewise gets an empty
+        list (store-level mirror of the wire dispatch's pending gate; R9
+        note-2 symmetry). The requester's own entry is excluded unless
         include_self=True (store-level router convenience; the SERVER
         protocol keeps self-exclusion unconditionally).
 
@@ -1824,6 +1826,23 @@ class PeersStore(RoutesStoreMixin, ExitStoreMixin, DnsPolicyStoreMixin):
                 # EMPTY (not a filtered subset, not an error): its peers
                 # vanish from its map, and its own key leaves theirs.
                 # KEY-04 contract: [] and never None (None = revoked).
+                return []
+
+            if resolved_uuid and self.peers.get(resolved_uuid, {}) \
+                    .get("pending_approval"):
+                # R9 note-2 (store/wire symmetry): a PENDING VIEWER gets an
+                # empty netmap from the STORE layer too. The wire dispatch
+                # already answers {"status":"pending_approval","peers":[]}
+                # before it ever calls into the store, so wire behaviour is
+                # unchanged; this mirror is defense-in-depth so a direct
+                # store call — or any future dispatch that forgets the wire
+                # gate — cannot hand an unapproved device a peer list
+                # (S8 device approval). Empty list, never None ([] = empty
+                # view, None = revoked; KEY-04 contract as above). This
+                # fires BEFORE the all_peers branch on purpose: pending is
+                # an APPROVAL state, not an ACL position, and the trusted
+                # admin surface lists pending devices via pending_devices(),
+                # never via a requester-scoped peer view.
                 return []
 
             if all_peers:
