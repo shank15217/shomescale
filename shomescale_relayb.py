@@ -361,6 +361,10 @@ class _DestQueue:
         self.q: Deque[Tuple[Optional[Tuple], Optional[bytes]]] = \
             collections.deque()
         self.cv = threading.Condition()
+        #: R8-P1D reclaim: set by ungrant / generation rotation. A closed
+        #: queue is never served again — queued ciphertext of a revoked
+        #: generation must not deliver, not even after a later re-grant.
+        self.closed = False
 
     def push(self, dest_tuple: Tuple, frame: bytes) -> bool:
         dropped = False
@@ -477,6 +481,9 @@ class RelayBServer:
         self._bindings: Dict[Tuple[int, bytes], Binding] = {}
         self._buckets: Dict[str, TokenBucket] = {}
         self._queues: Dict[Tuple[int, bytes], _DestQueue] = {}
+        #: R8-P1D reclaim: writer threads indexed by queue key so ungrant /
+        #: generation rotation can retire (join) them, not just orphan them.
+        self._writers: Dict[Tuple[int, bytes], threading.Thread] = {}
         self._state_lock = threading.RLock()
 
         # Debounced persistence: dirty flag under _state_lock + wakeup Event
@@ -535,11 +542,12 @@ class RelayBServer:
             self._saver_thread.join(timeout=2.0)
             self._saver_thread = None
         with self._state_lock:
-            dqs = list(self._queues.values())
-        for dq in dqs:
-            dq.q.append((None, None))  # sentinel
-            with dq.cv:
-                dq.cv.notify()
+            retired = self._retire_all_locked()
+        # Discard queued frames (they die with the process) and join every
+        # writer so no thread outlives stop() (R8-P1D).
+        for _dq, th in retired:
+            if th is not None:
+                th.join(timeout=2.0)
         if self._sock is not None:
             try:
                 self._sock.close()
@@ -555,6 +563,48 @@ class RelayBServer:
             # after the recv thread joined: no concurrent bind mutations.
             self._save_state(wait=True)
 
+    # -- queue/writer reclaim (R8-P1D) -----------------------------------------
+
+    def _retire_vni_locked(self, vni: int):
+        """Callers hold _state_lock. Remove + close every out-queue of
+        ``vni`` and take its writer threads: revoked ciphertext must never
+        survive ungrant or a generation rotation. Returns
+        ``[(dq, thread), ...]`` to join OUTSIDE the lock."""
+        retired = []
+        for key in [k for k in self._queues if k[0] == vni]:
+            dq = self._queues.pop(key)
+            th = self._writers.pop(key, None)
+            dq.closed = True
+            dq.q.clear()
+            with dq.cv:
+                dq.cv.notify_all()
+            retired.append((dq, th))
+        return retired
+
+    @staticmethod
+    def _join_retired(retired) -> None:
+        """Join retired writers OUTSIDE _state_lock: writers hold only their
+        own cv + a socket sendto, so a join waits at most one in-flight
+        send — never a control-plane deadlock."""
+        me = threading.current_thread()
+        for _dq, th in retired:
+            if th is not None and th is not me:
+                th.join(timeout=2.0)
+
+    def _retire_all_locked(self):
+        """stop() path: retire every queue. Same contract as
+        _retire_vni_locked (caller holds _state_lock)."""
+        retired = []
+        for key in list(self._queues):
+            dq = self._queues.pop(key)
+            th = self._writers.pop(key, None)
+            dq.closed = True
+            dq.q.clear()
+            with dq.cv:
+                dq.cv.notify_all()
+            retired.append((dq, th))
+        return retired
+
     # -- control-plane surface ----------------------------------------------
 
     def grant(self, vni: int, a: bytes, b: bytes,
@@ -565,6 +615,7 @@ class RelayBServer:
         _check_pub("b", b)
         if a == b:
             raise GrantError("cannot allocate a node to itself")
+        retired = []
         with self._state_lock:
             old = self._allocations.get(vni)
             if old is not None and (old.a, old.b) != (a, b):
@@ -574,23 +625,32 @@ class RelayBServer:
             self._allocations[vni] = alloc
             self._state_seq += 1
             if old is not None and old.generation != generation:
-                # generation rotation invalidates old bindings for the vni
+                # generation rotation invalidates old bindings AND the old
+                # generation's queued ciphertext/writer (R8-P1D)
                 for key in [k for k in self._bindings if k[0] == vni]:
                     del self._bindings[key]
+                retired = self._retire_vni_locked(vni)
             self._mark_dirty()
-            return alloc
+        self._join_retired(retired)
+        return alloc
 
     def ungrant(self, vni: int) -> bool:
-        """Revoke an allocation instantly (control-plane revocation path)."""
+        """Revoke an allocation instantly (control-plane revocation path).
+        R8-P1D: revocation also removes the vni's out-queues and retires
+        its writer threads — queued ciphertext must not sit in memory to be
+        delivered after a later re-grant."""
+        retired = []
         with self._state_lock:
             existed = self._allocations.pop(vni, None) is not None
             keys = [k for k in self._bindings if k[0] == vni]
             for key in keys:
                 del self._bindings[key]
-            if existed or keys:
+            retired = self._retire_vni_locked(vni)
+            if existed or keys or retired:
                 self._state_seq += 1
             self._mark_dirty()
-            return existed
+        self._join_retired(retired)
+        return existed
 
     def allocation(self, vni: int) -> Optional[Allocation]:
         return self._allocations.get(vni)
@@ -617,6 +677,9 @@ class RelayBServer:
         out = dict(self._counters)
         out["allocations"] = len(self._allocations)
         out["bindings"] = sum(1 for b in self._bindings.values() if b.active)
+        # R8-P1D reclaim observability: live out-queues / writer threads.
+        out["queues"] = len(self._queues)
+        out["writers"] = len(self._writers)
         out["source_buckets"] = len(self._buckets)
         return out
 
@@ -828,9 +891,11 @@ class RelayBServer:
             dq = self._queues.get(key)
             if dq is None:
                 dq = self._queues[key] = _DestQueue(self.peer_queue_bound)
-                threading.Thread(target=self._writer, args=(key,),
-                                 name="relayb-writer-%x" % (vni,),
-                                 daemon=True).start()
+                th = threading.Thread(target=self._writer, args=(key, dq),
+                                      name="relayb-writer-%x" % (vni,),
+                                      daemon=True)
+                self._writers[key] = th
+                th.start()
             dropped = dq.push(dest_tuple, buf)
         if dropped:
             self._counters["queue_drops"] += 1
@@ -839,17 +904,27 @@ class RelayBServer:
         with dq.cv:
             dq.cv.notify()
 
-    def _writer(self, key: Tuple[int, bytes]) -> None:
-        dq = self._queues.get(key)
+    def _writer(self, key: Tuple[int, bytes],
+                dq: Optional["_DestQueue"] = None) -> None:
+        if dq is None:
+            dq = self._queues.get(key)
         if dq is None:
             return  # defensive: queue vanished before we started
         while self._running:
             with dq.cv:
-                while not dq.q and self._running:
+                while not dq.q:
+                    # R8-P1D: closed (ungrant/generation rotation) RETIRES
+                    # the writer — no park-on-empty for a dead queue.
+                    if dq.closed or not self._running:
+                        return
                     dq.cv.wait(timeout=0.5)
+                if dq.closed:
+                    return  # discard, never deliver revoked-generation frames
                 if not dq.q:
                     continue  # _running flipped; outer loop exits
                 item = dq.q.popleft()
+            if dq.closed:
+                return  # revoked while we held the frame: drop, do not send
             dest_tuple, frame = item
             if frame is None or dest_tuple is None:
                 return  # sentinel on shutdown

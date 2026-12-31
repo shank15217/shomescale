@@ -46,6 +46,14 @@ per-node token (R1 D11). With no callback configured the relay admits any
 connection like a public DERP (WG crypto still gates everything); abuse is
 bounded by the token bucket, the queue bound and a per-source connection cap.
 
+R8-P1D AUTHORIZATION (private mode — a control plane wired, or
+``require_allocations=True``): the framed ``SEND_PACKET`` lane follows the
+same rules as the allocation lane — destination must be REGISTERED and an
+ACTIVE allocation pair must exist; ``ClosePeer`` is scoped to your own
+identity or your live pair partner; ``unregister_key`` disconnects live
+connections and evicts peer state; the peer table is capped (``max_peers``)
+and idle peers are GC-evicted (their writer threads retire).
+
 OPERATIONAL CONSTRAINTS (from ``cmd/derper`` ops docs, R1 §2.3 [13]):
 
 * The protocol switch happens INSIDE TLS from HTTP to binary frames — a
@@ -113,6 +121,15 @@ TOKEN_BUCKET_BURST = 4 * 1024 * 1024
 FRAME_RATE_FPS = 1000.0
 FRAME_BURST = 512
 MAX_CONNECTIONS_PER_SOURCE = 1000
+#: R8-P1D: hard cap on per-identity peer objects (queue + writer thread
+#: each). A hostile/adversarial stream of invented destination ids can only
+#: ever create ``max_peers`` worth of state, then gets dropped.
+MAX_PEERS = 4096
+#: A peer with no live connection and no traffic this long is GC-evicted
+#: (queued frames to a dead destination expire — WG retransmits anyway).
+PEER_IDLE_TTL = 300.0
+#: How often the accept loop sweeps the peer table (seconds).
+PEER_GC_INTERVAL = 5.0
 CLIENTINFO_TIMEOUT = 10.0        # unauthenticated sockets die this old
 RESTART_DELAY_S = 0.5            # default Restarting reconnect delay
 RESTART_BUDGET_S = 30.0          # default Restarting total attempt budget
@@ -263,10 +280,15 @@ class _Peer:
         self.thread = None
         self.dropped_queue = 0
         self.preferred = False
+        #: R8-P1D GC: set when the peer is evicted/revoked; its writer
+        #: thread observes this and retires instead of parking forever.
+        self.retired = False
+        self.last_seen = time.monotonic()
 
     def bind_conn(self, conn):
         with self.cond:
             self.conn = conn
+            self.last_seen = time.monotonic()
             self.cond.notify_all()
 
     def unbind_conn(self, conn):
@@ -274,10 +296,20 @@ class _Peer:
             if self.conn is conn:
                 self.conn = None
 
+    def retire(self):
+        """Evict: drop queued frames, wake the writer thread for exit."""
+        with self.cond:
+            self.retired = True
+            self.queue.clear()
+            self.cond.notify_all()
+
     def enqueue(self, ftype, payload):
         """-> False when the bounded queue is full (never evicts: a dropped
         WG packet retransmits; an evicted control frame corrupts state)."""
         with self.cond:
+            if self.retired:
+                return False
+            self.last_seen = time.monotonic()
             if len(self.queue) >= self.server.peer_queue_bound:
                 self.dropped_queue += 1
                 return False
@@ -343,7 +375,11 @@ class RelayServer:
                  restart_delay_s=RESTART_DELAY_S,
                  restart_budget_s=RESTART_BUDGET_S,
                  install_signal_handlers=False,
-                 per_source_conn_cap=MAX_CONNECTIONS_PER_SOURCE):
+                 per_source_conn_cap=MAX_CONNECTIONS_PER_SOURCE,
+                 max_peers=MAX_PEERS,
+                 peer_idle_ttl=PEER_IDLE_TTL,
+                 peer_gc_interval=PEER_GC_INTERVAL,
+                 require_allocations=None):
         # G4 listener gate: default bind is loopback; operators pass a
         # routable host explicitly (one relay per IP; no load balancer).
         self._host = host or "127.0.0.1"
@@ -366,6 +402,17 @@ class RelayServer:
         self.restart_delay_s = float(restart_delay_s)
         self.restart_budget_s = float(restart_budget_s)
         self.per_source_conn_cap = int(per_source_conn_cap)
+        #: R8-P1D bounds: peer-table hard cap + idle-GC parameters.
+        self.max_peers = int(max_peers)
+        self.peer_idle_ttl = float(peer_idle_ttl)
+        self.peer_gc_interval = float(peer_gc_interval)
+        self._last_gc = time.monotonic()
+        #: R8-P1D authorization: True forces allocation-pair enforcement on
+        #: the framed SEND_PACKET lane, False forces public-relay semantics,
+        #: None (default) auto-detects: a control plane (``verify_client``)
+        #: attached means private relay — framed sends must follow the
+        #: allocation lane's rules.
+        self.require_allocations = require_allocations
 
         self._mu = threading.RLock()
         self._sock = None
@@ -463,16 +510,82 @@ class RelayServer:
 
     def unregister_key(self, peer_id):
         """Revocation: future allocations refused, live allocations torn
-        down (this is why admission is a callback/table, not a token)."""
+        down, AND live connections/peer state evicted now (R8-P1D: revoke
+        means disconnect — allocations dropping while the connection keeps
+        forwarding was the hole)."""
         with self._mu:
             self._registered.discard(peer_id)
             for alloc in list(self._allocations.values()):
                 if peer_id in (alloc["client"], alloc["peer"]):
                     self._drop_allocation(alloc)
+            conns = [c for c in self._conns.values() if c.peer_id == peer_id]
+            peer = self._peers.pop(peer_id, None)
+            self._src_buckets.pop(peer_id, None)
+        for conn in conns:
+            conn.close()
+        if peer is not None:
+            peer.retire()
+            self.stats["revoked_evictions"] += 1
+        self._remove_paths(peer_id)
 
     def is_registered(self, peer_id):
         with self._mu:
             return peer_id in self._registered
+
+    def auth_enforced(self):
+        """Private-relay mode (R8-P1D): the framed SEND_PACKET lane is
+        allocation-gated, exactly like the :meth:`send` lane. Auto-on when a
+        control plane is wired (``verify_client``); operators can force
+        either way via ``require_allocations``."""
+        if self.require_allocations is not None:
+            return bool(self.require_allocations)
+        return self.verify_client is not None
+
+    def _pair_active(self, a, b):
+        """True when an allocation between ``a`` and ``b`` exists with BOTH
+        challenge echoes in (the pair-bound, pair-ACTIVE predicate)."""
+        with self._mu:
+            for alloc in self._allocations.values():
+                if (len(alloc["echoed"]) == 2
+                        and {alloc["client"], alloc["peer"]} == {a, b}):
+                    return True
+        return False
+
+    def _delivery_allowed(self, src_id, dest_id):
+        """R8-P1D authorization gate for the framed lane. In private mode a
+        SEND_PACKET must mirror the allocation lane's rules: destination
+        registered AND an active allocation pair. Public mode (no control
+        plane) keeps default-allow DERP semantics — the abuse surface there
+        is bounded by max_peers + queue bound + token buckets + idle GC."""
+        if not self.auth_enforced():
+            return True
+        with self._mu:
+            if dest_id not in self._registered:
+                self.stats["denied_unregistered_dest"] += 1
+                return False
+            if not any(len(a["echoed"]) == 2
+                       and {a["client"], a["peer"]} == {src_id, dest_id}
+                       for a in self._allocations.values()):
+                self.stats["denied_off_pair"] += 1
+                return False
+        return True
+
+    def _close_allowed(self, src_id, target_id):
+        """R8-P1D: ClosePeer is scoped to a live pair — your own identity,
+        or (private mode) your active-allocation partner, or (public mode) a
+        peer with a live reverse-path relationship. Unpaired/unknown
+        targets are refused: any-peer close is a disconnect-DoS primitive."""
+        if not src_id or not target_id:
+            return False
+        if src_id == target_id:
+            return True
+        if self.auth_enforced():
+            return self._pair_active(src_id, target_id)
+        with self._mu:
+            if (target_id in self._paths.get(src_id, set())
+                    or src_id in self._paths.get(target_id, set())):
+                return True
+        return False
 
     def admit(self, peer_id, source_ip):
         """Per-connection admission — control-plane callback first
@@ -540,15 +653,23 @@ class RelayServer:
 
     # -- forwarding ------------------------------------------------------------
     def _peer(self, peer_id, create=True):
+        """Peer lookup/creation. Creation is BOUNDED (R8-P1D): at
+        ``max_peers`` new invented ids get None + a stat instead of another
+        _Peer + writer thread + queue."""
         with self._mu:
             peer = self._peers.get(peer_id)
             if peer is None and create:
+                if len(self._peers) >= self.max_peers:
+                    self.stats["peer_table_full"] += 1
+                    return None
                 peer = _Peer(peer_id, self)
                 self._peers[peer_id] = peer
                 peer.thread = threading.Thread(
                     target=self._peer_writer, args=(peer,),
                     name="shr-peer", daemon=True)
                 peer.thread.start()
+            if peer is not None:
+                peer.last_seen = time.monotonic()
             return peer
 
     def _buckets(self, src_id):
@@ -576,10 +697,17 @@ class RelayServer:
     def _deliver(self, src_id, dest_id, payload, no_drain=False):
         """Queue a RecvPacket for dest (connected or not — queued packets
         flush when it appears). Enforces queue bound + source throttle.
+        R8-P1D: in private mode the ALLOCATION-AUTH gate runs first, so an
+        invented/unpaired destination never allocates a _Peer at all.
         Returns bool accepted."""
-        if no_drain:
-            self._peer(dest_id).paused = True
+        if not self._delivery_allowed(src_id, dest_id):
+            return False
         peer = self._peer(dest_id)
+        if peer is None:  # peer table full (bounded) — drop, count, survive
+            self.stats["dropped_peer_table"] += 1
+            return False
+        if no_drain:
+            peer.paused = True
         if not self._throttle(src_id, len(payload)):
             return False
         ok = peer.enqueue(FrameType.RECV_PACKET,
@@ -627,13 +755,15 @@ class RelayServer:
         return self._deliver(src_id, dest_key, payload, no_drain=no_drain)
 
     def _peer_writer(self, peer):
-        """Drain peer.queue to its live connection; keepalive when idle."""
+        """Drain peer.queue to its live connection; keepalive when idle.
+        Retires (thread END, not park) when the peer is GC-evicted/revoked or
+        the server stops — writer threads must not outlive their peer."""
         last_sent = time.monotonic()
         while not self._stop.is_set():
             frame = None
             with peer.cond:
                 while True:
-                    if self._stop.is_set():
+                    if self._stop.is_set() or peer.retired:
                         return
                     if peer.queue and peer.conn is not None \
                             and not peer.paused:
@@ -746,6 +876,7 @@ class RelayServer:
             try:
                 raw, addr = sock.accept()
             except socket.timeout:
+                self._gc_peers()
                 continue
             except OSError:
                 if self._restarting and not self._terminating:
@@ -777,6 +908,30 @@ class RelayServer:
         with self._mu:
             self._conns.pop(id(conn), None)
             self._source_conns[addr[0]] -= 1
+
+    def _gc_peers(self, now=None):
+        """R8-P1D peer-table GC: evict a peer that has no live connection
+        and has been quiet past ``peer_idle_ttl`` (its queued frames expire
+        with it — a WG packet to a dead destination retransmits anyway).
+        Marks the writer thread retired; the table stays bounded by
+        construction: hard cap ``max_peers`` + this idle sweep."""
+        now = time.monotonic() if now is None else now
+        with self._mu:
+            if now - self._last_gc < self.peer_gc_interval:
+                return 0
+            self._last_gc = now
+            victims = []
+            for pid, peer in list(self._peers.items()):
+                if (peer.conn is None
+                        and now - peer.last_seen > self.peer_idle_ttl):
+                    del self._peers[pid]
+                    self._src_buckets.pop(pid, None)
+                    victims.append(peer)
+        for peer in victims:
+            peer.retire()
+        if victims:
+            self.stats["peer_evictions"] += len(victims)
+        return len(victims)
 
     def _read_line(self, sock, limit=1024):
         """Read a \\n-terminated line (bounded)."""
@@ -899,6 +1054,10 @@ class RelayServer:
             return False
         conn.peer_id = peer_id
         peer = self._peer(peer_id)
+        if peer is None:
+            # Peer table at cap: refuse rather than grow unbounded state.
+            self.stats["admission_denied_full"] += 1
+            return False
         peer.bind_conn(conn)
         self.stats["admitted"] += 1
         with self._mu:
@@ -929,6 +1088,11 @@ class RelayServer:
                     self._on_watch(conn, payload)
                 elif ftype == FrameType.CLOSE_PEER:
                     peer_id, _rest = decode_data_frame(payload)
+                    if not self._close_allowed(conn.peer_id, peer_id):
+                        # R8-P1D: unpaired/unknown close targets are the
+                        # disconnect-DoS primitive — refuse, keep serving.
+                        self.stats["close_peer_denied"] += 1
+                        continue
                     self.stats["close_peer"] += 1
                     self._remove_paths(peer_id)
                     target = self._peers.get(peer_id)
@@ -1330,6 +1494,9 @@ def main(argv=None):
                        help="public identity advertised for cert pinning")
     serve.add_argument("--verify-client-url", default=None,
                        help="control-plane admission callback (revocable)")
+    serve.add_argument("--require-allocations", action="store_true",
+                       help="force allocation-pair enforcement on the "
+                            "framed SEND_PACKET lane (private relay)")
     args = parser.parse_args(argv)
 
     if args.cmd == "serve":
@@ -1338,6 +1505,7 @@ def main(argv=None):
             tls_key=args.key, server_key=args.server_key,
             verify_client=_verify_client_url(args.verify_client_url)
             if args.verify_client_url else None,
+            require_allocations=True if args.require_allocations else None,
             install_signal_handlers=False)
         # Install SIGTERM drain in the MAIN thread (signal.signal requires
         # main-thread context).
