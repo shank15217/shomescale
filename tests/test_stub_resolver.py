@@ -27,10 +27,13 @@ import client_stub
 class Recorder:
     """Fake iproute2: records argv, scripted answers per subcommand."""
 
-    def __init__(self, placed=False, fail_add=False):
+    def __init__(self, placed=False, fail_add=False, fail_del=False,
+                 del_gone=False):
         self.argv = []
         self.placed = placed
         self.fail_add = fail_add
+        self.fail_del = fail_del
+        self.del_gone = del_gone
 
     def __call__(self, argv):
         self.argv.append(list(argv))
@@ -45,6 +48,10 @@ class Recorder:
             self.placed = True
             return 0, ""
         if argv[:2] == ["ip", "addr"] and argv[2] == "del":
+            if self.fail_del:
+                return 2, "RTNETLINK answers: Operation not permitted"
+            if self.del_gone:
+                return 2, "RTNETLINK answers: Cannot assign requested address"
             self.placed = False
             return 0, ""
         raise AssertionError("client_stub issued unexpected command: %r"
@@ -115,6 +122,37 @@ def test_remove_only_undoes_our_own_placement(state):
     assert st["ok"] and st["removed"]
     assert ["ip", "addr", "del", "%s/32" % shared.STUB_ADDRESS,
             "dev", "lo"] in r.argv
+    assert not os.path.exists(state)
+
+
+def test_remove_failure_keeps_ownership_for_retry(state):
+    # R8-P2F: a failing `ip addr del` must NOT burn the ownership claim.
+    # The /32 is still on lo; if state vanished here, the retry would
+    # answer "not placed by shomescale" and strand the address forever.
+    r = Recorder()
+    client_stub.place(runner=r, state_path=state)
+    r.argv.clear()
+    r.fail_del = True
+    st = client_stub.remove(runner=r, state_path=state)
+    assert not st["ok"] and not st["removed"]
+    assert os.path.exists(state), "failed removal must keep ownership"
+    assert r.placed, "address is still on the interface"
+    # Transient failure clears: the retry sees our state and succeeds.
+    r.fail_del = False
+    st = client_stub.remove(runner=r, state_path=state)
+    assert st["ok"] and st["removed"]
+    assert not os.path.exists(state)
+    assert not r.placed
+
+
+def test_remove_known_gone_error_clears_state(state):
+    # `ip addr del` on an already-absent address answers rc!=0 with
+    # "Cannot assign requested address": that IS our removal landing.
+    r = Recorder()
+    client_stub.place(runner=r, state_path=state)
+    r.del_gone = True
+    st = client_stub.remove(runner=r, state_path=state)
+    assert st["ok"] and st["removed"]
     assert not os.path.exists(state)
 
 
