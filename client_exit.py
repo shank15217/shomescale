@@ -828,7 +828,10 @@ def enable_exit(*, privkey: str, client_ip: str, target: Dict[str, Any],
             client_ipv6=client_ipv6 if route_ipv6 else None,
             ipv6_guard=ipv6_guard)
     except ValueError as exc:
-        remove_bypass(run, server_ip)
+        # R8-P1C: the SAME bypass we installed must come down — the DNS
+        # half (pref 101 rule + host route) included, or a forced
+        # failure with --dns-ip leaks it under the default route.
+        remove_bypass(run, server_ip, dns_ip=bypass_dns)
         if guarded:
             disarm_revert_timer(run)
         return {"ok": False, "refusals": [str(exc)]}
@@ -968,6 +971,13 @@ def enable_exit(*, privkey: str, client_ip: str, target: Dict[str, Any],
             "kill_switch": kill_switch,
             "route_ipv6": bool(route_ipv6),
             "dns_through_exit": bool(dns_through_exit),
+            # R8-P1C: the DNS IP the bypass ACTUALLY protects (None when
+            # DNS goes through the exit or is materialised locally). The
+            # CLI persists this so disable removes exactly what enable
+            # installed — re-detecting resolv.conf at disable time can
+            # name a DIFFERENT server (or none) and strand the pref-101
+            # rule + host route under the tunnel's default route.
+            "bypass_dns": bypass_dns,
             "ipv6_guard": ipv6_guard,
             "armed_revert": armed_revert, "revert_unit": revert_unit,
             "disclosures": disclosures}
@@ -1690,6 +1700,12 @@ def load_exit_state(config: Optional[Dict[str, Any]]) -> Dict[str, Any]:
         "kill_switch": bool(block.get("kill_switch", True)),
         "route_ipv6": bool(block.get("route_ipv6", False)),
         "dns_through_exit": bool(block.get("dns_through_exit", False)),
+        # R8-P1C: enable-time truth for the DNS bypass (None = the
+        # bypass owns NO DNS rule). disable must clean exactly this.
+        "dns_ip": block.get("dns_ip"),
+        # "dns_ip" key ABSENT (not just None) means a pre-R8-P1C state:
+        # disable falls back to re-detection for that legacy case only.
+        "dns_ip_persisted": "dns_ip" in block,
         "armed_revert": block.get("armed_revert"),
     }
 
