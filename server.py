@@ -804,15 +804,31 @@ def handle_client(conn, addr, api_or_store, admins=None, limiter=None,
 
         if action == "watch_netmap":
             # S6b D9: RESUMABLE NETMAP STREAM. Auth rides the normal peer
-            # envelope (pinned identity first, frames second — a candidate
+            # envelope (pinned identity first, frames second; a candidate
             # is trusted on epoch grounds only after it authenticates).
             # The connection stays open and carries {seq, epoch,
             # kind: full|delta} frames; seq advances on ANY netmap change
             # (endpoint roam included), epoch certifies policy only.
             # A standby raises StoreUnavailable before the first frame ->
             # the standard 503 path below.
-            ident = _auth_peer(req, addr, store, limiter, conn)
-            _serve_netmap_stream(conn, store, req, ident, addr)
+            # R8-P0A: this path bypassed the PEER_ACTIONS dispatch gate,
+            # so expired/grace keys streamed netmaps and frames carried
+            # EVERY online peer regardless of the viewer's ACL position.
+            # Apply the same identity gates as _dispatch_peer and stream
+            # ONLY what this authenticated viewer may see (get_peers
+            # visibility) in both backends.
+            ident, eff_req = _auth_peer(req, addr, store, limiter, conn)
+            uid = ident["uuid"]
+            if ident.get("expired"):
+                raise auth.AuthError(
+                    "key_expired",
+                    "node key expired; netmap streaming requires a "
+                    "proven rotation")
+            if ident.get("grace"):
+                raise auth.AuthError(
+                    "stale_key",
+                    "peer key rotated; fetch new keys before streaming")
+            _serve_netmap_stream(conn, store, eff_req, ident, addr)
             return
 
         if action in auth.PEER_ACTIONS:
@@ -1138,6 +1154,19 @@ def _auth_peer(req, addr, store, limiter, conn):
                          "proof without challenge is never valid")
 
 
+# R8-P0A: fixed dummy u-coordinate for the unknown-uuid proof path.
+# Deliberately an INDEPENDENT random point - NOT the X25519 basepoint
+# (bytes([9]) + bytes(31)) and NOT low-order/zero. The old basepoint
+# dummy let an attacker who knows the server EPHEMERAL public key (sent
+# in the clear with the challenge) derive the same shared secret they
+# use for a legitimate proof: X25519(eph_priv, basepoint) == server_pub.
+# Unknown uuids therefore AUTHENTICATED (full bypass, reproduced). With
+# this constant the attacker's HMAC can never match (the dummy's secret
+# is nobody's), while the X25519 + HMAC work keeps P2-9 timing parity.
+_DUMMY_UCOORD = bytes.fromhex(
+    "36a3b672405e46a897aee1f845afc115e169fdd007a05e80424ef49337ffe97c")
+
+
 def _peer_hmac(shared, client_nonce, server_nonce, uid):
     return hmac.new(
         shared,
@@ -1162,13 +1191,17 @@ def _verify_peer_proof(uid, registered_pub_b64, eph_priv, client_nonce,
         raise auth.AuthError("bad_request", "missing proof fields")
     try:
         if registered_pub_b64 is None:
-            # P2-9 parity: unknown uuid. Run the full X25519 + HMAC against
-            # a fixed dummy u-coordinate so this path has the same crypto
-            # cost (timing) as the known-peer path. The HMAC key is still
-            # the server's ephemeral secret, which the caller cannot know,
-            # so the comparison can never succeed: falls through to
-            # invalid_proof, exactly like a wrong proof.
-            client_pub = bytes([9]) + bytes(31)
+            # P2-9 parity + R8-P0A fix: unknown uuid. Run the full
+            # X25519 + HMAC against the fixed INDEPENDENT dummy point
+            # so this path has the same crypto cost (timing) as the
+            # known-peer path. The dummy is NOT the basepoint: the
+            # challenge's server_pubkey equals X25519(eph_priv,
+            # basepoint), so a basepoint dummy let an attacker compute
+            # the valid HMAC proof for a NONEXISTENT uuid (auth bypass,
+            # reproduced in review). With this point no attacker-side
+            # computation can ever key the HMAC to the server's value;
+            # the None check below then rejects unconditionally.
+            client_pub = _DUMMY_UCOORD
         else:
             client_pub = auth._b64d(registered_pub_b64)
         shared = auth.x25519(eph_priv, client_pub)
@@ -1178,6 +1211,13 @@ def _verify_peer_proof(uid, registered_pub_b64, eph_priv, client_nonce,
         # legacy peers keep a real pubkey in the keystore (privkey is
         # None until first rotation - F2), so they authenticate fine.
         raise auth.AuthError("invalid_proof", "possession proof failed") from None
+    if registered_pub_b64 is None:
+        # R8-P0A: unknown uuid ALWAYS fails. The dummy comparison above
+        # burned the same crypto work for timing parity; regardless of
+        # its (impossible) outcome there is no registered key to have
+        # proven possession of, so reject with the exact wrong-proof
+        # error a registered peer gets (P2-9 indistinguishability).
+        raise auth.AuthError("invalid_proof", "possession proof mismatch")
     if hmac.compare_digest(_peer_hmac(shared, client_nonce, server_nonce, uid),
                            str(proof)):
         limiter.decay(addr[0])
@@ -1286,10 +1326,16 @@ def _serve_netmap_stream(conn, store, req, uid, addr):
         max_seconds = 300.0
     deadline = time.time() + max_seconds
     delivered = None
-    logger.info("watch_netmap stream opened for %s (since_seq=%r)", uid, since)
+    # R8-P0A: `uid` is the AUTHENTICATED ident dict from _auth_peer (the
+    # dispatch path pins identity the same way). Frames are filtered to
+    # this viewer's get_peers visibility inside the store.
+    viewer_uuid = uid["uuid"] if isinstance(uid, dict) else uid
+    logger.info("watch_netmap stream opened for %s (since_seq=%r)",
+                viewer_uuid, since)
     try:
         while True:
-            frame = store.watch_netmap(since_seq=since)
+            frame = store.watch_netmap(since_seq=since,
+                                       viewer_uuid=viewer_uuid)
             send_json(conn, frame)
             delivered = frame["seq"]
             since = delivered  # every later frame on this conn is a delta
