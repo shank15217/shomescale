@@ -274,6 +274,13 @@ class ExitStoreMixin:
                 return False, error("unknown_peer", "Unknown name or uuid",
                                     404)
             info = self.peers[uid]
+            if info.get("revoked"):
+                # R8-P0B defensive: a revoked peer cannot (re)file an exit
+                # request. The hello path already denies revoked peers;
+                # this closes the direct-call surface too.
+                return False, error("peer_revoked",
+                                    "revoked peers cannot request exit "
+                                    "duty", 403)
             rec = info.setdefault("exit_advertisement", {
                 "requested": False, "present": False, "approved": False,
                 "approved_by": None, "approval_epoch": None,
@@ -316,6 +323,12 @@ class ExitStoreMixin:
             if uid is None:
                 return False, error("unknown_peer",
                                     "Unknown exit-node owner", 404)
+            if info.get("revoked"):
+                # R8-P0B defensive: never (re)approve exit duty for a
+                # revoked node, whatever its record claims.
+                return False, error("peer_revoked",
+                                    "%s is revoked; exit approval is not "
+                                    "available to revoked peers" % name, 403)
             if self._is_directory_server_locked(name, info) and \
                     not getattr(self, "allow_directory_server_exit", False):
                 return False, error(
@@ -409,6 +422,11 @@ class ExitStoreMixin:
 
     def _serves_exit_locked(self, uid: str) -> bool:
         info = self.peers.get(uid) or {}
+        if info.get("revoked"):
+            # R8-P0B defensive gate: a revoked node never serves exit,
+            # even if a stale approved record survives a hand-edited
+            # peers.json or a pre-R8-P0B revocation.
+            return False
         rec = info.get("exit_advertisement") or {}
         if not (rec.get("approved") and rec.get("present")
                 and info.get("online")):
@@ -460,6 +478,11 @@ class ExitStoreMixin:
                     "policy grants %s no exit-node usage "
                     "(autogroup:internet)" % viewer, 403)
             target_uid, tname, tinfo = self._lookup_locked(str(node))
+            if tinfo is not None and tinfo.get("revoked"):
+                # R8-P0B defensive: never select a revoked node as exit.
+                return False, error(
+                    "exit_not_available",
+                    "exit node %s is revoked" % tname, 404)
             if tinfo is not None and target_uid and not \
                     self._serves_exit_locked(target_uid):
                 approved = bool((tinfo.get("exit_advertisement")

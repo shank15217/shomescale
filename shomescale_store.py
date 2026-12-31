@@ -722,6 +722,13 @@ class PeersStore(RoutesStoreMixin, ExitStoreMixin, DnsPolicyStoreMixin):
             self.peers[uid]["revoked"] = True
             self.peers[uid]["online"] = False
             self.peers[uid]["key_expired"] = False
+            # R8-P0B: exit approval NEVER survives revocation (the S3-B
+            # contract this closes). Drop the exit request record AND this
+            # node's own exit selection, so a revoke -> unrevoke cycle can
+            # never resurrect a previously approved (or selected) exit
+            # without a FRESH advertise + admin approve_exit.
+            self.peers[uid].pop("exit_advertisement", None)
+            self.peers[uid].pop("exit_selected", None)
             self.audit.emit("peer_revoked", device_id=uid,
                             name=self.peers[uid].get("name"))
             self._bump_unlocked()
