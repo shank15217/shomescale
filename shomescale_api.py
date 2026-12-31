@@ -54,6 +54,7 @@ from shomescale_identity import (SERVER_IDENTITY_FILE, ServerSigningKey,
                                  canonical_bytes)
 from shomescale_policy import (PolicyRejected, compile_policy,
                                parse_policy_file as shomescale_policy_parse)
+from shomescale_store_acls import AclEngine
 
 logger = logging.getLogger("shomescale-api")
 
@@ -1577,7 +1578,12 @@ def _validate_policy_candidate(store, live_path: str, data: bytes) -> None:
     WITHOUT touching it. v3 documents must compile against the live device
     facts; unparseable/v3-invalid candidates are 4xx with the precise
     engine detail. Non-v3 (legacy groups/isolate) documents keep the
-    existing shape semantics, already checked by the handler."""
+    existing shape semantics AND are checked against the legacy engine's
+    structural rules (AclEngine._parse_dict: every rule and isolate entry
+    must be a dict, groups/rules/isolate of the right container type) —
+    exactly what try_reload_acls() will enforce on the written bytes, so a
+    structurally invalid legacy document is a 4xx client error here rather
+    than a 500 rollback after the swap."""
     cand = "%s.candidate.%d.%d" % (live_path, os.getpid(),
                                    threading.get_ident())
     try:
@@ -1600,6 +1606,15 @@ def _validate_policy_candidate(store, live_path: str, data: bytes) -> None:
                                      "msg": str(err),
                                      "error_path": getattr(err, "path",
                                                            None)}) from err
+        else:
+            # Legacy candidate: the serving engine on this server is
+            # AclEngine (the store only builds a PolicyManager for v3), so
+            # enforce AclEngine's own load-time structural semantics now.
+            legacy_err = AclEngine.validate_text(
+                data.decode("utf-8", "replace"))
+            if legacy_err is not None:
+                raise ApiError(400, {"error": "policy_rejected",
+                                     "msg": legacy_err})
     finally:
         try:
             os.unlink(cand)
