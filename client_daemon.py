@@ -1096,17 +1096,25 @@ def _run_daemon(config, config_file, server_host=None, server_port=None):
     # tailnet IP (config['internal_ip']) — never from an operator flag.
     import shomescale_serve as serve
     serve_mgr = None
+    # R8-P1C: the failover-resolved ACTIVE coordinator, not the CLI-start
+    # address. The loop re-resolves every tick below; the startup CA pin
+    # and the serve policy gate must follow the same source of truth,
+    # otherwise a primary that is down at boot pins the CA / gates
+    # policies against a server we are NOT talking to.
+    startup_host, startup_port = _server()
     try:
-        fp = serve.fetch_ca(state_dir, server_host, server_port, peer_auth)
+        fp = serve.fetch_ca(state_dir, startup_host, startup_port, peer_auth)
         if fp:
             logger.info("Serve: CA pinned sha256:%s…", fp[:12])
     except Exception as e:
         logger.error("Serve: CA fetch failed: %s", e)
     try:
-        def _gate_factory(spec, _auth=peer_auth, _host=server_host,
-                          _port=server_port, _name=config["name"]):
+        def _gate_factory(spec, _auth=peer_auth, _resolve=_server,
+                          _name=config["name"]):
+            # _resolve (not a captured host) so gate policy fetches
+            # follow the ACTIVE coordinator after every rotation.
             provider = serve.make_coordinator_policy_provider(
-                _host, _port, _auth)
+                _resolve, 0, _auth)
             return serve.PolicyGate(_name, provider)
         serve_mgr = serve.ServeManager(
             state_dir, lambda: config["internal_ip"], _gate_factory)
@@ -1409,7 +1417,12 @@ def _run_daemon(config, config_file, server_host=None, server_port=None):
                         logger.info("Forced rotation requested by server: "
                                     "gen %d -> %d (client-side)",
                                     last_key_gen, keys["key_generation"])
-                        if v2_key_sync(server_host, server_port, config,
+                        # R8-P1C: the ACTIVE coordinator answered the
+                        # fetch_my_keys above — the rotation MUST go to
+                        # that same server, not the CLI-start address.
+                        # After a failover the old primary is precisely
+                        # where this request cannot be served.
+                        if v2_key_sync(active_host, active_port, config,
                                        config_file, peer_auth):
                             config = load_config(config_file)
                             last_key_gen = config.get("key_generation",

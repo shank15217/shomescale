@@ -134,6 +134,112 @@ class TestDaemonWiring:
 # S4: nat_traversal flag — inert off, beacon + aims + report_path on
 # ---------------------------------------------------------------------------
 
+class TestFailoverRequestRoutingR8P1C:
+    """R8-P1C: after a failover EVERY control request must follow the
+    ACTIVE coordinator. The forced-rotation v2_key_sync used to go to the
+    CLI-start address — precisely the dead primary after a failover."""
+
+    PRIMARY = ("127.0.0.1", 10000)
+    SECONDARY = ("127.0.0.2", 10001)
+
+    def test_rotation_goes_to_active_secondary(self, tmp_path):
+        config = dict(BASE_CONFIG, key_schema=2, servers=[
+            {"host": self.PRIMARY[0], "port": self.PRIMARY[1]},
+            {"host": self.SECONDARY[0], "port": self.SECONDARY[1]},
+        ])
+        config_file = str(tmp_path / "config.json")
+        with open(config_file, "w") as f:
+            json.dump(config, f)
+
+        sleeps = []
+        hellos = []
+        fetches = []
+        rotations = []
+
+        class _StopOnSecondSleep:
+            """tick 1 = primary down (backoff sleep passes), tick 2 =
+            secondary healthy, then the loop-end sleep stops us."""
+
+            def __init__(self, real):
+                self._real = real
+
+            def sleep(self, seconds):
+                sleeps.append(seconds)
+                if len(sleeps) >= 2:
+                    client_daemon._stop_requested = True
+
+            def __getattr__(self, name):
+                return getattr(self._real, name)
+
+        def fake_send_request(host, port, req, timeout=10, peer_auth=None):
+            if (host, port) == self.PRIMARY:
+                raise ConnectionError("fake: primary is down")
+            hellos.append((host, port))
+            if req["action"] == "hello":
+                return {"status": "ok"}
+            if req["action"] == "get_peers":
+                return {"status": "ok", "peers": list(PEERS)}
+            return {"status": "ok"}
+
+        def fake_fetch_my_keys(host, port, node_id, peer_auth=None):
+            fetches.append((host, port))
+            if (host, port) != self.SECONDARY:
+                # boot bootstrap against the startup primary: nothing due
+                return None
+            return {"rotation_required": True, "key_generation": 2}
+
+        def fake_v2_key_sync(host, port, cfg, cfg_file, auth,
+                             migrate=False):
+            # the startup LEGACY-MIGRATION sync (pre-failover, CLI address
+            # is the only known server there) is out of scope; record the
+            # loop-driven forced rotations only
+            if not migrate:
+                rotations.append((host, port))
+            return False   # keep the loop on the current config
+
+        original_stop = client_daemon._stop_requested
+        try:
+            client_daemon._stop_requested = False
+            with unittest.mock.patch.object(client_daemon, "ensure_wg"), \
+                 unittest.mock.patch.object(client_daemon, "setup_dns"), \
+                 unittest.mock.patch.object(client_daemon, "STUB_PLACER",
+                                            return_value={"ok": False,
+                                                          "reason": "test"}), \
+                 unittest.mock.patch.object(client_daemon, "STUB_UI_START",
+                                            return_value=None), \
+                 unittest.mock.patch.object(client_daemon, "fetch_my_keys",
+                                            side_effect=fake_fetch_my_keys), \
+                 unittest.mock.patch.object(client_daemon, "v2_key_sync",
+                                            side_effect=fake_v2_key_sync), \
+                 unittest.mock.patch.object(client_daemon, "get_local_ip",
+                                            return_value=None), \
+                 unittest.mock.patch.object(client_daemon, "send_request",
+                                            side_effect=fake_send_request), \
+                 unittest.mock.patch.object(client_daemon, "generate_conf",
+                                            return_value=""), \
+                 unittest.mock.patch.object(client_daemon, "wg_update"), \
+                 unittest.mock.patch.object(client_daemon,
+                                            "verify_listening_port",
+                                            return_value=True), \
+                 unittest.mock.patch.object(client_daemon, "time",
+                                            _StopOnSecondSleep(time)):
+                client_daemon.run(config, config_file,
+                                  self.PRIMARY[0], self.PRIMARY[1])
+        finally:
+            client_daemon._stop_requested = original_stop
+
+        # tick 1: primary down -> failover; tick 2: healthy secondary.
+        # (fetches[0] is the pre-loop bootstrap fetch to the startup
+        # primary — that is correct; the ROTATION must still follow the
+        # ACTIVE server the rotation_required answer came from.)
+        assert self.SECONDARY in hellos
+        assert self.SECONDARY in fetches
+        assert rotations, "forced rotation never ran"
+        assert rotations[0] == self.SECONDARY, (
+            "R8-P1C regression: rotation went to %r (CLI-start address) "
+            "instead of the active coordinator" % (rotations[0],))
+
+
 def _drive_nat(tmp_path, features=None, extra_config=None, tick_result=None):
     """One daemon loop with PathManager mocked; returns recorded requests."""
     config = dict(BASE_CONFIG, **(extra_config or {}))
