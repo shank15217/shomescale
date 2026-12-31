@@ -70,6 +70,64 @@ class TestGetLocalIP:
 
 
 # ---------------------------------------------------------------------------
+# R8-P1C: an exit/VPN default route must not turn the probe into a
+# tunnel-address detector — local_endpoint must stay a PHYSICAL address.
+# ---------------------------------------------------------------------------
+
+IFACES = {"eth0": "192.168.1.5", "wg-exit0": "100.64.0.9",
+          "wg0": "100.64.0.5", "docker0": "172.17.0.1"}
+
+
+class TestGetLocalIPTunnelSafe:
+    def _drive(self, monkeypatch, probe_ip):
+        from client_wireguard import get_local_ip
+        import client_wireguard as cw
+        monkeypatch.setattr(cw, "_iface_addresses", lambda: dict(IFACES))
+
+        class _Sock:
+            def settimeout(self, t):
+                pass
+
+            def connect(self, addr):
+                if probe_ip is None:
+                    raise OSError("no route")
+
+            def getsockname(self):
+                return (probe_ip, 41000)
+
+            def close(self):
+                pass
+        monkeypatch.setattr(cw.socket, "socket", lambda *a, **k: _Sock())
+        return get_local_ip()
+
+    def test_probe_answered_with_tunnel_ip_uses_physical(self, monkeypatch):
+        # exit ACTIVE: the route table says "source 100.64.0.9" — the old
+        # code advertised that unreachable address forever
+        assert self._drive(monkeypatch, "100.64.0.9") == "192.168.1.5"
+
+    def test_probe_on_physical_is_trusted(self, monkeypatch):
+        assert self._drive(monkeypatch, "192.168.1.5") == "192.168.1.5"
+
+    def test_probe_failure_falls_back_to_physical(self, monkeypatch):
+        assert self._drive(monkeypatch, None) == "192.168.1.5"
+
+    def test_tunnel_and_virtual_never_picked(self, monkeypatch):
+        IFACES.pop("eth0")
+        try:
+            # docker0/veth/wg* are virtual; with no physical iface left
+            # the honest answer is None, never a tunnel/docker address
+            assert self._drive(monkeypatch, "100.64.0.9") is None
+        finally:
+            IFACES["eth0"] = "192.168.1.5"
+
+    def test_pick_prefers_rfc1918(self):
+        from client_wireguard import _pick_lan
+        assert _pick_lan(["203.0.113.7", "10.1.2.3",
+                          "100.64.9.9"]) == "10.1.2.3"
+        assert _pick_lan(["100.64.9.9"]) is None  # mesh range is not LAN
+
+
+# ---------------------------------------------------------------------------
 # WG config generation with local mesh
 # ---------------------------------------------------------------------------
 

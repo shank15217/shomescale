@@ -385,6 +385,58 @@ class TestBypassPlan:
             client_exit.plan_bypass("not-an-ip", "10.0.0.1", "eth0")
 
 
+class TestEnableFailureBypassCleanupR8P1C:
+    """R8-P1C: EVERY enable refusal path must remove the WHOLE bypass it
+    installed — the DNS half (pref-101 rule + host route) included. A
+    leaked DNS bypass sits under the tunnel default route and pins the
+    OLD DNS server via the physical gateway after the exit dies."""
+
+    def test_render_refusal_with_dns_ip_leaves_zero_bypass_state(self):
+        net = FakeNet()
+        bad = dict(TARGET, endpoint="203.0.113.7;nope")  # render -> ValueError
+        res = client_exit.enable_exit(**enable_args(net, target=bad))
+        assert res["ok"] is False
+        assert any("endpoint" in r for r in res["refusals"])
+        assert [r for r in net.rules if r["priority"] in (100, 101)] == []
+        assert net.routes == []
+
+    def test_preflight_refusal_with_dns_ip_leaves_zero_bypass_state(self):
+        net = FakeNet(control_open=False)
+        res = client_exit.enable_exit(**enable_args(net))
+        assert res["ok"] is False
+        assert [r for r in net.rules if r["priority"] in (100, 101)] == []
+        assert net.routes == []
+
+    def test_disable_uses_persisted_dns_ip(self):
+        """The enable result carries the bypass's DNS IP; the state
+        round-trip must preserve it for disable (None = no DNS rule)."""
+        cfg = client_exit.update_exit_config({}, {
+            "enabled": True, "peer_name": "e", "dns_ip": "1.1.1.1"})
+        st = client_exit.load_exit_state(cfg)
+        assert st["dns_ip"] == "1.1.1.1" and st["dns_ip_persisted"] is True
+        cfg2 = client_exit.update_exit_config({}, {
+            "enabled": True, "peer_name": "e", "dns_ip": None})
+        st2 = client_exit.load_exit_state(cfg2)
+        assert st2["dns_ip"] is None and st2["dns_ip_persisted"] is True
+        # legacy state written before R8-P1C: key ABSENT -> re-detect ok
+        legacy = client_exit.load_exit_state({"exit": {"enabled": True}})
+        assert legacy["dns_ip"] is None
+        assert legacy["dns_ip_persisted"] is False
+        # and the full enable->bypass->disable cycle removes both halves
+        net = FakeNet()
+        args = enable_args(net, conf_dir=tempfile.mkdtemp(
+            prefix="s3c-dns-"))
+        res = client_exit.enable_exit(**args)
+        assert res["ok"], res
+        assert res["bypass_dns"] == "1.1.1.1"
+        assert any(r["priority"] == 101 for r in net.rules)
+        client_exit.disable_exit(conf_path=res["conf_path"],
+                                 server_ip="198.51.100.9",
+                                 dns_ip=res["bypass_dns"], run=net.run)
+        assert [r for r in net.rules if r["priority"] in (100, 101)] == []
+        assert net.routes == []
+
+
 class TestPreflight:
     def test_refuses_when_control_plane_dead(self):
         net = FakeNet(control_open=False)

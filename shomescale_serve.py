@@ -50,7 +50,7 @@ import ssl
 import tempfile
 import threading
 import time
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 import shomescale_ca
 import shared
@@ -578,9 +578,17 @@ class ServeProxy:
 # coordinator glue (used by the CLI; injected/mocked in tests)
 # ---------------------------------------------------------------------------
 
-def make_coordinator_policy_provider(server_host: str, server_port: int,
-                                     peer_auth: dict) -> Callable:
-    """get_policy -> (text, hash, devices) with its own 5 s cache."""
+def make_coordinator_policy_provider(
+        server_host: "Union[str, Callable[[], Tuple[str, int]]]",
+        server_port: int, peer_auth: dict) -> Callable:
+    """get_policy -> (text, hash, devices) with its own 5 s cache.
+
+    ``server_host`` may be a callable returning ``(host, port)``: the
+    daemon passes its FailoverManager resolver so policy fetches follow
+    the ACTIVE coordinator after a failover, never the stale CLI-start
+    address the gate was built with (R8-P1C). A plain str keeps the
+    CLI/tests behaviour byte-for-byte.
+    """
     cache: Dict[str, object] = {"at": 0.0}
     value: List = []
 
@@ -589,7 +597,9 @@ def make_coordinator_policy_provider(server_host: str, server_port: int,
         now = time.time()
         if value and now - cache["at"] < DECISION_CACHE_TTL:
             return value[0], value[1], value[2]
-        resp = authed_request(server_host, server_port,
+        host, port = (server_host() if callable(server_host)
+                      else (server_host, server_port))
+        resp = authed_request(host, port,
                               {"action": "get_policy"}, peer=peer_auth,
                               timeout=10)
         if resp.get("status") != "ok":

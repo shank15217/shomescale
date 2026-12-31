@@ -610,3 +610,32 @@ class TestCoordinatorProvider:
             "h", 1, {"uuid": "u"})
         with pytest.raises(ServeError, match="get_policy refused"):
             provider()
+
+    def test_callable_host_follows_active_server(self, monkeypatch):
+        """R8-P1C: a daemon-passed resolver must be consulted PER REQUEST
+        so policy fetches land on the ACTIVE coordinator after failover —
+        never the CLI-start address the gate was built with."""
+        import shomescale_auth
+        targets = []
+
+        def fake_authed_request(host, port, req, peer=None, timeout=None):
+            targets.append((host, port))
+            if targets[0] == ("primary", 1) and len(targets) == 1:
+                return {"status": "error", "msg": "down"}  # nothing cached
+            return {"status": "ok", "policy_text": "T", "policy_hash": "h",
+                    "devices": []}
+        monkeypatch.setattr(shomescale_auth, "authed_request",
+                            fake_authed_request)
+        active = {"server": ("primary", 1)}
+        provider = shomescale_serve.make_coordinator_policy_provider(
+            lambda: active["server"], 0, {"uuid": "u"})
+        with pytest.raises(ServeError):
+            provider()                       # primary answered, refused
+        active["server"] = ("secondary", 2)  # failover happens
+        provider()
+        assert targets == [("primary", 1), ("secondary", 2)]
+        # a plain str keeps the old (host, port) behaviour
+        provider2 = shomescale_serve.make_coordinator_policy_provider(
+            "static", 9, {"uuid": "u"})
+        provider2()
+        assert targets[-1] == ("static", 9)
