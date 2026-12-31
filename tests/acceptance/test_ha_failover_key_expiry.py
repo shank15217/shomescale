@@ -167,28 +167,53 @@ def test_ha04_watch_netmap_resume_and_same_epoch_roam(tmp_path):
     outside the window the FULL map; an endpoint roam (hello() with a new
     address, no config change, same epoch) MUST propagate — the strict
     'higher epoch only' rule is exactly what R1 D9 says fails this row."""
+    import json as _json
+
     from shomescale_store import PeersStore
 
-    acls = f_store.narrow_rule_acl_mirror(str(tmp_path))
-    store = PeersStore(str(tmp_path / "peers.json"), acls)
+    # R8-P0A: watch_netmap frames are PROJECTED through the authenticated
+    # viewer's get_peers visibility (deny-by-default, bidirectional rules,
+    # self-exclusion). The row's subject is the STREAM CONTRACT (resume-in-
+    # window DELTA; same-epoch roam propagates), so the row needs a viewer
+    # whose ACL closure covers the observed peers — the narrow one-way
+    # mirror hides every peer from every viewer once streams are ACL-true.
+    # Assertions below are unchanged from the pre-R8 row.
+    acl_doc = {
+        "groups": {
+            "g_watcher": ["watcher-node"],
+            "g_cluster": ["pi-cluster01-wg", "pi-cluster02-wg"],
+            "g_laptops": ["laptop-alice"],
+        },
+        "rules": [
+            {"action": "allow", "from": "g_watcher", "to": "g_cluster"},
+            {"action": "allow", "from": "g_cluster", "to": "g_watcher"},
+            {"action": "allow", "from": "g_watcher", "to": "g_laptops"},
+            {"action": "allow", "from": "g_laptops", "to": "g_watcher"},
+        ],
+    }
+    acl_file = tmp_path / "acls_ha04.json"
+    acl_file.write_text(_json.dumps(acl_doc, indent=2, sort_keys=True))
+    store = PeersStore(str(tmp_path / "peers.json"), str(acl_file))
+    uid_watch = store.register(
+        "watcher-node", f_store._fake_key("w0"), "127.0.0.1:40000")[1]["uuid"]
     store.register("pi-cluster01-wg", f_store._fake_key("c01"), "127.0.0.1:40001")
     store.register("pi-cluster02-wg", f_store._fake_key("c02"), "127.0.0.1:40002")
 
     # full map when no cursor given
-    full = store.watch_netmap(since_seq=None)
+    full = store.watch_netmap(since_seq=None, viewer_uuid=uid_watch)
     assert {p["name"] for p in full["peers"]} == {"pi-cluster01-wg", "pi-cluster02-wg"}
     seq0 = full["seq"]
 
     # membership change inside the window -> delta names ONLY the addition
     store.register("laptop-alice", f_store._fake_key("alice"), "127.0.0.1:40003")
-    delta = store.watch_netmap(since_seq=seq0)
+    delta = store.watch_netmap(since_seq=seq0, viewer_uuid=uid_watch)
     assert [p["name"] for p in delta["added"]] == ["laptop-alice"], \
         "resume inside window must return a delta, not %r" % (delta,)
     seq1 = full["seq"]  # membership bump happened; roam below must NOT bump it
 
     # ENDPOINT ROAM: same epoch, no membership change — must still propagate
     store.hello("pi-cluster02-wg", "203.0.113.99:55555")
-    roam_delta = store.watch_netmap(since_seq=seq1)
+    roam_delta = store.watch_netmap(since_seq=seq1, viewer_uuid=uid_watch)
     changed = {p["name"]: p["endpoint"] for p in roam_delta["updated"]}
     assert changed.get("pi-cluster02-wg") == "203.0.113.99:55555", (
         "endpoint roam at same epoch did not propagate (R1 D9) — got %r"
