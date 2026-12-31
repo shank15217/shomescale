@@ -567,13 +567,21 @@ def apparmor_confines_wg_quick(path: str = _APPARMOR_PROFILES) -> bool:
 
 def write_exit_conf(text: str, conf_dir: str = DEFAULT_CONF_DIR,
                     name: str = EXIT_CONF_NAME) -> str:
-    """Write wg-exit0.conf 0600 inside ``conf_dir``; returns the path."""
+    """Write wg-exit0.conf 0600 inside ``conf_dir``; returns the path.
+
+    R8-P1C: the temp is created 0600 AT OPEN TIME (``os.open`` with an
+    explicit mode — a plain open() honoured the daemon's umask and was
+    world-readable until the chmod), fsynced before publish, and swapped
+    with os.replace so a crash can never truncate a key-bearing conf.
+    The temp keeps the fixed ``.tmp`` name because disable sweeps it."""
     os.makedirs(conf_dir, exist_ok=True)
     path = os.path.join(conf_dir, name)
     tmp = path + ".tmp"
-    with open(tmp, "w") as f:
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
         f.write(text)
-    os.chmod(tmp, 0o600)
+        f.flush()
+        os.fsync(f.fileno())
     os.replace(tmp, path)
     return path
 
@@ -1456,9 +1464,15 @@ def enable_exit_serving(*, privkey: str, exit_ip: str,
         # between here and the unlink leaves a .sync orphan that
         # disable_exit_serving sweeps.
         sync_tmp = sync_path + ".tmp"
-        with open(sync_tmp, "w") as f:
+        # R8-P1C: 0600 AT OPEN TIME — a plain open() honoured the
+        # process umask (0 inside the daemon) and exposed the PRIVATE
+        # KEY until the chmod landed; fsync before the atomic publish.
+        _fd = os.open(sync_tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
+                      0o600)
+        with os.fdopen(_fd, "w") as f:
             f.write(_syncconf_text(conf))
-        os.chmod(sync_tmp, 0o600)
+            f.flush()
+            os.fsync(f.fileno())
         os.replace(sync_tmp, sync_path)
         sync = run(["wg", "syncconf", EXIT_INTERFACE, sync_path])
         try:
@@ -1567,7 +1581,8 @@ def disable_exit_serving(*, run: Runner = default_runner,
     # the KEY-BEARING files are applier-owned too (S4-D-3): remove the
     # conf after wg-quick down and sweep any .sync orphan a killed
     # re-apply left (zero orphans includes private-key material).
-    for stale in (conf_path, conf_path + ".sync"):
+    # R8-P1C: the .tmp of the atomic conf write is key-bearing too.
+    for stale in (conf_path, conf_path + ".sync", conf_path + ".tmp"):
         try:
             os.unlink(stale)
         except FileNotFoundError:

@@ -1916,7 +1916,13 @@ def daemonize(log_file, pid_file):
         sys.exit(1)
     os.chdir("/")
     os.setsid()
-    os.umask(0)
+    # R8-P1C: umask(0) made EVERY file the daemon created without an
+    # explicit mode (and every temp file BEFORE its chmod) world-
+    # readable — private-key-bearing WireGuard configs included. 077
+    # keeps daemon-owned state owner-only by default; key files
+    # additionally pin 0600 at creation time, so nothing may rely on
+    # the old permissive default.
+    os.umask(0o077)
     try:
         pid = os.fork()
         if pid > 0:

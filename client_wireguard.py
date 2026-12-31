@@ -313,10 +313,29 @@ def update(conf_full, conf_sync, wg_conf_file="wg0.conf"):
 
 
 def _write_conf(path, content):
-    """Write a private-key-bearing config file with owner-only perms."""
-    with open(path, "w") as f:
-        f.write(content)
-    os.chmod(path, WG_CONF_MODE)
+    """Write a private-key-bearing config file with owner-only perms.
+
+    R8-P1C: mkstemp creates 0600 IMMEDIATELY (an open(path, "w") under a
+    permissive umask — the daemon ran umask(0) — is world-readable for
+    the window between create and chmod), fsync flushes before publish,
+    and os.replace makes the swap atomic — a crash can never leave a
+    half-written wg0.conf. The temp lives beside the target (same
+    filesystem, so replace is atomic) and is swept on any failure."""
+    directory = os.path.dirname(os.path.abspath(path)) or "."
+    fd, tmp = tempfile.mkstemp(prefix=".shomescale-wgconf-", dir=directory)
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(content)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, WG_CONF_MODE)  # mkstemp is already 0600; be explicit
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def verify_listening_port(config, wg_interface=WG_INTERFACE):
