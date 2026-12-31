@@ -545,7 +545,7 @@ class RelayBServer:
             retired = self._retire_all_locked()
         # Discard queued frames (they die with the process) and join every
         # writer so no thread outlives stop() (R8-P1D).
-        for dq, th in retired:
+        for _dq, th in retired:
             if th is not None:
                 th.join(timeout=2.0)
         if self._sock is not None:
@@ -587,7 +587,7 @@ class RelayBServer:
         own cv + a socket sendto, so a join waits at most one in-flight
         send — never a control-plane deadlock."""
         me = threading.current_thread()
-        for dq, th in retired:
+        for _dq, th in retired:
             if th is not None and th is not me:
                 th.join(timeout=2.0)
 

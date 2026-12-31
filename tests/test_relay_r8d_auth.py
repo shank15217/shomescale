@@ -18,8 +18,6 @@ capped by ``max_peers`` and idle peers are GC-evicted with their writers.
 import threading
 import time
 
-import pytest
-
 import shomescale_relay as relay
 
 
@@ -137,7 +135,7 @@ class TestClosePeerScoping(_Harness):
     def test_private_close_peer_partner_allowed_third_denied(self):
         self.server = _private_server()
         a = self.client("pk-a")
-        b = self.client("pk-b")
+        self.client("pk-b")
         c = self.client("pk-c")
         for pk in ("pk-a", "pk-b"):
             self.server.register_key(pk)
