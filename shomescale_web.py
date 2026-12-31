@@ -892,7 +892,7 @@ tr.appendChild(td);tb.appendChild(tr)});
 logCursor=d.next_before_seq;
 document.getElementById('logOlder').disabled=!logCursor}).catch(function(e){msg(e.message,'err')})}
 // ---- tokens ----
-var ALL_SCOPES=['devices:read','devices:write','devices:keys','dns:read','dns:write','policy:read','policy:write','logs:read','logs:write','metrics:read','metrics:write'];
+var ALL_SCOPES=['devices:read','devices:write','dns:read','dns:write','policy:read','policy:write','logs:read','logs:write','metrics:read','metrics:write'];
 function loadScopes(){var box=document.getElementById('tokScopes');if(box.childNodes.length)return;
 ALL_SCOPES.forEach(function(s){var c=el('span','acl-chip',s);c.addEventListener('click',function(){c.classList.toggle('sel')});box.appendChild(c)})}
 function loadTokens(){api('GET','/api/v1/tokens').then(function(d){var tb=document.getElementById('tokTable');tb.textContent='';
