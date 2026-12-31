@@ -396,3 +396,77 @@ def test_pg_dns_records_and_topology_use_internal_ip(clean_pg_dsn):
     assert byname["dns-b"]["internal_ip"] == b["internal_ip"]
     assert isinstance(byname["dns-a"]["internal_ip"], str)
     assert byname["dns-a"]["online"] is True
+
+
+# -- R8-P0A: writer-lease FENCING is a refusal, not a note --------------------
+
+def _expire_pg_lease(store, holder_id):
+    """Backdate the lease so a takeover is legal (window elapsed)."""
+    conn = store._connect()
+    cur = conn.cursor()
+    cur.execute("UPDATE writer_lease SET renewed_at = %s "
+                "WHERE tailnet = %s AND holder = %s",
+                (store.clock() - 10 * 600, store._lease_tailnet, holder_id))
+    conn.commit()
+    cur.close()
+
+
+def test_pg_fenced_writer_refuses_writes_after_lease_theft(clean_pg_dsn):
+    """HIGH (R8 review): _require_writer used to set is_standby on a
+    fencing loss (LEASE_RENEW rowcount==0), log, and RETURN None - every
+    caller then performed its write on a lease it no longer held
+    (split-brain). Fencing must now RAISE StoreUnavailable and the call
+    must change nothing in the store."""
+    from shomescale_ha import StoreUnavailable
+    from shomescale_store_pg import PgStore
+
+    a = PgStore(clean_pg_dsn)          # writer
+    b = PgStore(clean_pg_dsn)          # standby
+    assert a.is_standby is False and b.is_standby is True
+
+    ok, _ = a.register("pre", "pk-pre", "203.0.113.1:51820")
+    assert ok
+
+    # b steals the lease the legal way once the window elapsed
+    _expire_pg_lease(a, a._lease_id)
+    got, why = b.acquire_writer_lease()
+    assert got, why
+    assert b.is_standby is False
+
+    # a is now FENCED. The mutation must refuse loudly (raise), NOT
+    # silently write.
+    before = a.get_status()["peers"]
+    with pytest.raises(StoreUnavailable):
+        a.register("splitbrain", "pk-sb", "203.0.113.9:51820")
+    assert a.is_standby is True, "fencing must demote to STANDBY"
+    # state unchanged by the refused call: a never wrote
+    assert a.get_status()["peers"] == before
+
+    # watch_netmap (a netmap READ behind the same writer gate) refuses too
+    with pytest.raises(StoreUnavailable):
+        a.watch_netmap(viewer_uuid="whoever")
+
+    # and the NEW writer serves normally - the refusal is fencing, not
+    # a dead store
+    ok2, resp = b.register("post", "pk-post", "203.0.113.2:51820")
+    assert ok2, resp
+
+    conn = b._connect()
+    cur = conn.cursor()
+    cur.execute("SELECT count(*) FROM peers")
+    total = cur.fetchone()[0]
+    cur.close()
+    assert total == 2, ("fenced writer leaked a write into the shared DB: "
+                        "%r rows" % (total,))
+
+
+def test_pg_healthy_writer_renew_path_unchanged(clean_pg_dsn):
+    """The fencing raise must NOT trip on a healthy holder (rowcount==1
+    renew): repeated mutations keep succeeding."""
+    from shomescale_store_pg import PgStore
+
+    a = PgStore(clean_pg_dsn)
+    for i in range(5):
+        ok, resp = a.register(f"c{i}", f"pk-{i}", "203.0.113.5:51820")
+        assert ok, resp
+    assert a.is_standby is False

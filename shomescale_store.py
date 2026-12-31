@@ -359,6 +359,34 @@ class PeersStore(RoutesStoreMixin, ExitStoreMixin, DnsPolicyStoreMixin):
             self._seq_cv.notify_all()
         return self.netmap_seq
 
+    def _netmap_visible_names_locked(self, viewer_uuid, snapshot):
+        """Names in `snapshot` this viewer may see (caller holds self.lock).
+
+        R8-P0A: watch_netmap frames must carry EXACTLY the viewer's
+        get_peers visibility. Identity is resolved by uuid only (the
+        server passes the authenticated ident); a pending_approval or
+        revoked viewer sees NOTHING (pending devices get no netmap at
+        all, R2.4). The candidate shape fed to the ACL engine carries
+        name/uuid like _peer_entry entries, so name-based rules apply
+        identically. Fails closed: unresolvable identity -> empty set.
+        Self-exclusion parity with get_peers: the viewer's OWN name is
+        always dropped (the protocol excludes self unconditionally).
+        """
+        info = self.peers.get(viewer_uuid) if viewer_uuid else None
+        if info is None:
+            return set()
+        if info.get("pending_approval") or \
+                self._is_revoked_unlocked(viewer_uuid) or \
+                self._is_expired_unlocked(viewer_uuid):
+            # Expired viewers get empty frames at store level too; the
+            # SERVER rejects the stream outright (dispatch-parity gate).
+            return set()
+        viewer_name = info["name"]
+        entries = [{"name": name, "uuid": entry.get("uuid")}
+                   for name, entry in snapshot.items()]
+        allowed = self.acls.filter_peers(viewer_name, entries)
+        return {e["name"] for e in allowed} - {viewer_name}
+
     def _netmap_snapshot_unlocked(self):
         """Netmap-visible view: name -> distributed fields.
 
@@ -369,6 +397,11 @@ class PeersStore(RoutesStoreMixin, ExitStoreMixin, DnsPolicyStoreMixin):
         snap = {}
         for uid, info in self.peers.items():
             if not info.get("online") or self._is_revoked_unlocked(uid):
+                continue
+            if info.get("key_expired") or self._is_expired_unlocked(uid):
+                # R8-P0A R2.5 containment parity (PG watch already did
+                # this): an expired node leaves the PUSHED netmap, not
+                # just the pull views; the transition ships as a removal.
                 continue
             snap[info["name"]] = {
                 "name": info["name"],
@@ -385,7 +418,7 @@ class PeersStore(RoutesStoreMixin, ExitStoreMixin, DnsPolicyStoreMixin):
         self._netmap_window.append((self.netmap_seq,
                                     self._netmap_snapshot_unlocked()))
 
-    def watch_netmap(self, since_seq=None):
+    def watch_netmap(self, since_seq=None, viewer_uuid=None):
         """Resumable netmap delivery (S6b D9).
 
         ``since_seq=None`` -> full map. Cursor inside the retained
@@ -395,6 +428,15 @@ class PeersStore(RoutesStoreMixin, ExitStoreMixin, DnsPolicyStoreMixin):
         {seq, epoch, kind}; ``seq`` advances on ANY netmap change
         (including endpoint roam at an UNCHANGED epoch), ``epoch``
         certifies policy and guards regressions only.
+
+        R8-P0A: frames are PROJECTED through the authenticated viewer's
+        get_peers visibility (ACL closure, pending/expiry/revocation,
+        self-exclusion). Snapshots are projected through the CURRENT
+        policy on every read, so the stream can never reveal a name the
+        viewer may not see right now (a peer that became hidden stops
+        appearing; its disappearance surfaces as a removal only while it
+        is still ACL-visible, which is the conservative direction).
+        An unresolvable/pending/revoked viewer gets EMPTY frames.
 
         A STANDBY answers StoreUnavailable: a standby-served netmap is
         exactly the stale data clients must never cache.
@@ -410,29 +452,36 @@ class PeersStore(RoutesStoreMixin, ExitStoreMixin, DnsPolicyStoreMixin):
             epoch = self.policy_epoch
             frame = {"seq": cur, "epoch": epoch,
                      "lease_confirmed": True}
-            if (since_seq is not None and self._netmap_window
-                    and since_seq >= self._netmap_window[0][0]
+            window = self._netmap_window
+            if (since_seq is not None and window
+                    and since_seq >= window[0][0]
                     and since_seq <= cur):
                 base = None
-                for seq_i, snap_i in self._netmap_window:
+                for seq_i, snap_i in window:
                     if seq_i == since_seq:
                         base = snap_i
                 if base is None:
-                    base = self._netmap_window[-1][1]  # since_seq == cur
-                current = self._netmap_window[-1][1]
+                    base = window[-1][1]  # since_seq == cur
+                current = window[-1][1]
+                vis = self._netmap_visible_names_locked(viewer_uuid, current)
                 added = [entry for name, entry in current.items()
-                         if name not in base]
+                         if name not in base and name in vis]
                 updated = [entry for name, entry in current.items()
-                           if name in base and entry != base[name]]
-                removed = [name for name in base if name not in current]
+                           if name in base and entry != base[name]
+                           and name in vis]
+                removed = [name for name in base
+                           if name not in current and name in vis]
                 frame.update({"kind": "delta", "added": added,
                               "updated": updated, "removed": removed})
                 return frame
             peers = [dict(entry)
-                     for entry in self._netmap_window[-1][1].values()] \
-                if self._netmap_window else []
+                     for entry in window[-1][1].values()] \
+                if window else []
             if not peers:
                 peers = list(self._netmap_snapshot_unlocked().values())
+            vis = self._netmap_visible_names_locked(
+                viewer_uuid, {p["name"]: p for p in peers})
+            peers = [p for p in peers if p["name"] in vis]
             frame.update({"kind": "full", "peers": peers})
             return frame
 

@@ -39,6 +39,7 @@ import secrets
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 from typing import Optional, Tuple
 
@@ -326,6 +327,15 @@ class CertAuthority:
         self.key_file = os.path.join(base_dir, key_name)
         self.cert_file = os.path.join(base_dir, crt_name)
         self._seed: Optional[str] = None
+        # R8-P0A: per-instance lock closing the first-issuance race. Two
+        # concurrent ca_issue/registration paths on a fresh coordinator
+        # could both pass the `initialized` check, generate two seeds and
+        # interleave writes: key file holds seed B while the cert (and the
+        # returned PEM / client pin) came from seed A - a CA whose key
+        # and certificate mismatch. init() is now serialized per instance
+        # (server._ca_for caches one instance per (dir, kind)) with a
+        # double-check, and the cert file lands atomically.
+        self._init_lock = threading.Lock()
         if os.path.exists(self.key_file):
             with open(self.key_file) as f:
                 self._seed = json.load(f).get("seed")
@@ -337,27 +347,38 @@ class CertAuthority:
         return bool(self._seed) and os.path.exists(self.cert_file)
 
     def init(self) -> str:
-        """Create the CA (idempotent). Returns the CA cert PEM."""
+        """Create the CA (idempotent, thread-safe). Returns the CA cert PEM."""
         if self.initialized:
             return self.ca_cert_pem()
-        os.makedirs(os.path.dirname(self.key_file) or ".", exist_ok=True)
-        seed = secrets.token_bytes(32)
-        seed_b64 = base64.b64encode(seed).decode()
-        pub = ed25519_pub_from_seed(seed)
-        cn = "Shomescale %s CA (%s)" % (self.kind, self.tailnet)
-        now = time.time()
-        der = _build_cert(seed_b64, cn, pub, cn, now - 60,
-                          now + CA_CERT_DAYS * 86400,
-                          serial=secrets.randbits(63) | 1, ca=True)
-        shared.write_private_json(self.key_file,
-                                  {"seed": seed_b64, "created_at": now,
-                                   "tailnet": self.tailnet})
-        pem = pem_encode("CERTIFICATE", der)
-        with open(self.cert_file, "w") as f:
-            f.write(pem)
-        os.chmod(self.cert_file, 0o644)
-        self._seed = seed_b64
-        return pem
+        with self._init_lock:
+            # Double-check under the lock: a sibling issuance path may have
+            # completed the init while we waited (R8-P0A first-issuance race
+            # - without this, two seeds are generated and key/cert mismatch).
+            if self.initialized:
+                return self.ca_cert_pem()
+            os.makedirs(os.path.dirname(self.key_file) or ".", exist_ok=True)
+            seed = secrets.token_bytes(32)
+            seed_b64 = base64.b64encode(seed).decode()
+            pub = ed25519_pub_from_seed(seed)
+            cn = "Shomescale %s CA (%s)" % (self.kind, self.tailnet)
+            now = time.time()
+            der = _build_cert(seed_b64, cn, pub, cn, now - 60,
+                              now + CA_CERT_DAYS * 86400,
+                              serial=secrets.randbits(63) | 1, ca=True)
+            shared.write_private_json(self.key_file,
+                                      {"seed": seed_b64, "created_at": now,
+                                       "tailnet": self.tailnet})
+            pem = pem_encode("CERTIFICATE", der)
+            # Atomic cert publish (temp + replace): a reader racing init()
+            # sees either no cert or the COMPLETE cert matching the key
+            # file written above - never a truncated PEM.
+            tmp = self.cert_file + ".tmp"
+            with open(tmp, "w") as f:
+                f.write(pem)
+            os.replace(tmp, self.cert_file)
+            os.chmod(self.cert_file, 0o644)
+            self._seed = seed_b64
+            return pem
 
     def ensure_init(self) -> None:
         if not self.initialized:
