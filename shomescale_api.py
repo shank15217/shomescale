@@ -1909,6 +1909,12 @@ def h_tokens_rotate(req, ctx, p, principal):
     if old.get("status") != "valid":
         raise ApiError(409, {"error": "token_not_valid",
                              "msg": "only a valid token can be rotated"})
+    # R8-P0B: rotation hands the caller a FRESH secret for this token, so
+    # the same containment as minting applies — otherwise a policy:write
+    # holder could obtain a devices:keys secret by ROTATING one instead
+    # of minting one.
+    _mint_scopes_or_deny(sorted(old.get("scopes") or []), principal,
+                         "a rotation of this token")
     try:
         days = int(body.get("days", 30))
     except (TypeError, ValueError):

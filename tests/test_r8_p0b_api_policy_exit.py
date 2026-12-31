@@ -147,6 +147,27 @@ def test_oauth_client_mint_escalation_and_subset(apih):
     assert code == 201, body
 
 
+def test_rotation_is_no_escalation_backdoor(apih):
+    # Rotating a token hands the caller a FRESH secret for it, so the
+    # containment must cover rotation too: a policy:write holder may not
+    # take over a devices:keys credential by rotating it.
+    _rec, keys_secret = apih.ctx.tokens.create(
+        "keys-admin", [api.KEYS_SCOPE, "devices:read"], 30)
+    keys_id = apih.ctx.tokens.parse_api_key(keys_secret)[0]
+    tok = _mint_key(apih, ["policy:write"])
+    code, body = apih.call("POST", "/api/v1/tokens/%s/rotate" % keys_id,
+                           {}, token=tok)
+    assert code == 403, body
+    assert body["error"] == "insufficient_scope"
+    # within one's own rank rotation still works
+    _rec2, own_secret = apih.ctx.tokens.create("ops", ["policy:write"], 30)
+    own_id = apih.ctx.tokens.parse_api_key(own_secret)[0]
+    code, body = apih.call("POST", "/api/v1/tokens/%s/rotate" % own_id,
+                           {"days": 7}, token=tok)
+    assert code == 201, body
+    assert body["token"]["scopes"] == ["policy:write"]
+
+
 def test_malformed_scope_list_still_400(apih):
     tok = _mint_key(apih, ["policy:write"])
     code, body = apih.call("POST", "/api/v1/tokens",
