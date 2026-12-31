@@ -121,6 +121,85 @@ class TestUnknownUuidAuthBypass(AuthTestBase):
         self.assertLess(t_unknown, max(t_wrong * 8.0, 0.25))
         self.assertLess(t_wrong, max(t_unknown * 8.0, 0.25))
 
+    def test_server_side_hmac_of_eph_priv_with_basepoint_always_rejected(self):
+        """ROOT-CAUSE unit guard, backend-independent.
+
+        The basepoint dummy means the server-side HMAC key for an
+        unknown uuid IS x25519(eph_priv, basepoint) == the server_pubkey
+        it just published. A pure-Python x25519 that clamps internally
+        masks the end-to-end equality on this host, but the FIX must not
+        depend on that accident: even presenting the EXACT HMAC a
+        basepoint-dummy server would accept, an unknown uuid must fail
+        (registered_pub_b64 is None => reject unconditionally).
+        """
+        import hmac as _hmac
+        import hashlib as _hashlib
+        eph_priv = os.urandom(32)
+        cn, sn = auth.new_nonce(), auth.new_nonce()
+        uid = "ffffffff-1111-2222-3333-444444444444"
+        self.assertNotIn(uid, self.srv.store.peers)
+        base_shared = auth.x25519(eph_priv, bytes([9]) + bytes(31))
+        proof = _hmac.new(base_shared,
+                          auth._transcript(b"peer", cn, sn, uid),
+                          _hashlib.sha256).hexdigest()
+
+        class _Lim:
+            @staticmethod
+            def decay(ip):
+                pass
+
+        try:
+            ident = server_mod._verify_peer_proof(
+                uid, None, eph_priv, cn, sn, proof, ("9.9.9.9", 1), _Lim,
+                self.srv.store)
+        except auth.AuthError as e:
+            self.assertEqual(e.code, "invalid_proof")
+        else:
+            self.fail("basepoint-HMAC authenticated an unknown uuid: %r"
+                      % (ident,))
+
+        # end-to-end: even a server whose os.urandom yields a KNOWN
+        # ephemeral (worst case) must reject the proof the challenge's
+        # server_pubkey enables for a nonexistent uuid.
+        fixed = os.urandom(32)
+        real_urandom = os.urandom
+
+        def fake_urandom(n):
+            return fixed if n == 32 else real_urandom(n)
+
+        with unittest.mock.patch.object(server_mod.os, "urandom",
+                                        fake_urandom):
+            client_nonce = auth.new_nonce()
+            s = socket.create_connection(("127.0.0.1", self.srv.port),
+                                         timeout=5)
+            try:
+                send_json(s, {"action": "get_peers", "auth": {
+                    "method": "wg-keyproof", "uuid": uid,
+                    "client_nonce": client_nonce}})
+                ch = recv_json(s)
+                self.assertEqual(ch.get("status"), "challenge")
+                # verify the eph really was our fixed scalar via the
+                # published pubkey, then compute the server-side HMAC
+                self.assertEqual(
+                    ch["server_pubkey"],
+                    base64.b64encode(auth.x25519_pub(fixed)).decode(),
+                    "os.urandom pin for the challenge eph failed")
+                p = _hmac.new(auth.x25519(fixed, bytes([9]) + bytes(31)),
+                              auth._transcript(b"peer", client_nonce,
+                                               ch["server_nonce"], uid),
+                              _hashlib.sha256).hexdigest()
+                send_json(s, {"action": "get_peers", "auth": {
+                    "method": "wg-keyproof", "uuid": uid,
+                    "client_nonce": client_nonce,
+                    "server_nonce": ch["server_nonce"], "proof": p}})
+                resp = recv_json(s)
+            finally:
+                s.close()
+        self.assertEqual(resp.get("status"), "error",
+                         "auth bypass: unknown uuid authenticated with "
+                         "the basepoint-derived HMAC: %r" % (resp,))
+        self.assertEqual(resp.get("code"), "invalid_proof")
+
     def test_dummy_point_is_not_basepoint_or_low_order(self):
         d = server_mod._DUMMY_UCOORD
         self.assertEqual(len(d), 32)
