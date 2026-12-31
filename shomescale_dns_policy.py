@@ -19,18 +19,19 @@ a trust boundary and flows into rendered resolver config):
         {"addr": "<ipv4[:port]>",
          "domains": ["lan", ...],            # [] = global (public path)
          "override": <bool>,                 # true: replaces upstreams
-         "use_with_exit_node": <bool>}, ...  # [unverified] until S3
+         "use_with_exit_node": <bool>}, ...  # [reserved] unwired
       ],
       "search_domains": ["<domain>", ...],   # ordered, client order wins
       "negative_ttl": <int 0..604800>,
       "rebind_protection": <bool>
     }
 
-[unverified] note: ``use_with_exit_node`` round-trips through validation,
-storage, netmap delivery and rendering, but its *behaviour* (swapping DNS
-to the exit node when one is active) is NOT implemented here — exit-node
-behaviour is S3 (card t_5a7db662). Until S3 lands the field changes
-nothing on the resolution path; do not claim parity for it.
+[reserved-field] note: ``use_with_exit_node`` round-trips through
+validation, storage, netmap delivery and rendering, but its *behaviour*
+(swapping DNS to the exit node when one is active) is NOT implemented —
+S3 shipped the wg-exit0 datapath (card t_5a7db662) without it, and the
+field remains reserved/unwired. It changes nothing on the resolution
+path; do not claim parity for it.
 """
 
 import ipaddress
@@ -413,7 +414,7 @@ def render_resolver_config(policy, upstream_ns=(), hosts_file=None,
             lines.append(f"server=/{d}/{ns.addr}#{ns.port}")
         if ns.use_with_exit_node:
             lines.append(f"# use_with_exit_node: {ns.target} "
-                         f"[unverified until S3]")
+                         f"[reserved: exit-node DNS behaviour not wired]")
 
     # Aliases -> authoritative local answers.
     for name, target in sorted(policy.aliases.items()):

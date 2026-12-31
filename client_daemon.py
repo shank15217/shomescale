@@ -643,7 +643,7 @@ def _run_daemon(config, config_file, server_host=None, server_port=None):
     HA behaviour (design §4.6.3–4.6.5):
       * ``servers[]`` failover with jittered backoff; a candidate is used
         only if its epoch >= our last_good_epoch (pinned-identity auth
-        hook lands with S0's shomescale_auth merge);
+        hook shipped with shomescale_auth in S0);
       * payloads with a lower epoch are REFUSED loudly; we keep running
         on the cached last-good peer set;
       * the last good peer set is cached on disk and re-materialised into
@@ -1266,7 +1266,7 @@ def _run_daemon(config, config_file, server_host=None, server_port=None):
             # S3-B exit node: config.json pass-through of the exit REQUEST
             # ({"advertise_exit": true}) and exit SELECTION
             # ({"exit_node": "<name|uuid>"}). Control-plane only — the
-            # wg-exit0/kill-switch datapath lands in S3-C. The server
+            # wg-exit0/kill-switch datapath shipped in S3-C. The server
             # validates both (request is telemetry; selection is checked
             # against the admin-approved set). features.json exit block
             # (default disabled) gates even the wire traffic: an

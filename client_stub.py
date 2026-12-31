@@ -146,10 +146,14 @@ def remove(addr=None, runner=None, state_path=None):
         return {"ok": True, "removed": False, "reason": "already gone"}
     rc, out = runner(["ip", "addr", "del", "%s/32" % addr,
                       "dev", STUB_INTERFACE])
-    _clear_state(state_path)
-    if rc != 0 and "Cannot assign" not in out and "not found" not in out:
+    gone = rc != 0 and ("Cannot assign" in out or "not found" in out)
+    if rc != 0 and not gone:
+        # Real failure: the /32 is still ours. Clearing state here would
+        # make every later remove answer "not placed by shomescale" and
+        # strand the address (R8-P2F). Keep the claim so a retry works.
         logger.warning("stub address removal failed (rc=%d): %s", rc, out)
         return {"ok": False, "removed": False, "reason": out.strip()}
+    _clear_state(state_path)
     logger.info("Stub address %s removed from %s", addr, STUB_INTERFACE)
     return {"ok": True, "removed": True}
 

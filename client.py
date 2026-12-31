@@ -1161,8 +1161,8 @@ def cmd_dns(args, paths):
                     print(f"  nameserver {ns['addr']:24s} for {scope}"
                           + ("  [override]" if ns.get("override") else ""))
                     if ns.get("use_with_exit_node"):
-                        print("    [unverified: exit-node behaviour lands "
-                              "with S3]")
+                        print("    [reserved: exit-node behaviour not "
+                              "wired]")
                 if policy_doc.get("search_domains"):
                     print("search:        " +
                           " ".join(policy_doc["search_domains"]))
