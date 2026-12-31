@@ -396,3 +396,126 @@ def test_pg_dns_records_and_topology_use_internal_ip(clean_pg_dsn):
     assert byname["dns-b"]["internal_ip"] == b["internal_ip"]
     assert isinstance(byname["dns-a"]["internal_ip"], str)
     assert byname["dns-a"]["online"] is True
+
+
+# -- R8-P0A: writer-lease FENCING is a refusal, not a note --------------------
+
+def _expire_pg_lease(store, holder_id):
+    """Backdate the lease so a takeover is legal (window elapsed)."""
+    conn = store._connect()
+    cur = conn.cursor()
+    cur.execute("UPDATE writer_lease SET renewed_at = %s "
+                "WHERE tailnet = %s AND holder = %s",
+                (store.clock() - 10 * 600, store._lease_tailnet, holder_id))
+    conn.commit()
+    cur.close()
+
+
+def test_pg_fenced_writer_refuses_writes_after_lease_theft(clean_pg_dsn):
+    """HIGH (R8 review): _require_writer used to set is_standby on a
+    fencing loss (LEASE_RENEW rowcount==0), log, and RETURN None - every
+    caller then performed its write on a lease it no longer held
+    (split-brain). Fencing must now RAISE StoreUnavailable and the call
+    must change nothing in the store."""
+    from shomescale_ha import StoreUnavailable
+    from shomescale_store_pg import PgStore
+
+    a = PgStore(clean_pg_dsn)          # writer
+    b = PgStore(clean_pg_dsn)          # standby
+    assert a.is_standby is False and b.is_standby is True
+
+    ok, _ = a.register("pre", "pk-pre", "203.0.113.1:51820")
+    assert ok
+
+    # b steals the lease the legal way once the window elapsed
+    _expire_pg_lease(a, a._lease_id)
+    got, why = b.acquire_writer_lease()
+    assert got, why
+    assert b.is_standby is False
+
+    # a is now FENCED. The mutation must refuse loudly (raise), NOT
+    # silently write.
+    before = a.get_status()["peers"]
+    with pytest.raises(StoreUnavailable):
+        a.register("splitbrain", "pk-sb", "203.0.113.9:51820")
+    assert a.is_standby is True, "fencing must demote to STANDBY"
+    # state unchanged by the refused call: a never wrote
+    assert a.get_status()["peers"] == before
+
+    # watch_netmap (a netmap READ behind the same writer gate) refuses too
+    with pytest.raises(StoreUnavailable):
+        a.watch_netmap(viewer_uuid="whoever")
+
+    # and the NEW writer serves normally - the refusal is fencing, not
+    # a dead store
+    ok2, resp = b.register("post", "pk-post", "203.0.113.2:51820")
+    assert ok2, resp
+
+    conn = b._connect()
+    cur = conn.cursor()
+    cur.execute("SELECT count(*) FROM peers")
+    total = cur.fetchone()[0]
+    cur.close()
+    assert total == 2, ("fenced writer leaked a write into the shared DB: "
+                        "%r rows" % (total,))
+
+
+def test_pg_healthy_writer_renew_path_unchanged(clean_pg_dsn):
+    """The fencing raise must NOT trip on a healthy holder (rowcount==1
+    renew): repeated mutations keep succeeding."""
+    from shomescale_store_pg import PgStore
+
+    a = PgStore(clean_pg_dsn)
+    for i in range(5):
+        ok, resp = a.register(f"c{i}", f"pk-{i}", "203.0.113.5:51820")
+        assert ok, resp
+    assert a.is_standby is False
+
+
+def test_watch_delta_removed_surfaces_and_no_hidden_leak_pg(clean_pg_dsn,
+                                                            tmp_path):
+    """R9 (R8-QA defect 2, PG backend): a delta frame MUST report peers
+    that vanished from the netmap (revoked) — the old vis-subset-of-
+    current predicate made `removed` unsatisfiable — while a peer the
+    viewer cannot see NEVER leaks through the removal channel, revoked
+    or not (QA probe A2j invariant)."""
+    import base64
+    import json as json_mod
+    import os
+
+    from shomescale_store_pg import PgStore
+
+    acls = tmp_path / "acls.json"
+    acls.write_text(json_mod.dumps({
+        "groups": {"g-a": ["alice"], "g-m": ["mallory"]},
+        "isolate": [{"group_a": "g-a", "group_b": "g-m"}]}))
+    store = PgStore(clean_pg_dsn, acls_file=str(acls))
+    assert store.is_standby is False
+
+    def reg(name, octet):
+        ok, r = store.register(name,
+                               base64.b64encode(os.urandom(32)).decode(),
+                               "10.0.0.%d:51820" % octet)
+        assert ok, r
+        return r["uuid"]
+
+    alice = reg("alice", 2)
+    reg("bob", 3)
+    reg("mallory", 4)
+
+    f0 = store.watch_netmap(viewer_uuid=alice)
+    names = {p["name"] for p in f0["peers"]}
+    assert "bob" in names and "mallory" not in names, names
+
+    ok, _ = store.revoke_peer("mallory")
+    assert ok
+    d = store.watch_netmap(since_seq=f0["seq"], viewer_uuid=alice)
+    assert d["kind"] == "delta"
+    assert "mallory" not in d["removed"] and \
+        "mallory" not in {p["name"] for p in d["added"] + d["updated"]}, d
+
+    ok, _ = store.revoke_peer("bob")
+    assert ok
+    d2 = store.watch_netmap(since_seq=f0["seq"], viewer_uuid=alice)
+    assert "bob" in d2["removed"], \
+        "revoked ACL-visible peer must reach the PG stream: %r" % d2

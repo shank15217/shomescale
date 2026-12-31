@@ -37,11 +37,13 @@ def test_g5_no_process_name_killing():
     # Scope is *repo sources*: vendored interpreter trees are excluded like
     # .git already is (a project-local uv/.venv shipped a mypyc module whose
     # process-kill local variable matched the literal on any `uv run` gate
-    # box — t_478bb840).
+    # box — t_478bb840). .worktrees holds full checkouts of sibling branches
+    # and must not pollute the scan either (t_901c026e).
     for pattern in (GREP_A, GREP_B):
         r = subprocess.run(["grep", "-rnE", pattern, "--include=*.py",
                             "--exclude-dir=.git", "--exclude-dir=.venv",
-                            "--exclude-dir=node_modules", "."],
+                            "--exclude-dir=node_modules",
+                            "--exclude-dir=.worktrees", "."],
                            cwd=REPO_ROOT, capture_output=True, text=True)
         assert r.returncode == 1, (
             "G5 tripwire: process-name kill invocation found:\n" + r.stdout)

@@ -287,13 +287,12 @@ class TestKeyMaterial(ConsoleCase):
         # Console session never holds devices:keys (asserted in
         # test_console_session_has_no_keys_scope); an API key WITH the
         # scope does see pubkey.
-        code, data, _ = self.h.api(
-            "POST", "/api/v1/tokens",
-            {"name": "keys-admin", "scopes": ["devices:read",
-                                              api.KEYS_SCOPE],
-             "days": 1})
-        self.assertEqual(code, 201)
-        key = data["api_key"]
+        # R8-P0B: the console can no longer MINT a devices:keys credential
+        # (that WAS the scope-escalation finding) — the keys-admin key is
+        # bootstrapped directly in the store, as an operator bootstrap
+        # path would, and the redaction contract below is unchanged.
+        _rec, key = self.h.ctx.tokens.create(
+            "keys-admin", [api.KEYS_SCOPE, "devices:read"], 1)
         code, _, listed = self.h.req(
             "GET", "/api/v1/devices", bearer=key)
         self.assertEqual(code, 200)
@@ -305,6 +304,14 @@ class TestKeyMaterial(ConsoleCase):
     def test_console_session_has_no_keys_scope(self):
         self.assertNotIn(api.KEYS_SCOPE, web.CONSOLE_SCOPES)
         self.assertIn(api.KEYS_SCOPE, api.ALL_SCOPES)
+        # R8-P0B: and the console session cannot MINT that scope either —
+        # the token-creation endpoint enforces requested <= principal.
+        code, body, _ = self.h.api(
+            "POST", "/api/v1/tokens",
+            {"name": "escalation", "scopes": [api.KEYS_SCOPE]})
+        self.assertEqual(code, 403)
+        self.assertEqual(body["error"], "insufficient_scope")
+        self.assertIn(api.KEYS_SCOPE, body["missing_scopes"])
 
     def test_no_response_anywhere_carries_private_key_material(self):
         # Walk every GET route (plus device routes) with the console

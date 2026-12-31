@@ -359,6 +359,90 @@ class PeersStore(RoutesStoreMixin, ExitStoreMixin, DnsPolicyStoreMixin):
             self._seq_cv.notify_all()
         return self.netmap_seq
 
+    def _netmap_viewer_name_locked(self, viewer_uuid):
+        """Canonical name of an entitled viewer, or None when the viewer
+        must see nothing (unresolvable, pending, revoked, lazily
+        expired). Shared fail-closed gate for added/updated AND removal
+        projection (caller holds self.lock)."""
+        info = self.peers.get(viewer_uuid) if viewer_uuid else None
+        if info is None:
+            return None
+        if info.get("pending_approval") or \
+                self._is_revoked_unlocked(viewer_uuid) or \
+                self._is_expired_unlocked(viewer_uuid):
+            # Expired viewers get empty frames at store level too; the
+            # SERVER rejects the stream outright (dispatch-parity gate).
+            return None
+        return info["name"]
+
+    def _netmap_candidate_visible_locked(self, uid):
+        """Per-CANDIDATE current-state gate mirroring get_peers exactly
+        (caller holds self.lock): pending_approval (R2.4 invisible to
+        everyone), revoked, and key-expired — flagged OR lazily flipped
+        since the window snapshot was recorded — are invisible to ALL
+        viewers (R8-QA defect 1: candidate state must be re-checked at
+        READ time, not only at snapshot time)."""
+        info = self.peers.get(uid) if uid else None
+        if info is None:
+            return False
+        if info.get("pending_approval"):
+            return False
+        if self._is_revoked_unlocked(uid):
+            return False
+        if info.get("key_expired") or self._is_expired_unlocked(uid):
+            return False
+        return True
+
+    def _netmap_visible_names_locked(self, viewer_uuid, snapshot):
+        """Names in `snapshot` this viewer may see (caller holds self.lock).
+
+        R8-P0A: watch_netmap frames must carry EXACTLY the viewer's
+        get_peers visibility. Identity is resolved by uuid only (the
+        server passes the authenticated ident); a pending_approval or
+        revoked viewer sees NOTHING (pending devices get no netmap at
+        all, R2.4). Candidates pass the SAME per-candidate gates
+        get_peers applies (pending/expiry/revocation, CURRENT state at
+        read time — R8-QA defect 1) before the ACL closure. The
+        candidate shape fed to the ACL engine carries name/uuid like
+        _peer_entry entries, so name-based rules apply identically.
+        Fails closed: unresolvable identity -> empty set.
+        Self-exclusion parity with get_peers: the viewer's OWN name is
+        always dropped (the protocol excludes self unconditionally).
+        """
+        viewer_name = self._netmap_viewer_name_locked(viewer_uuid)
+        if viewer_name is None:
+            return set()
+        entries = [{"name": name, "uuid": entry.get("uuid")}
+                   for name, entry in snapshot.items()
+                   if self._netmap_candidate_visible_locked(
+                       entry.get("uuid"))]
+        allowed = self.acls.filter_peers(viewer_name, entries)
+        return {e["name"] for e in allowed} - {viewer_name}
+
+    def _netmap_removed_names_locked(self, viewer_uuid, base, current):
+        """Names that vanished base -> current AND remain ACL-visible to
+        the viewer RIGHT NOW (caller holds self.lock).
+
+        R8-QA defect 2: gone names are, by construction, absent from
+        `current`, so gating removals on the current-snapshot visibility
+        set is unsatisfiable and the delta could never report a removal.
+        Removal visibility is computed over `base` instead: each gone
+        name is re-checked through the CURRENT ACL policy (a peer the
+        viewer may not see stays absent from the delta — hidden-peer
+        non-leak invariant, QA probe A2j), the conservative direction
+        already documented on watch_netmap. Viewer-state gates are the
+        same fail-closed ones as every other projection.
+        """
+        viewer_name = self._netmap_viewer_name_locked(viewer_uuid)
+        if viewer_name is None:
+            return []
+        gone = [{"name": name, "uuid": entry.get("uuid")}
+                for name, entry in base.items() if name not in current]
+        if not gone:
+            return []
+        allowed = self.acls.filter_peers(viewer_name, gone)
+        return [e["name"] for e in allowed if e["name"] != viewer_name]
+
     def _netmap_snapshot_unlocked(self):
         """Netmap-visible view: name -> distributed fields.
 
@@ -369,6 +453,18 @@ class PeersStore(RoutesStoreMixin, ExitStoreMixin, DnsPolicyStoreMixin):
         snap = {}
         for uid, info in self.peers.items():
             if not info.get("online") or self._is_revoked_unlocked(uid):
+                continue
+            if info.get("pending_approval"):
+                # R2.4: a pending device is invisible to EVERYONE until
+                # an operator approves it — it must not even enter the
+                # windowed snapshots that full frames and deltas diff
+                # over (R8-QA defect 1: real approval-gated enroll
+                # leaked `carol` into other viewers' frames).
+                continue
+            if info.get("key_expired") or self._is_expired_unlocked(uid):
+                # R8-P0A R2.5 containment parity (PG watch already did
+                # this): an expired node leaves the PUSHED netmap, not
+                # just the pull views; the transition ships as a removal.
                 continue
             snap[info["name"]] = {
                 "name": info["name"],
@@ -385,7 +481,7 @@ class PeersStore(RoutesStoreMixin, ExitStoreMixin, DnsPolicyStoreMixin):
         self._netmap_window.append((self.netmap_seq,
                                     self._netmap_snapshot_unlocked()))
 
-    def watch_netmap(self, since_seq=None):
+    def watch_netmap(self, since_seq=None, viewer_uuid=None):
         """Resumable netmap delivery (S6b D9).
 
         ``since_seq=None`` -> full map. Cursor inside the retained
@@ -395,6 +491,20 @@ class PeersStore(RoutesStoreMixin, ExitStoreMixin, DnsPolicyStoreMixin):
         {seq, epoch, kind}; ``seq`` advances on ANY netmap change
         (including endpoint roam at an UNCHANGED epoch), ``epoch``
         certifies policy and guards regressions only.
+
+        R8-P0A: frames are PROJECTED through the authenticated viewer's
+        get_peers visibility (ACL closure, pending/expiry/revocation,
+        self-exclusion). Snapshots are projected through the CURRENT
+        policy AND the CURRENT per-candidate state on every read, so
+        the stream can never reveal a name the viewer may not see right
+        now (pending, revoked or lazily expired candidates are dropped
+        even when they ride a retained-window snapshot — R8-QA defect
+        1). Peers that vanish from the netmap surface in the delta's
+        ``removed`` list while they remain ACL-visible to the viewer
+        (visibility of gone names is checked over the base snapshot;
+        a peer the viewer may not see stays absent from the delta
+        entirely — the conservative direction; R8-QA defect 2).
+        An unresolvable/pending/revoked viewer gets EMPTY frames.
 
         A STANDBY answers StoreUnavailable: a standby-served netmap is
         exactly the stale data clients must never cache.
@@ -410,29 +520,36 @@ class PeersStore(RoutesStoreMixin, ExitStoreMixin, DnsPolicyStoreMixin):
             epoch = self.policy_epoch
             frame = {"seq": cur, "epoch": epoch,
                      "lease_confirmed": True}
-            if (since_seq is not None and self._netmap_window
-                    and since_seq >= self._netmap_window[0][0]
+            window = self._netmap_window
+            if (since_seq is not None and window
+                    and since_seq >= window[0][0]
                     and since_seq <= cur):
                 base = None
-                for seq_i, snap_i in self._netmap_window:
+                for seq_i, snap_i in window:
                     if seq_i == since_seq:
                         base = snap_i
                 if base is None:
-                    base = self._netmap_window[-1][1]  # since_seq == cur
-                current = self._netmap_window[-1][1]
+                    base = window[-1][1]  # since_seq == cur
+                current = window[-1][1]
+                vis = self._netmap_visible_names_locked(viewer_uuid, current)
                 added = [entry for name, entry in current.items()
-                         if name not in base]
+                         if name not in base and name in vis]
                 updated = [entry for name, entry in current.items()
-                           if name in base and entry != base[name]]
-                removed = [name for name in base if name not in current]
+                           if name in base and entry != base[name]
+                           and name in vis]
+                removed = self._netmap_removed_names_locked(
+                    viewer_uuid, base, current)
                 frame.update({"kind": "delta", "added": added,
                               "updated": updated, "removed": removed})
                 return frame
             peers = [dict(entry)
-                     for entry in self._netmap_window[-1][1].values()] \
-                if self._netmap_window else []
+                     for entry in window[-1][1].values()] \
+                if window else []
             if not peers:
                 peers = list(self._netmap_snapshot_unlocked().values())
+            vis = self._netmap_visible_names_locked(
+                viewer_uuid, {p["name"]: p for p in peers})
+            peers = [p for p in peers if p["name"] in vis]
             frame.update({"kind": "full", "peers": peers})
             return frame
 
@@ -722,6 +839,13 @@ class PeersStore(RoutesStoreMixin, ExitStoreMixin, DnsPolicyStoreMixin):
             self.peers[uid]["revoked"] = True
             self.peers[uid]["online"] = False
             self.peers[uid]["key_expired"] = False
+            # R8-P0B: exit approval NEVER survives revocation (the S3-B
+            # contract this closes). Drop the exit request record AND this
+            # node's own exit selection, so a revoke -> unrevoke cycle can
+            # never resurrect a previously approved (or selected) exit
+            # without a FRESH advertise + admin approve_exit.
+            self.peers[uid].pop("exit_advertisement", None)
+            self.peers[uid].pop("exit_selected", None)
             self.audit.emit("peer_revoked", device_id=uid,
                             name=self.peers[uid].get("name"))
             self._bump_unlocked()
@@ -889,6 +1013,10 @@ class PeersStore(RoutesStoreMixin, ExitStoreMixin, DnsPolicyStoreMixin):
 
         S6b: registration is a WRITE — a standby without the writer lease
         refuses with 503 naming the lease, and never touches the file.
+
+        R2.4: with the device-approval gate ON the new entry is created
+        pending_approval — returned as such and invisible to every other
+        viewer (get_peers AND watch_netmap) until approve_device.
         """
         endpoint = shared.canonical_ipv4_endpoint(endpoint)
         if endpoint is None:
@@ -932,6 +1060,15 @@ class PeersStore(RoutesStoreMixin, ExitStoreMixin, DnsPolicyStoreMixin):
                 return False, {"status": "error", "code": "bad_request",
                                "msg": str(e)}
             now = self.clock()
+            # R9 (R8-QA defect 1): the R2.4 approval gate must gate the
+            # LEGACY enrollment path too — server.py:909 still registers
+            # legacy peers through HERE, so with the gate ON a legacy
+            # enroll used to bypass approval entirely (and the pending
+            # device then rode watch_netmap frames, invisible only to
+            # get_peers). Same semantics as register_v2: entry is
+            # created online but flagged pending_approval, invisible to
+            # EVERYONE until an operator approves it (R2.4).
+            pending = bool(self.require_device_approval)
             self.peers[node_uuid] = {
                 "name": name,
                 "uuid": node_uuid,
@@ -940,6 +1077,7 @@ class PeersStore(RoutesStoreMixin, ExitStoreMixin, DnsPolicyStoreMixin):
                 "local_endpoint": local_endpoint,
                 "internal_ip": internal_ip,
                 "online": True,
+                "pending_approval": pending,
                 "last_hello": now,
                 "last_seen": now,
                 "registered_at": now,
@@ -958,7 +1096,7 @@ class PeersStore(RoutesStoreMixin, ExitStoreMixin, DnsPolicyStoreMixin):
             self._bump_unlocked()
 
         return True, {
-            "status": "ok",
+            "status": "pending_approval" if pending else "ok",
             "internal_ip": internal_ip,
             "uuid": node_uuid,
             "name": name,

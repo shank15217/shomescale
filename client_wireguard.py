@@ -11,11 +11,13 @@ RELAY_TLS > BLOCKED). Bring-up starts at the control-plane endpoint
 (RELAY_TLS) and promotes up the ladder on handshake/transfer evidence.
 """
 
+import fcntl
 import ipaddress
 import logging
 import os
 import re
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -101,19 +103,110 @@ def generate_keys():
     return privkey, pubkey
 
 
+# R8-P1C: interfaces that carry TUNNELLED addresses. The UDP-connect
+# probe asks the ROUTE table which SOURCE it would use — with an exit /
+# VPN default route (wg-exit0 ::/0) that answer is the TUNNEL address
+# (100.64.x): LAN peers can never reach it, yet it used to be persisted
+# and advertised as local_endpoint (and folded into local_subnet).
+# Resolution therefore accepts the probe only when it lands on a
+# PHYSICAL interface, otherwise derives the address from physical
+# interfaces only.
+_TUNNEL_PREFIXES = ("wg", "tun", "tap")
+# virtual LAN segments (docker networks, container veth peers, Kubernetes
+# cni, libvirt) that must not masquerade as the node's LAN endpoint.
+# br0/br1 (user-managed bridges, e.g. on a Proxmox host) are REAL LAN
+# segments and deliberately NOT excluded — only docker's br-<hex>.
+_VIRTUAL_PREFIXES = _TUNNEL_PREFIXES + ("docker", "veth", "br-", "virbr",
+                                        "kube", "flannel", "cni", "dummy",
+                                        "tap")
+_CGNAT = ipaddress.ip_network("100.64.0.0/10")   # mesh range
+_SIOCGIFADDR = 0x8915
+
+
+def _iface_addresses():
+    """{iface: ipv4} for every non-lo interface via SIOCGIFADDR ioctl.
+
+    Returns None when enumeration is impossible (no /sys/class/net, no
+    AF_INET socket) so the caller can fall back to the pre-fix bare
+    probe instead of degrading to nothing."""
+    try:
+        names = sorted(os.listdir("/sys/class/net"))
+    except OSError:
+        return None
+    addrs = {}
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    except Exception:
+        return None
+    try:
+        for name in names:
+            if name == "lo":
+                continue
+            try:
+                raw = fcntl.ioctl(
+                    s.fileno(), _SIOCGIFADDR,
+                    struct.pack("256s", name[:15].encode()))[20:24]
+                addrs[name] = socket.inet_ntoa(raw)
+            except Exception:
+                continue   # down / no IPv4 / fake fileno
+    finally:
+        try:
+            s.close()
+        except Exception:
+            pass
+    return addrs
+
+
+def _pick_lan(addrs):
+    """Deterministic LAN pick: RFC1918 first, then lowest address.
+    Mesh/CGNAT-range addresses (100.64/10) are never LAN endpoints."""
+    ranked = []
+    for ip in addrs:
+        try:
+            a = ipaddress.ip_address(ip)
+        except ValueError:
+            continue
+        if a.version == 4 and a in _CGNAT:
+            continue
+        ranked.append((0 if a.is_private else 1, a.packed))
+    if not ranked:
+        return None
+    return socket.inet_ntoa(min(ranked)[1])
+
+
 def get_local_ip():
     """Detect the local LAN IP address (not the WireGuard one).
 
     Creates a UDP socket to an external address (no traffic sent) to
-    determine which interface the OS would use. Returns None on failure.
+    determine which interface the OS would use; the answer is then
+    CROSS-CHECKED against the interface table (R8-P1C) so a tunnel
+    address under an exit/VPN default route can never be advertised.
+    Returns None on failure.
     """
     try:
-        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        s.settimeout(2)
-        s.connect(("8.8.8.8", 80))
-        local_ip = s.getsockname()[0]
-        s.close()
-        return local_ip
+        probe_ip = None
+        try:
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            s.settimeout(2)
+            s.connect(("8.8.8.8", 80))
+            probe_ip = s.getsockname()[0]
+            s.close()
+        except Exception:
+            probe_ip = None
+        addrs = _iface_addresses()
+        if addrs is None:
+            return probe_ip          # enumeration impossible: old behaviour
+        phys = {n: ip for n, ip in addrs.items()
+                if not n.startswith(_VIRTUAL_PREFIXES)}
+        if probe_ip and probe_ip in phys.values():
+            return probe_ip          # probe agrees with a physical iface
+        if probe_ip and probe_ip not in addrs.values():
+            # not attributable to ANY local interface (containers, mocks):
+            # trust it rather than regress working setups
+            return probe_ip
+        # The probe answered with a TUNNEL interface address (exit/VPN
+        # active) or failed: derive from physical interfaces only.
+        return _pick_lan(phys.values())
     except Exception:
         return None
 
@@ -313,10 +406,29 @@ def update(conf_full, conf_sync, wg_conf_file="wg0.conf"):
 
 
 def _write_conf(path, content):
-    """Write a private-key-bearing config file with owner-only perms."""
-    with open(path, "w") as f:
-        f.write(content)
-    os.chmod(path, WG_CONF_MODE)
+    """Write a private-key-bearing config file with owner-only perms.
+
+    R8-P1C: mkstemp creates 0600 IMMEDIATELY (an open(path, "w") under a
+    permissive umask — the daemon ran umask(0) — is world-readable for
+    the window between create and chmod), fsync flushes before publish,
+    and os.replace makes the swap atomic — a crash can never leave a
+    half-written wg0.conf. The temp lives beside the target (same
+    filesystem, so replace is atomic) and is swept on any failure."""
+    directory = os.path.dirname(os.path.abspath(path)) or "."
+    fd, tmp = tempfile.mkstemp(prefix=".shomescale-wgconf-", dir=directory)
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(content)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, WG_CONF_MODE)  # mkstemp is already 0600; be explicit
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def verify_listening_port(config, wg_interface=WG_INTERFACE):

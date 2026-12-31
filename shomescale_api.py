@@ -52,6 +52,9 @@ from typing import Callable, Dict, List, Optional, Tuple
 import shomescale_audit
 from shomescale_identity import (SERVER_IDENTITY_FILE, ServerSigningKey,
                                  canonical_bytes)
+from shomescale_policy import (PolicyRejected, compile_policy,
+                               parse_policy_file as shomescale_policy_parse)
+from shomescale_store_acls import AclEngine
 
 logger = logging.getLogger("shomescale-api")
 
@@ -111,6 +114,30 @@ def _forbidden_scope(scope: str) -> "ApiError":
 def valid_scopes(scopes) -> bool:
     return bool(isinstance(scopes, list) and scopes
                 and all(s in ALL_SCOPES for s in scopes))
+
+
+def _mint_scopes_or_deny(requested, principal: dict, what: str) -> List[str]:
+    """R8-P0B: a credential may only mint credentials it could already use.
+
+    Without this containment, ANY policy:write token — or any console
+    session — could mint a devices:keys credential (or any other scope)
+    and escalate itself from policy management to private-key material.
+    Well-formed-but-escalating requests are 403 insufficient_scope naming
+    the missing scopes; malformed scope lists stay 400 bad_request.
+    """
+    if not valid_scopes(requested):
+        raise ApiError(400, {"error": "bad_request",
+                             "msg": f"scopes must be a non-empty subset "
+                                    f"of {sorted(ALL_SCOPES)}"})
+    principal_scopes = set(principal.get("scopes") or ())
+    missing = sorted(set(requested) - principal_scopes)
+    if missing:
+        raise ApiError(403, {"error": "insufficient_scope",
+                             "missing_scopes": missing,
+                             "msg": f"cannot mint {what} with scopes the "
+                                    f"caller does not itself hold: "
+                                    f"{', '.join(missing)}"})
+    return sorted(set(requested))
 
 
 # ---------------------------------------------------------------------------
@@ -828,6 +855,10 @@ class ApiContext:
         self.dispatcher = WebhookDispatcher(self.webhooks)
         self.dns = DnsDocument(os.path.join(data_dir, DNSDOC_FILE))
         self.policy_versions = PolicyVersions(data_dir)
+        # R8-P0B: serialises validate->snapshot->replace->reload for the
+        # live policy FILE within this process (HA cross-process is the
+        # writer lease's job — see _require_policy_writer).
+        self.policy_write_lock = threading.Lock()
         self.audit = shomescale_audit.AuditChain(
             os.path.join(data_dir, shomescale_audit.AUDIT_FILENAME))
         self.requests_total = 0
@@ -1490,7 +1521,7 @@ def h_dns_prefs_put(req, ctx, p, principal):
 @route("GET", "/policy", "policy:read", False)
 def h_policy_get(req, ctx, p, principal):
     store = _store_or_503(ctx)
-    path = store.acls.acls_file
+    path = _policy_path(store)
     doc = {"groups": {}, "isolate": []}
     if path and os.path.exists(path):
         try:
@@ -1502,31 +1533,163 @@ def h_policy_get(req, ctx, p, principal):
     return 200, {"document": doc, "epoch": store.epoch}
 
 
+# ---------------------------------------------------------------------------
+# R8-P0B: policy document commit machinery (PUT and revert share it).
+#
+# The OLD flow wrote the candidate to the live path (tmp+os.replace) BEFORE
+# any validation, then called store.reload_acls() and IGNORED its False.
+# An invalid v3 document therefore stayed on disk behind a 200: the engine
+# kept serving last-good only until the NEXT restart, where
+# PolicyEngine.deny_all() turned the typo into a tailnet-wide outage. The
+# new flow is validate-then-swap: compile the candidate from a temp file,
+# touch the live file only once it compiles, honour the writer lease, and
+# ROLL the bytes back if the engine still refuses to reload.
+# ---------------------------------------------------------------------------
+
+def _policy_path(store) -> Optional[str]:
+    """Live policy path, for BOTH engine flavours. A PolicyEngine (v3)
+    carries no .acls_file — the PolicyManager owns the path there."""
+    path = getattr(store.acls, "acls_file", None)
+    if path:
+        return path
+    mgr = getattr(store, "policy_manager", None)
+    return getattr(mgr, "path", None) if mgr is not None else None
+
+
+def _require_policy_writer(store, action: str) -> None:
+    """Policy files are tailnet state: a standby front that does not hold
+    the writer lease MUST NOT replace the live document (two writers on one
+    file is exactly what S6b exists to prevent)."""
+    gate = getattr(store, "_require_writer", None)
+    if gate is None:
+        return
+    ref = gate(action)
+    if ref:
+        _ok, payload = ref
+        raise ApiError(int(payload.get("code") or 503),
+                       {"error": str(payload.get("reason")
+                                     or "writer_lease_unconfirmed"),
+                        "msg": str(payload.get("msg")
+                                   or "writer lease not held")})
+
+
+def _validate_policy_candidate(store, live_path: str, data: bytes) -> None:
+    """Compile the candidate document from a temp sibling of the live file
+    WITHOUT touching it. v3 documents must compile against the live device
+    facts; unparseable/v3-invalid candidates are 4xx with the precise
+    engine detail. Non-v3 (legacy groups/isolate) documents keep the
+    existing shape semantics AND are checked against the legacy engine's
+    structural rules (AclEngine._parse_dict: every rule and isolate entry
+    must be a dict, groups/rules/isolate of the right container type) —
+    exactly what try_reload_acls() will enforce on the written bytes, so a
+    structurally invalid legacy document is a 4xx client error here rather
+    than a 500 rollback after the swap."""
+    cand = "%s.candidate.%d.%d" % (live_path, os.getpid(),
+                                   threading.get_ident())
+    try:
+        with open(cand, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        try:
+            doc = shomescale_policy_parse(cand)[0]
+        except PolicyRejected as err:
+            raise ApiError(400, {"error": "policy_rejected",
+                                 "msg": str(err)}) from err
+        if isinstance(doc, dict) and doc.get("version") == 3:
+            devices_fn = getattr(store, "_policy_devices", None)
+            try:
+                compile_policy(cand,
+                               devices=devices_fn() if devices_fn else [])
+            except PolicyRejected as err:
+                raise ApiError(422, {"error": "policy_rejected",
+                                     "msg": str(err),
+                                     "error_path": getattr(err, "path",
+                                                           None)}) from err
+        else:
+            # Legacy candidate: the serving engine on this server is
+            # AclEngine (the store only builds a PolicyManager for v3), so
+            # enforce AclEngine's own load-time structural semantics now.
+            legacy_err = AclEngine.validate_text(
+                data.decode("utf-8", "replace"))
+            if legacy_err is not None:
+                raise ApiError(400, {"error": "policy_rejected",
+                                     "msg": legacy_err})
+    finally:
+        try:
+            os.unlink(cand)
+        except OSError:
+            pass
+
+
+def _atomic_write_policy(path: str, data: bytes) -> None:
+    tmp = "%s.tmp.%d.%d" % (path, os.getpid(), threading.get_ident())
+    with open(tmp, "wb") as f:
+        f.write(data)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
+def _commit_policy_document(ctx: "ApiContext", store, data: bytes,
+                            principal: dict, cause: str) -> dict:
+    """Lease-gated, validate-then-swap write of a policy document.
+
+    Returns the snapshot entry for the document this write displaces
+    ({} when the live file did not exist). Raises 4xx/5xx ApiError on any
+    rejection WITHOUT leaving new bytes on the live path; if the engine
+    still refuses the freshly-written (compiled-clean) document, the
+    previous bytes are restored and a 500 is returned."""
+    path = _policy_path(store)
+    if not path:
+        raise ApiError(409, {"error": "policy_file_unconfigured",
+                             "msg": "server has no --acls path"})
+    _require_policy_writer(store, cause)
+    _validate_policy_candidate(store, path, data)
+    with ctx.policy_write_lock:
+        try:
+            with open(path, "rb") as f:
+                previous = f.read()
+        except OSError:
+            previous = None
+        superseded = ctx.policy_versions.snapshot_file(path, principal,
+                                                       cause) or {}
+        _atomic_write_policy(path, data)
+        ok, res = store.try_reload_acls()
+        if not ok:
+            if previous is not None:
+                _atomic_write_policy(path, previous)
+                store.try_reload_acls()
+            raise ApiError(500, {
+                "error": "policy_reload_failed",
+                "msg": "policy engine refused the written document; the "
+                       "previous bytes have been restored",
+                "detail": res})
+        if getattr(store, "policy_manager", None) is None:
+            # Legacy AclEngine path: reload_and_diff() does NOT bump the
+            # store epoch the way reload_acls() did; keep that contract.
+            store.next_epoch()
+    return superseded
+
+
 @route("PUT", "/policy", "policy:write", True)
 def h_policy_put(req, ctx, p, principal):
     store = _store_or_503(ctx)
     doc = req.json()  # must be the ACL JSON object itself
-    if not isinstance(doc.get("groups", {}), dict) or not isinstance(
+    if not isinstance(doc, dict) or not isinstance(doc.get("groups", {}),
+                                                  dict) or not isinstance(
             doc.get("isolate", []), list):
         raise ApiError(400, {"error": "bad_request",
                              "msg": "policy document needs dict "
                                     "'groups' and list 'isolate'"})
-    path = store.acls.acls_file
-    if not path:
-        raise ApiError(409, {"error": "policy_file_unconfigured",
-                             "msg": "server has no --acls path"})
-    superseded = ctx.policy_versions.snapshot_file(
-        path, principal, "replaced-by-PUT")
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(doc, f, indent=2)
-    os.replace(tmp, path)
-    store.reload_acls()
+    superseded = _commit_policy_document(
+        ctx, store, (json.dumps(doc, indent=2) + "\n").encode("utf-8"),
+        principal, "replaced-by-PUT")
     # Link the audit record to the version this write displaced, so the
     # console audit view can offer "undo to here" (revert-from-audit).
-    req.audit_detail = {"superseded_version": (superseded or {}).get("id")}
+    req.audit_detail = {"superseded_version": superseded.get("id")}
     return 200, {"updated": True, "epoch": store.epoch,
-                 "superseded_version": (superseded or {}).get("id")}
+                 "superseded_version": superseded.get("id")}
 
 
 # --- policy history & revert (P6) -------------------------------------------
@@ -1653,26 +1816,19 @@ def h_policy_revert(req, ctx, p, principal):
                              "msg": "body needs string 'version'"})
     entry = ctx.policy_versions.get_entry(version_id)
     restore = ctx.policy_versions.read_bytes(entry)
-    path = store.acls.acls_file
-    if not path:
-        raise ApiError(409, {"error": "policy_file_unconfigured",
-                             "msg": "server has no --acls path"})
     no_op = False
     try:
-        with open(path, "rb") as f:
+        with open(_policy_path(store) or "", "rb") as f:
             no_op = f.read() == restore
     except OSError:
         pass
     if not no_op:
-        # The document being displaced joins history first — a revert is
-        # itself reversible.
-        ctx.policy_versions.snapshot_file(path, principal,
-                                          "replaced-by-revert")
-        tmp = path + ".tmp"
-        with open(tmp, "wb") as f:
-            f.write(restore)
-        os.replace(tmp, path)
-        store.reload_acls()
+        # The document being displaced joins history first (inside the
+        # commit) — a revert is itself reversible. R8-P0B: the restore
+        # bytes are validated BEFORE the swap too; history is append-only
+        # and an old test fixture must not be able to dark the tailnet.
+        _commit_policy_document(ctx, store, restore, principal,
+                                "replaced-by-revert")
     req.audit_detail = {"restored_version": entry["id"], "no_op": no_op}
     return 200, {"reverted_to": entry["id"], "sha256": entry["sha256"],
                  "no_op": no_op, "epoch": store.epoch}
@@ -1732,8 +1888,11 @@ def h_tokens_list(req, ctx, p, principal):
 @route("POST", "/tokens", "policy:write", True)
 def h_tokens_create(req, ctx, p, principal):
     body = req.json()
+    # R8-P0B: requested scopes must be a SUBSET of the caller's own.
+    scopes = _mint_scopes_or_deny(body.get("scopes", []), principal,
+                                  "an API token")
     rec, secret = ctx.tokens.create(body.get("name", ""),
-                                    body.get("scopes", []),
+                                    scopes,
                                     body.get("days", 30))
     # The secret is returned EXACTLY once, never stored in plaintext.
     return 201, {"token": {k: v for k, v in rec.items()
@@ -1765,6 +1924,12 @@ def h_tokens_rotate(req, ctx, p, principal):
     if old.get("status") != "valid":
         raise ApiError(409, {"error": "token_not_valid",
                              "msg": "only a valid token can be rotated"})
+    # R8-P0B: rotation hands the caller a FRESH secret for this token, so
+    # the same containment as minting applies — otherwise a policy:write
+    # holder could obtain a devices:keys secret by ROTATING one instead
+    # of minting one.
+    _mint_scopes_or_deny(sorted(old.get("scopes") or []), principal,
+                         "a rotation of this token")
     try:
         days = int(body.get("days", 30))
     except (TypeError, ValueError):
@@ -1786,8 +1951,11 @@ def h_clients_list(req, ctx, p, principal):
 @route("POST", "/oauth/clients", "policy:write", True)
 def h_clients_create(req, ctx, p, principal):
     body = req.json()
+    # R8-P0B: same containment as /tokens — no minting above one's own rank.
+    scopes = _mint_scopes_or_deny(body.get("scopes", []), principal,
+                                  "an OAuth client")
     rec, secret = ctx.clients.create(body.get("name", ""),
-                                     body.get("scopes", []))
+                                     scopes)
     return 201, {"client": rec, "client_secret": secret,
                  "note": "store this now; it cannot be retrieved later"}
 

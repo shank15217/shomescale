@@ -643,7 +643,7 @@ def _run_daemon(config, config_file, server_host=None, server_port=None):
     HA behaviour (design §4.6.3–4.6.5):
       * ``servers[]`` failover with jittered backoff; a candidate is used
         only if its epoch >= our last_good_epoch (pinned-identity auth
-        hook lands with S0's shomescale_auth merge);
+        hook shipped with shomescale_auth in S0);
       * payloads with a lower epoch are REFUSED loudly; we keep running
         on the cached last-good peer set;
       * the last good peer set is cached on disk and re-materialised into
@@ -1096,17 +1096,25 @@ def _run_daemon(config, config_file, server_host=None, server_port=None):
     # tailnet IP (config['internal_ip']) — never from an operator flag.
     import shomescale_serve as serve
     serve_mgr = None
+    # R8-P1C: the failover-resolved ACTIVE coordinator, not the CLI-start
+    # address. The loop re-resolves every tick below; the startup CA pin
+    # and the serve policy gate must follow the same source of truth,
+    # otherwise a primary that is down at boot pins the CA / gates
+    # policies against a server we are NOT talking to.
+    startup_host, startup_port = _server()
     try:
-        fp = serve.fetch_ca(state_dir, server_host, server_port, peer_auth)
+        fp = serve.fetch_ca(state_dir, startup_host, startup_port, peer_auth)
         if fp:
             logger.info("Serve: CA pinned sha256:%s…", fp[:12])
     except Exception as e:
         logger.error("Serve: CA fetch failed: %s", e)
     try:
-        def _gate_factory(spec, _auth=peer_auth, _host=server_host,
-                          _port=server_port, _name=config["name"]):
+        def _gate_factory(spec, _auth=peer_auth, _resolve=_server,
+                          _name=config["name"]):
+            # _resolve (not a captured host) so gate policy fetches
+            # follow the ACTIVE coordinator after every rotation.
             provider = serve.make_coordinator_policy_provider(
-                _host, _port, _auth)
+                _resolve, 0, _auth)
             return serve.PolicyGate(_name, provider)
         serve_mgr = serve.ServeManager(
             state_dir, lambda: config["internal_ip"], _gate_factory)
@@ -1258,7 +1266,7 @@ def _run_daemon(config, config_file, server_host=None, server_port=None):
             # S3-B exit node: config.json pass-through of the exit REQUEST
             # ({"advertise_exit": true}) and exit SELECTION
             # ({"exit_node": "<name|uuid>"}). Control-plane only — the
-            # wg-exit0/kill-switch datapath lands in S3-C. The server
+            # wg-exit0/kill-switch datapath shipped in S3-C. The server
             # validates both (request is telemetry; selection is checked
             # against the admin-approved set). features.json exit block
             # (default disabled) gates even the wire traffic: an
@@ -1409,7 +1417,12 @@ def _run_daemon(config, config_file, server_host=None, server_port=None):
                         logger.info("Forced rotation requested by server: "
                                     "gen %d -> %d (client-side)",
                                     last_key_gen, keys["key_generation"])
-                        if v2_key_sync(server_host, server_port, config,
+                        # R8-P1C: the ACTIVE coordinator answered the
+                        # fetch_my_keys above — the rotation MUST go to
+                        # that same server, not the CLI-start address.
+                        # After a failover the old primary is precisely
+                        # where this request cannot be served.
+                        if v2_key_sync(active_host, active_port, config,
                                        config_file, peer_auth):
                             config = load_config(config_file)
                             last_key_gen = config.get("key_generation",
@@ -1903,7 +1916,13 @@ def daemonize(log_file, pid_file):
         sys.exit(1)
     os.chdir("/")
     os.setsid()
-    os.umask(0)
+    # R8-P1C: umask(0) made EVERY file the daemon created without an
+    # explicit mode (and every temp file BEFORE its chmod) world-
+    # readable — private-key-bearing WireGuard configs included. 077
+    # keeps daemon-owned state owner-only by default; key files
+    # additionally pin 0600 at creation time, so nothing may rely on
+    # the old permissive default.
+    os.umask(0o077)
     try:
         pid = os.fork()
         if pid > 0:

@@ -181,11 +181,18 @@ class FakeServe:
             self.rules.sort(key=lambda r: int(r.split(":")[0]))
             return done()
         if argv[:3] == ["ip", "rule", "del"]:
-            pref = int(argv[3]) if argv[3].isdigit() else \
-                int(argv[argv.index("pref") + 1])
+            # R8-P1C: real iproute2 accepts 'ip rule del pref N <selector>'
+            # and deletes only rules MATCHING the selector (verified in a
+            # netns). Ignoring the selector here would hide the bug the
+            # fix closes: pref 100/101 also carry the exit-client bypass
+            # rules, which a blanket pref delete used to wipe.
+            idx = 3 if argv[3].isdigit() else argv.index("pref") + 1
+            pref = int(argv[idx])
+            selector = argv[idx + 1:]
             before = len(self.rules)
             self.rules = [r for r in self.rules
-                          if not r.strip().startswith("%d:" % pref)]
+                          if not (r.strip().startswith("%d:" % pref)
+                                  and all(tok in r for tok in selector))]
             if len(self.rules) == before:
                 return fail("not found")
             return done()
@@ -439,6 +446,77 @@ class TestServeTeardown:
         assert net.iface_up is False and net.nft_tables == {}
         assert net.routes[100] == []
         assert not any(r.startswith(("100:", "101:")) for r in net.rules)
+
+
+# ---------------------------------------------------------------------------
+# R8-P1C: serve rules and exit-CLIENT bypass rules share prefs 100/101.
+# Serving enable/disable must delete ONLY its own rules (iif wg-exit0 /
+# fwmark 0x1/0x1); a coexisting bypass is what keeps the control plane
+# reachable, so wiping it by pref is a lockout.
+# ---------------------------------------------------------------------------
+
+class TestServeRuleOwnershipR8P1C:
+    BYPASS = ["100:\tfrom all to 192.168.1.50 lookup main",
+              "101:\tfrom all to 8.8.8.8 lookup main"]
+
+    def _with_bypass(self, net):
+        net.rules.extend(self.BYPASS)
+        net.rules.sort(key=lambda r: int(r.split(":")[0]))
+
+    def test_enable_disable_status_preserve_both_bypass_rules(self, tmp_path):
+        net = FakeServe()
+        self._with_bypass(net)
+        res = enable(net, tmp_path)
+        assert res["ok"], res
+        # serve rules landed alongside the bypass at the SAME prefs
+        assert any(r.startswith("100:") and "iif wg-exit0" in r
+                   and "lookup 100" in r for r in net.rules)
+        assert any(r.startswith("101:") and "fwmark 0x1/0x1" in r
+                   and "lookup 100" in r for r in net.rules)
+        for line in self.BYPASS:
+            assert line in net.rules, "serve enable wiped %r" % line
+        # status is read-only
+        before = list(net.rules)
+        client_exit.serve_status(
+            run=net.run,
+            conf_path=os.path.join(str(tmp_path), "wg-exit0.conf"))
+        assert net.rules == before
+        # teardown removes exactly the serve-owned rules, bypass survives
+        tear = client_exit.disable_exit_serving(
+            run=net.run,
+            conf_path=os.path.join(str(tmp_path), "wg-exit0.conf"),
+            sysctl_backup=res["sysctl_backup"])
+        assert tear["ok"], tear
+        for line in self.BYPASS:
+            assert line in net.rules, "serve disable wiped %r" % line
+        assert not any("iif wg-exit0" in r for r in net.rules)
+        assert not any("fwmark" in r for r in net.rules)
+
+    def test_reapply_with_bypass_never_duplicates_serve_rules(self,
+                                                              tmp_path):
+        net = FakeServe()
+        self._with_bypass(net)
+        assert enable(net, tmp_path)["ok"]
+        assert enable(net, tmp_path)["ok"]
+        assert sum(1 for r in net.rules
+                   if r.startswith("100:") and "iif" in r) == 1
+        assert sum(1 for r in net.rules
+                   if r.startswith("101:") and "fwmark" in r) == 1
+        for line in self.BYPASS:
+            assert line in net.rules
+
+    def test_rollback_with_bypass_keeps_bypass(self, tmp_path):
+        net = FakeServe()
+        net.route_add_fails = True            # verification must fail
+        self._with_bypass(net)
+        res = enable(net, tmp_path)
+        assert res["ok"] is False and res["rolled_back"] is True
+        # rollback tore the serve state down...
+        assert not any("iif wg-exit0" in r or "fwmark" in r
+                       for r in net.rules)
+        # ...without touching the client bypass
+        for line in self.BYPASS:
+            assert line in net.rules
 
 
 # ---------------------------------------------------------------------------

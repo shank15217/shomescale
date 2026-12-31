@@ -12,7 +12,8 @@ R2.2 replaced the server-side escrow with client-generated node keys:
   and for legacy-register dual-accept handouts. Every entry is a
   migration TODO: the key is deleted the moment the peer rotates to a
   client-generated node key (proof of possession of old node key +
-  device-key signature), or when the peer is revoked. When the file is
+  device-key signature; automatic since the R2.5 client-driven rotation
+  flow), or when the peer is revoked. When the file is
   empty it is removed; a fleet with no escrow.json has no escrow.
 
 Legacy ``keystore.json`` is migrated on first load (split into the two

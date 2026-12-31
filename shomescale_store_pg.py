@@ -323,6 +323,7 @@ class PgStore:
                     "%s (single-writer rule, S6b D8)" % action)
         else:
             # Renew (cheap, same lock): a healthy writer never lapses.
+            fenced = False
             try:
                 with self.lock:
                     conn = self._connect()
@@ -331,17 +332,27 @@ class PgStore:
                         cur.execute(LEASE_RENEW_SQL,
                                     (time.time(), self._lease_tailnet,
                                      self._lease_id))
-                        if cur.rowcount == 0:
-                            # Fenced (someone took the lease while we were
-                            # down): demote before the next write.
-                            self.is_standby = True
-                            logger.error(
-                                "HA FENCING LOST (pg): lease gone; demoted "
-                                "to STANDBY during %s()", action)
+                        fenced = cur.rowcount == 0
                     finally:
                         cur.close()
             except self._drv.errors.OperationalError:
                 self._reset_conn()  # renew is best-effort
+            if fenced:
+                # R8-P0A fencing is a REFUSAL, not a note. The old code
+                # demoted to standby, logged, and RETURNED None: every
+                # caller (register/hello/approve/... 16 sites) continued
+                # into its write on a lease we no longer hold — classic
+                # split-brain. Demote, then raise: the API maps this to
+                # 503, the next call takes the standby path (opportunistic
+                # takeover only once the window genuinely elapses).
+                self.is_standby = True
+                logger.error(
+                    "HA FENCING LOST (pg): lease gone; demoted "
+                    "to STANDBY during %s(); refusing the write", action)
+                raise StoreUnavailable(
+                    "fenced: tailnet writer lease was taken over; "
+                    "refusing %s after fencing (split-brain guard)"
+                    % action)
 
     def _ensure_schema(self):
         with self.lock:
@@ -1512,7 +1523,7 @@ class PgStore:
                     self._reset_conn()
                 raise
 
-    def watch_netmap(self, since_seq=None):
+    def watch_netmap(self, since_seq=None, viewer_uuid=None):
         """Resumable netmap delivery for the HA backend (S6b D9).
 
         Same frame contract as the JSON store: {seq, epoch, kind:
@@ -1521,6 +1532,14 @@ class PgStore:
         fresh process) gets the full map. Writer-only like every netmap
         read: a standby serving deltas would re-introduce the stale
         ordering this stage exists to remove.
+
+        R8-P0A: frames are projected through the authenticated viewer's
+        get_peers visibility (same ACL/revocation/expiry rules as
+        _peer_rows_filtered). The retained window stays GLOBAL; only the
+        delivered frame is filtered, projected through the CURRENT
+        policy, so a name the viewer may not see right now never rides a
+        frame (conservative direction; JSON-store parity). Unresolvable
+        or revoked viewer -> EMPTY frames.
         """
         self._require_writer("watch_netmap")
         with self.lock:
@@ -1545,6 +1564,7 @@ class PgStore:
             current[name] = {"name": name, "uuid": str(uid),
                              "pubkey": kpub or pubkey, "endpoint": endpoint,
                              "local_endpoint": le, "internal_ip": ip}
+        vis = self._viewer_visible_names(conn, viewer_uuid, current)
         win = self._lease_netmap_window
         if win and win[-1][1] != current:
             win.append((seq, current))
@@ -1556,17 +1576,52 @@ class PgStore:
             base = next((snap for sq, snap in win if sq == since_seq),
                         win[-1][1])
             currsnap = win[-1][1]
+            # R8-QA defect 2: gone names are absent from currsnap by
+            # construction, so gating removals on `vis` (computed over
+            # current names only) was unsatisfiable and the delta NEVER
+            # reported a removal. Removal visibility is computed over
+            # `base` instead: each gone name is re-checked through the
+            # CURRENT ACL policy (a peer the viewer may not see stays
+            # absent — hidden-peer non-leak invariant, QA probe A2j).
+            gone = {n: e for n, e in base.items() if n not in currsnap}
+            removed_vis = (self._viewer_visible_names(
+                conn, viewer_uuid, gone) if gone else set())
             frame.update({
                 "kind": "delta",
-                "added": [e for n, e in currsnap.items() if n not in base],
+                "added": [e for n, e in currsnap.items()
+                          if n not in base and n in vis],
                 "updated": [e for n, e in currsnap.items()
-                            if n in base and e != base[n]],
-                "removed": [n for n in base if n not in currsnap],
+                            if n in base and e != base[n] and n in vis],
+                "removed": [n for n in base
+                            if n not in currsnap and n in removed_vis],
             })
         else:
             frame.update({"kind": "full",
-                          "peers": list(current.values())})
+                          "peers": [e for n, e in current.items()
+                                    if n in vis]})
         return frame
+
+    def _viewer_visible_names(self, conn, viewer_uuid, snapshot):
+        """Names in `snapshot` the viewer may see (get_peers semantics).
+
+        R8-P0A mirror of PeersStore._netmap_visible_names_locked: ACL
+        rules match NAMES, so resolve the authenticated uuid to its
+        canonical name and run the SAME AclEngine.filter_peers closure
+        that _peer_rows_filtered applies. Revoked or unresolvable
+        identity -> empty set (fail closed). Self-excluded like get_peers.
+        """
+        cur = conn.cursor()
+        try:
+            _viewer_id, viewer_name, viewer_revoked = self._resolve_viewer(
+                cur, None, viewer_uuid)
+        finally:
+            cur.close()
+        if viewer_name is None or viewer_revoked:
+            return set()
+        candidates = [{"name": name, "uuid": entry.get("uuid")}
+                      for name, entry in snapshot.items()]
+        allowed = self.acls.filter_peers(viewer_name, candidates)
+        return {e["name"] for e in allowed} - {viewer_name}
 
     def _peer_rows_filtered(self, conn, source_name, source_uuid,
                             include_self):

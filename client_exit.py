@@ -567,13 +567,21 @@ def apparmor_confines_wg_quick(path: str = _APPARMOR_PROFILES) -> bool:
 
 def write_exit_conf(text: str, conf_dir: str = DEFAULT_CONF_DIR,
                     name: str = EXIT_CONF_NAME) -> str:
-    """Write wg-exit0.conf 0600 inside ``conf_dir``; returns the path."""
+    """Write wg-exit0.conf 0600 inside ``conf_dir``; returns the path.
+
+    R8-P1C: the temp is created 0600 AT OPEN TIME (``os.open`` with an
+    explicit mode — a plain open() honoured the daemon's umask and was
+    world-readable until the chmod), fsynced before publish, and swapped
+    with os.replace so a crash can never truncate a key-bearing conf.
+    The temp keeps the fixed ``.tmp`` name because disable sweeps it."""
     os.makedirs(conf_dir, exist_ok=True)
     path = os.path.join(conf_dir, name)
     tmp = path + ".tmp"
-    with open(tmp, "w") as f:
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
         f.write(text)
-    os.chmod(tmp, 0o600)
+        f.flush()
+        os.fsync(f.fileno())
     os.replace(tmp, path)
     return path
 
@@ -828,7 +836,10 @@ def enable_exit(*, privkey: str, client_ip: str, target: Dict[str, Any],
             client_ipv6=client_ipv6 if route_ipv6 else None,
             ipv6_guard=ipv6_guard)
     except ValueError as exc:
-        remove_bypass(run, server_ip)
+        # R8-P1C: the SAME bypass we installed must come down — the DNS
+        # half (pref 101 rule + host route) included, or a forced
+        # failure with --dns-ip leaks it under the default route.
+        remove_bypass(run, server_ip, dns_ip=bypass_dns)
         if guarded:
             disarm_revert_timer(run)
         return {"ok": False, "refusals": [str(exc)]}
@@ -968,6 +979,13 @@ def enable_exit(*, privkey: str, client_ip: str, target: Dict[str, Any],
             "kill_switch": kill_switch,
             "route_ipv6": bool(route_ipv6),
             "dns_through_exit": bool(dns_through_exit),
+            # R8-P1C: the DNS IP the bypass ACTUALLY protects (None when
+            # DNS goes through the exit or is materialised locally). The
+            # CLI persists this so disable removes exactly what enable
+            # installed — re-detecting resolv.conf at disable time can
+            # name a DIFFERENT server (or none) and strand the pref-101
+            # rule + host route under the tunnel's default route.
+            "bypass_dns": bypass_dns,
             "ipv6_guard": ipv6_guard,
             "armed_revert": armed_revert, "revert_unit": revert_unit,
             "disclosures": disclosures}
@@ -1015,8 +1033,13 @@ def exit_status(*, conf_path: str = os.path.join(DEFAULT_CONF_DIR,
     route_get = ""
     if server_ip:
         route_get = (run(["ip", "route", "get", server_ip]).stdout or "").strip()
+    # R8-P1C: prefs 100/101 may ALSO hold the serving selection rules
+    # (iif wg-exit0 / fwmark 0x1/0x1) — those are not bypass rules. A
+    # bypass rule is identified by its explicit destination, so report
+    # only dst-carrying rules here (status honesty on coexisting nodes).
     rules = [e for e in _ip_json(run, "rule", "show")
-             if e.get("priority") in (RULE_PREF_CONTROL, RULE_PREF_DNS)]
+             if e.get("priority") in (RULE_PREF_CONTROL, RULE_PREF_DNS)
+             and e.get("dst") not in (None, "all", "")]
     return {
         "interface_up": up,
         "fwmark": fwmark,
@@ -1151,26 +1174,44 @@ def _serve_rule_present(run: Runner, pref: int, token: str) -> bool:
                for line in _rule_lines(run))
 
 
-def _drop_rule_pref(run: Runner, pref: int) -> None:
-    """Delete every rule at `pref` (idempotent; keeps deleting until the
-    pref is gone — bounded)."""
+def _drop_rule_pref(run: Runner, pref: int,
+                    tokens: Optional[Sequence[str]] = None) -> None:
+    """Delete rules at `pref` (idempotent; keeps deleting until no rule
+    matches — bounded).
+
+    R8-P1C ownership rule: prefs 100/101 are SHARED between the serving
+    selection rules and the exit-CLIENT control/DNS bypass (`to
+    <server>/32 lookup main` pref 100 / DNS pref 101) — the kernel
+    happily keeps several rules per pref (verified on a real kernel in a
+    netns). Deleting EVERYTHING at a pref therefore wipes a coexisting
+    bypass and can lock the control plane out, so callers pass the exact
+    selector tokens of the rule they OWN (`iif wg-exit0`,
+    `fwmark 0x1/0x1`): with tokens, only rules whose `ip rule show` line
+    contains EVERY token are deleted, via iproute2's selector-matching
+    delete (`ip rule del pref N <selector>`, verified netns)."""
+    toks = [str(t) for t in (tokens or [])]
     for _ in range(8):
         if not any(l.strip().startswith("%d:" % pref)
+                   and (not toks or all(t in l for t in toks))
                    for l in _rule_lines(run)):
             return
-        run(["ip", "rule", "del", "pref", str(pref)])
+        run(["ip", "rule", "del", "pref", str(pref)] + toks)
 
 
 def _replace_rule(run: Runner, pref: int,
                   tokens: Sequence[str]) -> None:
-    """Idempotent rule placement. `ip rule replace` DOES NOT EXIST in
-    iproute2 (rc 255 'Command "replace" is unknown' — verified on
-    iproute2-6.19), so a replace is del-everything-at-pref + re-add with
-    the pref pinned. The kernel allows several rules per pref, which is
-    exactly why the del pass is load-bearing for idempotency."""
-    _drop_rule_pref(run, pref)
-    run(["ip", "rule", "add", "priority", str(pref)]
-        + [str(t) for t in tokens])
+    """Idempotent, OWNERSHIP-SCOPED rule placement. `ip rule replace`
+    DOES NOT EXIST in iproute2 (rc 255 'Command "replace" is unknown' —
+    verified on iproute2-6.19), so a replace is del + re-add with the
+    pref pinned. The kernel allows several rules per pref, which is why
+    the del pass is load-bearing for idempotency — and why the del pass
+    is scoped to THIS rule's match selector (the tokens before
+    `lookup`): re-applying a serve rule must never touch a foreign rule
+    sharing the pref (R8-P1C)."""
+    toks = [str(t) for t in tokens]
+    selector = toks[:toks.index("lookup")] if "lookup" in toks else toks
+    _drop_rule_pref(run, pref, selector)
+    run(["ip", "rule", "add", "priority", str(pref)] + toks)
 
 
 def ensure_table_alias(path: str = RT_TABLES_PATH,
@@ -1423,9 +1464,15 @@ def enable_exit_serving(*, privkey: str, exit_ip: str,
         # between here and the unlink leaves a .sync orphan that
         # disable_exit_serving sweeps.
         sync_tmp = sync_path + ".tmp"
-        with open(sync_tmp, "w") as f:
+        # R8-P1C: 0600 AT OPEN TIME — a plain open() honoured the
+        # process umask (0 inside the daemon) and exposed the PRIVATE
+        # KEY until the chmod landed; fsync before the atomic publish.
+        _fd = os.open(sync_tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
+                      0o600)
+        with os.fdopen(_fd, "w") as f:
             f.write(_syncconf_text(conf))
-        os.chmod(sync_tmp, 0o600)
+            f.flush()
+            os.fsync(f.fileno())
         os.replace(sync_tmp, sync_path)
         sync = run(["wg", "syncconf", EXIT_INTERFACE, sync_path])
         try:
@@ -1534,7 +1581,8 @@ def disable_exit_serving(*, run: Runner = default_runner,
     # the KEY-BEARING files are applier-owned too (S4-D-3): remove the
     # conf after wg-quick down and sweep any .sync orphan a killed
     # re-apply left (zero orphans includes private-key material).
-    for stale in (conf_path, conf_path + ".sync"):
+    # R8-P1C: the .tmp of the atomic conf write is key-bearing too.
+    for stale in (conf_path, conf_path + ".sync", conf_path + ".tmp"):
         try:
             os.unlink(stale)
         except FileNotFoundError:
@@ -1551,9 +1599,15 @@ def disable_exit_serving(*, run: Runner = default_runner,
         else:
             removed["interface"] = True
 
-    for pref in (SERVE_RULE_IIF_PREF, SERVE_RULE_MARK_PREF):
+    # R8-P1C: delete ONLY the serve-owned rules (iif / fwmark selectors).
+    # A coexisting exit-client bypass rule at the same pref must survive
+    # serving teardown — blanket pref wipes caused control-plane lockout.
+    for pref, own in ((SERVE_RULE_IIF_PREF, ("iif", EXIT_INTERFACE)),
+                      (SERVE_RULE_MARK_PREF,
+                       ("fwmark", "%s/%s" % (SERVE_CT_MARK,
+                                             SERVE_CT_MARK)))):
         before = len(_rule_lines(run))
-        _drop_rule_pref(run, pref)
+        _drop_rule_pref(run, pref, own)
         after = len(_rule_lines(run))
         removed["rules"] += max(0, before - after)
 
@@ -1661,6 +1715,12 @@ def load_exit_state(config: Optional[Dict[str, Any]]) -> Dict[str, Any]:
         "kill_switch": bool(block.get("kill_switch", True)),
         "route_ipv6": bool(block.get("route_ipv6", False)),
         "dns_through_exit": bool(block.get("dns_through_exit", False)),
+        # R8-P1C: enable-time truth for the DNS bypass (None = the
+        # bypass owns NO DNS rule). disable must clean exactly this.
+        "dns_ip": block.get("dns_ip"),
+        # "dns_ip" key ABSENT (not just None) means a pre-R8-P1C state:
+        # disable falls back to re-detection for that legacy case only.
+        "dns_ip_persisted": "dns_ip" in block,
         "armed_revert": block.get("armed_revert"),
     }
 

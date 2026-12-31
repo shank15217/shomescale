@@ -649,12 +649,13 @@ def test_g5_gate_tree_clean():
     """CI gate: no name-based process-sweep tokens anywhere in *.py.
     Vendored trees (.venv site-packages) are out of scope, same as .git:
     a shipped mypyc module had a process-kill local variable matching the
-    literal on uv-run gate boxes (t_478bb840)."""
+    literal on uv-run gate boxes (t_478bb840). .worktrees sibling checkouts
+    are likewise out of scope (t_901c026e)."""
     repo = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
     rc = subprocess.run(
         ["grep", "-rEl", "pk" "ill|kill" "all", "--include=*.py",
          "--exclude-dir=.git", "--exclude-dir=.venv",
-         "--exclude-dir=node_modules", repo],
+         "--exclude-dir=node_modules", "--exclude-dir=.worktrees", repo],
         capture_output=True, text=True)
     assert rc.returncode != 0, \
         "G5: sweep tokens found in python sources:\n" + rc.stdout

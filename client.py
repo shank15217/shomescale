@@ -1161,8 +1161,8 @@ def cmd_dns(args, paths):
                     print(f"  nameserver {ns['addr']:24s} for {scope}"
                           + ("  [override]" if ns.get("override") else ""))
                     if ns.get("use_with_exit_node"):
-                        print("    [unverified: exit-node behaviour lands "
-                              "with S3]")
+                        print("    [reserved: exit-node behaviour not "
+                              "wired]")
                 if policy_doc.get("search_domains"):
                     print("search:        " +
                           " ".join(policy_doc["search_domains"]))
@@ -1421,8 +1421,15 @@ def cmd_exit(args, paths):
     if verb == "disable":
         if os.geteuid() != 0:
             _fail("exit disable needs root (wg-quick down)")
-        res = client_exit.disable_exit(server_ip=server_ip,
-                                       dns_ip=_exit_detect_dns_ip())
+        persisted = client_exit.load_exit_state(config)
+        # R8-P1C: clean exactly what enable INSTALLED. The persisted
+        # enable-time dns_ip is authoritative (None = no DNS bypass was
+        # installed); only a legacy pre-R8-P1C state without the key
+        # falls back to re-detection.
+        dns_ip = (_exit_detect_dns_ip()
+                  if not persisted["dns_ip_persisted"]
+                  else persisted["dns_ip"])
+        res = client_exit.disable_exit(server_ip=server_ip, dns_ip=dns_ip)
         _save_config(paths["config"],
                      client_exit.update_exit_config(config, None))
         print("exit disabled: wg-quick down in %.2fs, bypass removed, "
@@ -1551,6 +1558,11 @@ def cmd_exit(args, paths):
              "kill_switch": kill_switch,
              "route_ipv6": bool(res["route_ipv6"]),
              "dns_through_exit": bool(res["dns_through_exit"]),
+             # R8-P1C: persist the DNS IP the bypass actually protects
+             # (None when DNS rides the exit or is materialised locally)
+             # so disable removes exactly this — never a re-detected
+             # different server, never a stranded pref-101 rule.
+             "dns_ip": res.get("bypass_dns"),
              "armed_revert": res.get("armed_revert"),
              "applied_at": int(time.time())}
     _save_config(paths["config"],

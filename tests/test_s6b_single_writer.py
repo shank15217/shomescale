@@ -152,16 +152,16 @@ def test_ac4_tampered_cache_fails_closed(tmp_path, caplog):
 
 def test_ac5_roam_same_epoch_propagates_as_delta(tmp_path):
     s = _store(tmp_path)
-    s.register("a", "pub-a", "1.1.1.1:1")
+    uid_a = s.register("a", "pub-a", "1.1.1.1:1")[1]["uuid"]
     s.register("b", "pub-b", "1.1.1.1:2")
 
-    full = s.watch_netmap()
+    full = s.watch_netmap(viewer_uuid=uid_a)
     assert full["kind"] == "full"
     seq0, epoch0 = full["seq"], full["epoch"]
 
     # endpoint roam: no membership/policy change, SAME epoch
     s.hello("b", "203.0.113.99:55555")
-    frame = s.watch_netmap(since_seq=seq0)
+    frame = s.watch_netmap(since_seq=seq0, viewer_uuid=uid_a)
     assert frame["kind"] == "delta", frame
     assert frame["seq"] > seq0, "netmap_seq must advance on roam"
     assert frame["epoch"] == epoch0, "roam must NOT bump policy_epoch"
@@ -175,13 +175,13 @@ def test_ac5_roam_same_epoch_propagates_as_delta(tmp_path):
 
 def test_ac6_resume_in_window_vs_rolled_window(tmp_path):
     s = _store(tmp_path)
-    s.register("seed", "pub-s", "1.1.1.1:1")
-    base = s.watch_netmap()
+    uid_seed = s.register("seed", "pub-s", "1.1.1.1:1")[1]["uuid"]
+    base = s.watch_netmap(viewer_uuid=uid_seed)
     assert base["kind"] == "full"
 
     ok, _ = s.register("late", "pub-l", "1.1.1.1:2")
     assert ok
-    resumed = s.watch_netmap(since_seq=base["seq"])
+    resumed = s.watch_netmap(since_seq=base["seq"], viewer_uuid=uid_seed)
     assert resumed["kind"] == "delta", resumed
     assert [p["name"] for p in resumed["added"]] == ["late"]
     assert resumed["seq"] > base["seq"]
@@ -190,7 +190,7 @@ def test_ac6_resume_in_window_vs_rolled_window(tmp_path):
     # unresumable and the server MUST fall back to a full map
     for i in range(NETMAP_WINDOW + 2):
         s.register(f"roll{i}", f"pub-r{i}", "1.1.1.1:3")
-    stale = s.watch_netmap(since_seq=base["seq"])
+    stale = s.watch_netmap(since_seq=base["seq"], viewer_uuid=uid_seed)
     assert stale["kind"] == "full", (
         "cursor older than the retained window must yield kind=full")
 
