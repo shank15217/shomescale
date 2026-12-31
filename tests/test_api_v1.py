@@ -74,13 +74,25 @@ class ApiHarness:
     one connection, one request, one close.
     """
 
-    def __init__(self, with_acls=True, start_dispatcher=False):
+    def __init__(self, with_acls=True, start_dispatcher=False, acls_doc=None):
+        # acls_doc (bytes/str/dict) replaces the default legacy
+        # {"groups":{},"isolate":[]} boot document — used to start a
+        # POLICY-V3 server (engine selection is boot-only, so a v3 file
+        # at construction is what builds a PolicyManager).
         self.tmp = tempfile.TemporaryDirectory()
         self.acls_file = None
         if with_acls:
             self.acls_file = os.path.join(self.tmp.name, "acls.json")
-            with open(self.acls_file, "w") as f:
-                json.dump({"groups": {}, "isolate": []}, f)
+            doc = acls_doc if acls_doc is not None \
+                else {"groups": {}, "isolate": []}
+            with open(self.acls_file, "wb"
+                      if isinstance(doc, (bytes, bytearray)) else "w") as f:
+                if isinstance(doc, (bytes, bytearray)):
+                    f.write(doc)
+                elif isinstance(doc, str):
+                    f.write(doc)
+                else:
+                    json.dump(doc, f)
         self.store = PeersStore(os.path.join(self.tmp.name, "peers.json"),
                                 self.acls_file)
         self.ctx = api.ApiContext(get_store=lambda: self.store,
@@ -963,6 +975,185 @@ class TestSingleListener(unittest.TestCase):
         with self.assertRaises(transport.TransportError) as cm:
             transport.api_connect("127.0.0.1", self.h.port, pin="00" * 32)
         self.assertEqual(cm.exception.code, transport.CODE_PIN_MISMATCH)
+
+
+# ---------------------------------------------------------------------------
+# R10 (card t_7b620ded, decision t_073f28ef option (a)): engine
+# compatibility on the policy PUT/revert funnel. A legacy-started server
+# (AclEngine serving, no PolicyManager — file-started OR PG store) must
+# REJECT any candidate carrying sections outside {groups, rules,
+# isolate} with 409 engine_mismatch, leaving bytes/snapshots/epoch
+# untouched: AclEngine silently ignores unknown sections, so accepting
+# such a document answered 200 while the live plane kept enforcing
+# allow-all (the poison-file mirror class). The inverse combination is
+# ALLOWED: a legacy candidate on a v3-started server is auto-migrated
+# live by PolicyManager.apply (200, deny semantics applied). Pure-legacy
+# candidates keep the R9 contract (AclEngine.validate_text pre-swap,
+# 400 policy_rejected on invalid) and the 500 policy_reload_failed
+# rollback stays untouched as defense-in-depth.
+# ---------------------------------------------------------------------------
+
+_POLICY_V3_FIXTURE = os.path.join(ROOT, "tests", "fixtures",
+                                  "policy_v3_10nodes.json")
+
+# Valid legacy document with a real deny, shared by the 200-path rows.
+LEGACY_DENY_DOC = {
+    "groups": {"a": ["node-a"], "b": ["node-b"]},
+    "isolate": [{"group_a": "a", "group_b": "b"}],
+}
+
+
+def _v3_doc():
+    with open(_POLICY_V3_FIXTURE, "rb") as f:
+        return json.loads(f.read())
+
+
+def _policy_tok(h, name="eng-guard"):
+    _, secret = h.ctx.tokens.create(name, ["policy:write"], 30)
+    return secret
+
+
+def _live_policy_bytes(h):
+    with open(h.acls_file, "rb") as f:
+        return f.read()
+
+
+class PolicyEngineMismatchTest(unittest.TestCase):
+    """Legacy-started ApiHarness: 409 engine_mismatch, zero side effects."""
+
+    def setUp(self):
+        self.h = ApiHarness()
+        self.addCleanup(self.h.stop)
+        self.tok = _policy_tok(self.h)
+
+    def _assert_engine_mismatch(self, doc, offenders, method="PUT",
+                                path="/api/v1/policy"):
+        before = _live_policy_bytes(self.h)
+        epoch0 = self.h.store.epoch
+        snaps0 = self.h.ctx.policy_versions.list(500, 0)[1]
+        code, body = self.h.call(method, path, doc, token=self.tok)
+        self.assertEqual(code, 409, body)
+        self.assertEqual(body["error"], "engine_mismatch", body)
+        self.assertEqual(body["offending_sections"], offenders, body)
+        for section in offenders:
+            self.assertIn(section, body["msg"])
+        self.assertIn("restarting", body["msg"])   # restart adoption path
+        self.assertEqual(_live_policy_bytes(self.h), before,
+                         "409 must leave the live file byte-identical")
+        self.assertEqual(self.h.store.epoch, epoch0,
+                         "409 must not churn the epoch")
+        self.assertEqual(self.h.ctx.policy_versions.list(500, 0)[1], snaps0,
+                         "409 must not snapshot anything")
+        self.assertIsNone(getattr(self.h.store, "policy_manager", None))
+        self.assertIsInstance(self.h.store.acls, api.AclEngine)
+
+    def test_v3_fixture_on_legacy_engine_is_409(self):
+        # The card's repro: valid v3 document -> legacy server. Before
+        # the guard this returned 200 {updated:true} while AclEngine
+        # parsed the v3 bytes as an all-sections-absent legacy document
+        # and kept serving allow-all.
+        self._assert_engine_mismatch(_v3_doc(),
+                                     ["grants", "tests", "version"])
+
+    def test_version_stripped_grants_doc_is_409(self):
+        # Same class without the version key: the section set, not
+        # version==3, defines the bug class.
+        doc = {k: v for k, v in _v3_doc().items() if k != "version"}
+        self._assert_engine_mismatch(doc, ["grants", "tests"])
+
+    def test_groups_grants_hybrid_is_409(self):
+        doc = {"groups": {"a": ["node-a"]},
+               "grants": [{"src": ["group:a"], "dst": ["group:a"],
+                           "ip": ["*"]}]}
+        self._assert_engine_mismatch(doc, ["grants"])
+
+    def test_foreign_junk_key_is_409(self):
+        # Any key outside {groups, rules, isolate} (incl. version:2,
+        # junk keys) is meaning the legacy plane will not honor.
+        doc = {"groups": {}, "isolate": [], "acme_extension": {"on": True}}
+        self._assert_engine_mismatch(doc, ["acme_extension"])
+
+    def test_revert_of_stored_v3_blob_is_409(self):
+        # Revert shares _commit_policy_document, so stored v3 history
+        # bytes cannot be re-adopted on a legacy-started server either.
+        v3_bytes = (json.dumps(_v3_doc(), indent=2) + "\n").encode()
+        entry = self.h.ctx.policy_versions.snapshot_bytes(
+            v3_bytes, {"type": "test", "name": "inject"}, "test-inject")
+        self._assert_engine_mismatch({"version": entry["id"]},
+                                     ["grants", "tests", "version"],
+                                     method="POST",
+                                     path="/api/v1/policy/revert")
+
+    def test_engine_mismatch_dominates_invalid_v3_content(self):
+        # Ordering (decision note): on a legacy server the plan is
+        # impossible regardless of doc validity -> 409, not 422.
+        doc = _v3_doc()
+        doc["grants"] = "not-a-list"
+        self._assert_engine_mismatch(doc, ["grants", "tests", "version"])
+
+    def test_pure_legacy_candidate_still_200_and_applied_live(self):
+        # R9 contract unchanged for pure-legacy docs on the legacy plane.
+        epoch0 = self.h.store.epoch
+        code, body = self.h.call("PUT", "/api/v1/policy", LEGACY_DENY_DOC,
+                                 token=self.tok)
+        self.assertEqual(code, 200, body)
+        self.assertTrue(body["updated"])
+        self.assertEqual(self.h.store.epoch, epoch0 + 1)
+        # applied live: the isolate deny is in force
+        self.assertIs(self.h.store.acls.is_allowed("node-a", "node-b"),
+                      False)
+        self.assertIs(self.h.store.acls.is_allowed("node-a", "node-a"),
+                      True)
+
+    def test_invalid_legacy_candidate_still_400(self):
+        # R9: AclEngine.validate_text pre-swap; NOT swept into 409.
+        bad = {"groups": {}, "isolate": [["bogus", "pair"]]}
+        code, body = self.h.call("PUT", "/api/v1/policy", bad,
+                                 token=self.tok)
+        self.assertEqual(code, 400, body)
+        self.assertEqual(body["error"], "policy_rejected", body)
+
+    def test_rollback_still_500_policy_reload_failed(self):
+        # Defense-in-depth preserved verbatim: a candidate the validator
+        # accepts but the engine then refuses on reload is rolled back to
+        # the previous bytes and answered 500 policy_reload_failed.
+        before = _live_policy_bytes(self.h)
+        epoch0 = self.h.store.epoch
+        with unittest.mock.patch.object(
+                self.h.store, "try_reload_acls",
+                return_value=(False, "probe: engine refused")):
+            code, body = self.h.call("PUT", "/api/v1/policy",
+                                     LEGACY_DENY_DOC, token=self.tok)
+        self.assertEqual(code, 500, body)
+        self.assertEqual(body["error"], "policy_reload_failed", body)
+        self.assertEqual(_live_policy_bytes(self.h), before,
+                         "rollback must restore the previous bytes")
+        self.assertEqual(self.h.store.epoch, epoch0)
+
+
+class PolicyLegacyCandidateOnV3EngineTest(unittest.TestCase):
+    """Inverse combination (ALLOWED by the decision): a pure-legacy
+    candidate on a v3-started server stays 200 and is auto-migrated and
+    applied live by PolicyManager.apply."""
+
+    def setUp(self):
+        with open(_POLICY_V3_FIXTURE, "rb") as f:
+            self.h = ApiHarness(acls_doc=f.read())
+        self.addCleanup(self.h.stop)
+        self.assertIsNotNone(getattr(self.h.store, "policy_manager", None),
+                             "fixture must boot the v3 plane")
+        self.tok = _policy_tok(self.h, "eng-inverse")
+
+    def test_legacy_candidate_200_with_live_auto_migration(self):
+        code, body = self.h.call("PUT", "/api/v1/policy", LEGACY_DENY_DOC,
+                                 token=self.tok)
+        self.assertEqual(code, 200, body)
+        self.assertTrue(body["updated"])
+        # Legacy deny semantics applied live through migrate_legacy:
+        self.assertIs(self.h.store.acls.is_allowed("node-a", "node-b"),
+                      False)
+        self.assertIs(self.h.store.acls.is_allowed("node-b", "node-a"),
+                      False)
 
 
 if __name__ == "__main__":

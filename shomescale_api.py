@@ -1596,6 +1596,33 @@ def _validate_policy_candidate(store, live_path: str, data: bytes) -> None:
         except PolicyRejected as err:
             raise ApiError(400, {"error": "policy_rejected",
                                  "msg": str(err)}) from err
+        if (getattr(store, "policy_manager", None) is None
+                and isinstance(doc, dict)):
+            # Engine-compatibility guard (t_073f28ef, option (a)): the
+            # legacy AclEngine interprets ONLY groups/rules/isolate and
+            # silently ignores every other top-level section, so a
+            # candidate carrying anything else (version 3, a version-
+            # stripped grants doc, a groups+grants hybrid, foreign or
+            # junk keys) would land on the live path while the serving
+            # plane keeps enforcing something else — the 200-with-
+            # allow-all class. Reject before any write/snapshot/epoch
+            # change. PUT and revert share this funnel, so a revert of
+            # stored v3 bytes on a legacy-started server 409s too.
+            # Engine mismatch dominates content validity here: an
+            # invalid v3 doc on a legacy server is 409, not 422.
+            foreign = sorted(set(doc) - {"groups", "rules", "isolate"})
+            if foreign:
+                raise ApiError(409, {
+                    "error": "engine_mismatch",
+                    "msg": "server is serving the legacy ACL engine; "
+                           "candidate declares sections the legacy engine "
+                           "cannot enforce: %s. Adopting policy-v3 "
+                           "requires replacing the policy file and "
+                           "restarting the server (engine is selected at "
+                           "startup). No bytes were written."
+                           % ", ".join(foreign),
+                    "offending_sections": foreign,
+                })
         if isinstance(doc, dict) and doc.get("version") == 3:
             devices_fn = getattr(store, "_policy_devices", None)
             try:
