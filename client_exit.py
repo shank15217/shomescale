@@ -1015,8 +1015,13 @@ def exit_status(*, conf_path: str = os.path.join(DEFAULT_CONF_DIR,
     route_get = ""
     if server_ip:
         route_get = (run(["ip", "route", "get", server_ip]).stdout or "").strip()
+    # R8-P1C: prefs 100/101 may ALSO hold the serving selection rules
+    # (iif wg-exit0 / fwmark 0x1/0x1) — those are not bypass rules. A
+    # bypass rule is identified by its explicit destination, so report
+    # only dst-carrying rules here (status honesty on coexisting nodes).
     rules = [e for e in _ip_json(run, "rule", "show")
-             if e.get("priority") in (RULE_PREF_CONTROL, RULE_PREF_DNS)]
+             if e.get("priority") in (RULE_PREF_CONTROL, RULE_PREF_DNS)
+             and e.get("dst") not in (None, "all", "")]
     return {
         "interface_up": up,
         "fwmark": fwmark,
@@ -1151,26 +1156,44 @@ def _serve_rule_present(run: Runner, pref: int, token: str) -> bool:
                for line in _rule_lines(run))
 
 
-def _drop_rule_pref(run: Runner, pref: int) -> None:
-    """Delete every rule at `pref` (idempotent; keeps deleting until the
-    pref is gone — bounded)."""
+def _drop_rule_pref(run: Runner, pref: int,
+                    tokens: Optional[Sequence[str]] = None) -> None:
+    """Delete rules at `pref` (idempotent; keeps deleting until no rule
+    matches — bounded).
+
+    R8-P1C ownership rule: prefs 100/101 are SHARED between the serving
+    selection rules and the exit-CLIENT control/DNS bypass (`to
+    <server>/32 lookup main` pref 100 / DNS pref 101) — the kernel
+    happily keeps several rules per pref (verified on a real kernel in a
+    netns). Deleting EVERYTHING at a pref therefore wipes a coexisting
+    bypass and can lock the control plane out, so callers pass the exact
+    selector tokens of the rule they OWN (`iif wg-exit0`,
+    `fwmark 0x1/0x1`): with tokens, only rules whose `ip rule show` line
+    contains EVERY token are deleted, via iproute2's selector-matching
+    delete (`ip rule del pref N <selector>`, verified netns)."""
+    toks = [str(t) for t in (tokens or [])]
     for _ in range(8):
         if not any(l.strip().startswith("%d:" % pref)
+                   and (not toks or all(t in l for t in toks))
                    for l in _rule_lines(run)):
             return
-        run(["ip", "rule", "del", "pref", str(pref)])
+        run(["ip", "rule", "del", "pref", str(pref)] + toks)
 
 
 def _replace_rule(run: Runner, pref: int,
                   tokens: Sequence[str]) -> None:
-    """Idempotent rule placement. `ip rule replace` DOES NOT EXIST in
-    iproute2 (rc 255 'Command "replace" is unknown' — verified on
-    iproute2-6.19), so a replace is del-everything-at-pref + re-add with
-    the pref pinned. The kernel allows several rules per pref, which is
-    exactly why the del pass is load-bearing for idempotency."""
-    _drop_rule_pref(run, pref)
-    run(["ip", "rule", "add", "priority", str(pref)]
-        + [str(t) for t in tokens])
+    """Idempotent, OWNERSHIP-SCOPED rule placement. `ip rule replace`
+    DOES NOT EXIST in iproute2 (rc 255 'Command "replace" is unknown' —
+    verified on iproute2-6.19), so a replace is del + re-add with the
+    pref pinned. The kernel allows several rules per pref, which is why
+    the del pass is load-bearing for idempotency — and why the del pass
+    is scoped to THIS rule's match selector (the tokens before
+    `lookup`): re-applying a serve rule must never touch a foreign rule
+    sharing the pref (R8-P1C)."""
+    toks = [str(t) for t in tokens]
+    selector = toks[:toks.index("lookup")] if "lookup" in toks else toks
+    _drop_rule_pref(run, pref, selector)
+    run(["ip", "rule", "add", "priority", str(pref)] + toks)
 
 
 def ensure_table_alias(path: str = RT_TABLES_PATH,
@@ -1551,9 +1574,15 @@ def disable_exit_serving(*, run: Runner = default_runner,
         else:
             removed["interface"] = True
 
-    for pref in (SERVE_RULE_IIF_PREF, SERVE_RULE_MARK_PREF):
+    # R8-P1C: delete ONLY the serve-owned rules (iif / fwmark selectors).
+    # A coexisting exit-client bypass rule at the same pref must survive
+    # serving teardown — blanket pref wipes caused control-plane lockout.
+    for pref, own in ((SERVE_RULE_IIF_PREF, ("iif", EXIT_INTERFACE)),
+                      (SERVE_RULE_MARK_PREF,
+                       ("fwmark", "%s/%s" % (SERVE_CT_MARK,
+                                             SERVE_CT_MARK)))):
         before = len(_rule_lines(run))
-        _drop_rule_pref(run, pref)
+        _drop_rule_pref(run, pref, own)
         after = len(_rule_lines(run))
         removed["rules"] += max(0, before - after)
 
