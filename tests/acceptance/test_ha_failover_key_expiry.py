@@ -238,12 +238,13 @@ def test_ha05_epoch_rename_grep_gate():
     Enforceable form: every persisted/converged epoch identifier is canonical
     (netmap_seq | policy_epoch); the legacy config_epoch token count is zero.
     Scans all product *.py; excludes this acceptance harness (split tokens
-    already prevent self-match) and .git/__pycache__.
+    already prevent self-match), .git/__pycache__ and .worktrees (stale
+    sibling-branch checkouts must not pollute the scan, t_901c026e).
     """
     cfg_hits, canon_hits, second_hits = [], 0, []
     for root, dirs, files in os.walk(REPO_ROOT):
         dirs[:] = [d for d in dirs
-                   if d not in (".git", "__pycache__")
+                   if d not in (".git", "__pycache__", ".worktrees")
                    and os.path.join(root, d) != os.path.join(REPO_ROOT, "tests",
                                                              "acceptance")]
         for fn in files:

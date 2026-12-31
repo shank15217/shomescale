@@ -15,16 +15,21 @@ mk usr/share/shomescale/sshd
 mk etc/default
 mk var/lib/shomescale
 
-# Runtime modules (stdlib-only; no site-packages needed on target)
-for m in server.py client.py client_daemon.py client_dns.py \
-         client_resolvers.py client_wireguard.py client_features.py \
-         client_nat.py client_path.py client_router.py client_routes.py \
-         shared.py shomescale_dns.py shomescale_protocol.py \
-         shomescale_rotation.py shomescale_state.py \
-         shomescale_lifecycle.py shomescale_store.py \
-         shomescale_store_acls.py shomescale_web.py shomescaled.py; do
-    [ -f "$SRC/$m" ] && install -m 0644 "$SRC/$m" "$DEST/usr/lib/shomescale/"
+# Runtime modules (stdlib-only; no site-packages needed on target).
+# Derived from the source tree: every top-level *.py is a runtime module of
+# the flat-layout repo, so new modules ship without editing this script.
+# (t_901c026e: the old explicit 25-name list missed 41/62 modules and the
+# staged tree died with ModuleNotFoundError: shomescale_audit.)
+shopt -s nullglob
+installed=0
+for f in "$SRC"/*.py; do
+    install -m 0644 "$f" "$DEST/usr/lib/shomescale/"
+    installed=$((installed + 1))
 done
+if [ "$installed" -lt 60 ]; then
+    echo "install-tree.sh: only $installed top-level modules found in $SRC — wrong source tree?" >&2
+    exit 1
+fi
 
 # Console scripts: thin wrappers, stdlib-only, fixed sys.path
 cat > "$DEST/usr/bin/shomescale" <<'EOF'
