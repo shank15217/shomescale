@@ -247,7 +247,13 @@ class TestKickDetectionBound:
         pm.kicker = lambda name, ip: kicks.append((name, ip))  # dead LAN
         events = []
         demoted_at = None
-        for _ in range(6):
+        wg.transfer[PUB] = (300, 100)
+        for i in range(6):
+            if i == 1:
+                # rx grows once at t20: the session demonstrably carried
+                # traffic before the drop (rx growth is what makes the
+                # kick judgement strict for a carried leg)
+                wg.transfer[PUB] = (400, 100)
             clock.advance(10.0)
             events.extend(pm.tick())
             if demoted_at is None and any(
@@ -261,14 +267,58 @@ class TestKickDetectionBound:
                 if t["from"] != t["to"]]
         assert real == [(LAN_DIRECT, BLOCKED, "exhausted")]
 
+    # -- real-kernel WG semantics (empirically verified in the netns lab):
+    # data packets and pings NEVER complete a new handshake; only rekeys
+    # (~120 s) or session re-establishment do. Liveness after a kick is
+    # fresh handshake OR rx growth OR the kicker's ping-reply bool; a
+    # never-carried rung stays on classic max-age rules (anti-flap).
+    def test_live_session_survives_kick_without_handshake_refresh(self):
+        wg, clock, pm = self._lan_only(None)
+        kicks = []
+        pm.kicker = lambda name, ip: kicks.append(clock.t)  # no hs refresh
+        for i in range(8):                      # 80 s of steady traffic
+            wg.transfer[PUB] = (200 + i * 100, 100)   # rx grows every tick
+            clock.advance(10.0)
+            pm.tick()
+        assert pm.state_snapshot()["b"]["state"] == LAN_DIRECT
+        assert kicks                            # kicked but judged alive by rx
+
+    def test_kicker_ping_reply_is_liveness_evidence(self):
+        wg, clock, pm = self._lan_only(None)
+        wg.transfer[PUB] = (300, 100)           # carried once, then silent
+        pm.kicker = lambda name, ip: True       # mesh answers every kick
+        for _ in range(6):
+            clock.advance(10.0)
+            pm.tick()
+        assert pm.state_snapshot()["b"]["state"] == LAN_DIRECT
+
+    def test_never_carried_silent_peer_is_kicked_leniently(self):
+        # A pure-WG endpoint that answers no mesh ping and shows no rx is
+        # indistinguishable from a blackhole: the kick must NOT tighten the
+        # judgement there, or every such peer flaps LAN<->below forever.
+        # (Within the classic max-age window, at that.)
+        wg, clock, pm = self._lan_only(None)
+        kicks = []
+        pm.kicker = lambda name, ip: kicks.append(clock.t)   # no reply
+        for _ in range(4):                      # t10..t40 (< max_age 45)
+            clock.advance(10.0)
+            pm.tick()
+        assert pm.state_snapshot()["b"]["state"] == LAN_DIRECT
+        assert kicks                            # kicks fired...
+        assert pm.state_snapshot()["b"]["fails"] == 0  # ...harmless
+
     def test_kick_rate_is_bounded_and_relay_exempt(self):
         wg, clock, pm = self._lan_only(None)
         kicks = []
         pm.kicker = lambda name, ip: kicks.append((name, ip))
-        for _ in range(10):                     # dead: kick ages it out,
-            clock.advance(10.0)                 # demote, then BLOCKED is
-            pm.tick()                           # kick-exempt (no spam)
-        assert len(kicks) == 2                  # t20 + t30, then silence
+        wg.transfer[PUB] = (200, 100)
+        for i in range(10):
+            if i == 1:
+                wg.transfer[PUB] = (400, 100)   # carried at t20, frozen after
+            clock.advance(10.0)                 # dead: kick ages it out,
+            pm.tick()                           # demote, then BLOCKED is
+            # kick-exempt (no spam)
+        assert len(kicks) == 3                  # t20 (rx saves) + t30 + t40
         # relay rungs are kick-exempt (the relay leg is continuous)
         wg2, clock2 = FakeWG(), Clock(1000.0)
         pm2 = pm_for(wg2, clock2,

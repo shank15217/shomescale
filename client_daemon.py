@@ -1115,14 +1115,18 @@ def _run_daemon(config, config_file, server_host=None, server_port=None):
         # is skipped on relay rungs. No internal_ip in the netmap => no
         # kick (the handshake_max_age backstop still detects death).
         def _kick_peer(peer_name, internal_ip):
+            # Reply bool matters: real kernel WG does not re-handshake on
+            # pings, so a ping answer is the kick's live-path evidence.
             try:
-                subprocess.run(
+                r = subprocess.run(
                     ["ping", "-c", "1", "-W", "1", str(internal_ip)],
                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                     timeout=2)
+                return r.returncode == 0
             except Exception as e:  # noqa: BLE001 — kick is best-effort
                 logger.debug("handshake kick to %s failed: %s",
                              internal_ip, e)
+                return False
 
         nat_mgr = PathManager(interface=shared.WG_INTERFACE,
                               spray=spray_cfg, kicker=_kick_peer,

@@ -596,6 +596,17 @@ class _PeerTrack:
         # when the kick just fired (consumed once by _probe).
         self.last_kick = None       # clock of the last kick (idle backoff)
         self.kick_judge = None
+        # Real-kernel WG completes a NEW handshake only at rekey (~120 s)
+        # or session re-establishment — data packets/keepalives/pings do
+        # NOT advance latest-handshakes (empirically verified in the netns
+        # lab). So post-kick liveness is judged on THREE signals: fresh
+        # handshake, rx_bytes growth (the kick's ping reply rides the leg),
+        # or the kicker's own ping-reply bool. A rung that never carried
+        # any traffic (carrying False) cannot distinguish a blackhole from
+        # a mesh-silent peer, so the kick does not tighten its classic
+        # max-age rule — the anti-flap guard for pure-WG endpoints.
+        self.carrying = False       # this rung demonstrably delivered rx
+        self.kick_responded = False  # kicker ping got a reply this tick
         # R10 fast-reaim bookkeeping for sync_aims() + diag sub-label.
         self._aim_sig = object()    # never equals a real signature
         # Honest BLOCKED (D1): the terminal rung always carries a reason.
@@ -1026,10 +1037,11 @@ class PathManager:
                 now - tr.last_kick < self.probe_interval * backoff:
             return False   # <=1 kick per probe tick (mobile: per 3 x tick)
         try:
-            self.kicker(tr.ctx.get("name"), ip)
+            resp = self.kicker(tr.ctx.get("name"), ip)
         except Exception:
             return False                     # kick is best-effort, never fatal
         tr.last_kick = now
+        tr.kick_responded = bool(resp)       # daemon kicker: ping reply bool
         # This tick's freshness judgement tightens to the kick threshold:
         # we JUST tried to force a handshake, so a rung that is still not
         # freshly handshaked is DEAD for this probe — even if its age is
@@ -1052,32 +1064,59 @@ class PathManager:
         xfer = transfer.get(pk)
         rx = xfer[0] if xfer else None
 
+        rx_grew = (rx is not None and tr.last_rx is not None
+                   and rx > tr.last_rx)
+        if rx_grew:
+            tr.carrying = True      # this rung's leg demonstrably delivered
         demote_after, max_age, _state_hold = self._th(tr.state)
         _d2, _m2, aim_hold = self._th(tr.aim)   # promotion hold belongs to
                                                 # the rung being committed
-        healthy = (hs is not None and age is not None
-                   and age <= max_age)
+        healthy = (hs is not None and age is not None and age <= max_age)
+        # Health ledger (demotion) vs commitment evidence (promotion) are
+        # deliberately different predicates. latest-handshakes advances
+        # only at rekeys (~120 s kernel WG; pings/data NEVER complete a
+        # handshake — empirically verified in the netns lab), so an aged
+        # handshake must not condemn a leg that is demonstrably alive:
+        #   ALIVE = fresh handshake | (rx growth WITH a session) | ping
+        # reply. rx bytes are authenticated data: growth proves the leg
+        # only for a peer whose session exists (latest-handshakes set —
+        # session creation IS a handshake); rx growth with NO handshake at
+        # all is impossible kernel output and stays strictly judged.
+        # A blackholed path answers none of the three, so every demotion
+        # bound (R0) is unchanged. Promotion still requires the fresh
+        # handshake (healthy): rx without a completed handshake has never
+        # committed a rung (TestPromotionEvidenceInsufficient).
+        alive = healthy or (rx_grew and hs is not None)
         # R10 kick judgement (synchronous, same tick): tick() kicked and
-        # re-read latest-handshakes BEFORE this probe; if we kicked, the
-        # post-kick age must meet the kick threshold — an aged-out rung
-        # that did NOT complete a handshake on demand is a failed probe
-        # even below the rung's long max-age backstop.
+        # re-read latest-handshakes BEFORE this probe. Post-kick liveness =
+        # fresh handshake OR rx growth OR kicker ping reply (real kernel WG
+        # does not re-handshake on pings — verified empirically). A rung
+        # that demonstrably carried traffic and now answers NONE of the
+        # three is a failed probe even below the rung's long max-age
+        # backstop; a never-carried rung stays on classic rules (a silent
+        # mesh peer is indistinguishable from a blackhole there).
         if tr.kick_judge is not None:
-            if age is None or age > tr.kick_judge:
+            aged = age is None or age > tr.kick_judge
+            if tr.kick_responded:
+                alive = True      # the mesh answered THIS tick: reachable
+            elif aged and tr.carrying and not rx_grew:
+                alive = False
                 healthy = False
+            tr.kick_responded = False
             tr.kick_judge = None
         # R6.2c: an upward probe is confirmed only by traffic that
         # actually ARRIVED ON THE AIMED LEG. The kernel's endpoint for a
         # peer follows any authenticated packet (roaming), so a live lower
         # relay leg keeps latest-handshakes fresh and transfer climbing
-        # while a higher probe is in flight — handshake-freshness alone
-        # would false-confirm the rung over relay-forwarded packets. An
-        # unknown observed endpoint is evidence-free (old `wg` backends,
+        # while a higher probe is in flight — freshness/rx alone would
+        # false-confirm the rung over relay-forwarded packets. An unknown
+        # observed endpoint is evidence-free (old `wg` backends,
         # unit-test stubs): fall back to the classic rule.
-        if healthy and tr.aim != tr.state:
+        if alive and tr.aim != tr.state:
             _obs = endpoints.get(pk)
             _aim_ep = tr.endpoint()
             if _obs is not None and _aim_ep is not None and _obs != _aim_ep:
+                alive = False
                 healthy = False
         evidence = {"tier": tr.state, "assumed": tr.assumed,
                     "last_handshake_age": None if age is None else round(age, 1),
@@ -1088,7 +1127,7 @@ class PathManager:
                 tr.aim if tr.aim != tr.state else tr.state,
                 tr.endpoint())
 
-        if healthy:
+        if alive:
             tr.fails = 0
             tr.assumed = False     # evidence confirmed, not merely believed
             if tr.established_since is None:
@@ -1516,6 +1555,10 @@ class PathManager:
             "ts": self.wall(),
         }
         tr.transitions.append(t)
+        # Any emitted transition re-proves the leg: the new aim/candidate
+        # must grow rx on ITS OWN before the kick judgement tightens again.
+        tr.carrying = False
+        tr.kick_responded = False
         if to == BLOCKED:
             tr.blocked_since = t["ts"]
         elif frm == BLOCKED:
