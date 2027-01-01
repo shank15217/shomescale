@@ -356,7 +356,7 @@ def setup_dns(server_ip, server_dns_port=53, accept_dns=None):
                         if ns not in ("127.0.0.1", "::1", "127.0.0.53",
                                       LISTEN_ADDRESS)]
     if not _upstream_ns:
-        _upstream_ns = list(client_resolvers.FALLBACK_UPSTREAM)
+        _upstream_ns = client_resolvers.fallback_upstream()
 
     adapter = _detect_adapter(paths)
     if adapter is None:

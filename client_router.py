@@ -24,6 +24,7 @@ import subprocess
 
 from shomescale_nft import delete_table_cmds, render_ruleset
 from shomescale_prefix import validate_prefix
+import shared
 
 logger = logging.getLogger("shomescale-router")
 
@@ -171,7 +172,7 @@ class RouterApplier:
     """Enable/disable THIS node's approved prefixes as a router (§4.2.4)."""
 
     def __init__(self, runner=None, wg_if="wg0",
-                 mesh_prefix="100.64.0.0/24", clamp=True,
+                 mesh_prefix=shared.MESH_ALLOCATION_CIDR, clamp=True,
                  nft_dest=NFT_DEST_DEFAULT, sysctl_dest=SYSCTL_DEST_DEFAULT,
                  safe_mode=False):
         self.runner = runner or _default_runner

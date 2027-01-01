@@ -71,6 +71,8 @@ import hashlib
 import ipaddress
 import json
 import logging
+
+import shared
 import os
 import re
 import signal
@@ -91,7 +93,9 @@ MAX_GRANTS = 4096                   # policy size sanity caps
 MAX_SELECTORS = 32768
 MAX_TESTS = 8192
 
-MESH_CIDR = "100.64.0.0/10"
+# R10-M1: single source shared.MESH_SECURITY_CIDR (full RFC 6598 space,
+# deliberately a superset of the /24 allocation pool — see shared.py).
+MESH_CIDR = shared.MESH_SECURITY_CIDR
 
 _TAG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 _HOST_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")

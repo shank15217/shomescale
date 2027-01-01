@@ -23,6 +23,20 @@ UPDATE_MIN_VERSION = "0.1.0"
 INTERNAL_NETWORK = "100.64.0.0"
 INTERNAL_NETMASK = 24
 
+# Single-source mesh CIDRs (R10-M1, audit t_1122cfc9). Two DISTINCT scopes
+# live here and must never be conflated again:
+#   MESH_ALLOCATION_CIDR — the pool the IP allocator hands out. Capacity
+#     is deliberately capped at the /24 (~253 peers: hosts minus
+#     RESERVED_MESH_IPS minus the STUN beacon address) for home scale.
+#     Growth = raise INTERNAL_NETMASK here AND re-audit every consumer;
+#     do not edit the derived constants at the consumer sites.
+#   MESH_SECURITY_CIDR — every security boundary (policy compile, metrics
+#     G4 filter, route admission, CGNAT classification) treats the mesh as
+#     the FULL RFC 6598 range, deliberately superseting allocation so a
+#     future capacity bump can never half-cover a ruleset.
+MESH_ALLOCATION_CIDR = "%s/%d" % (INTERNAL_NETWORK, INTERNAL_NETMASK)
+MESH_SECURITY_CIDR = "100.64.0.0/10"
+
 # ---------------------------------------------------------------------------
 # Reserved mesh addresses (ADR-0014)
 # ---------------------------------------------------------------------------

@@ -57,7 +57,8 @@ ROUTE_FAILOVER_WITHDRAW_S = (shared.HEARTBEAT_INTERVAL
 
 # Mesh space — the only prefix the manager will delete routes inside unless
 # it programmed the route itself (so operator-added routes are never nuked).
-MESH_SPACE = ipaddress.ip_network("100.64.0.0/10")
+# R10-M1: single source shared.MESH_SECURITY_CIDR (full RFC 6598 space).
+MESH_SPACE = ipaddress.ip_network(shared.MESH_SECURITY_CIDR)
 
 # Dst values that mean "default route" — never programmed on wg0 (§4.1).
 DEFAULT_DSTS = frozenset({"default", "0.0.0.0/0", "::/0"})

@@ -438,7 +438,9 @@ SSH_CA_STANDBY = "ca_ssh_standby"
 # source-address = the WHOLE mesh CIDR, not the requester IP: under S2 SNAT
 # / S3 exit-node forwarding sshd sees the ROUTER's address (R5 D3); the
 # identity binding is the R2.2 device signature, not the source IP.
-SSH_MESH_CIDR = "100.64.0.0/24"
+# R10-M1: SSH source-address pin covers the ALLOCATION range the store can
+# hand out (shared.MESH_ALLOCATION_CIDR), not the full security space.
+SSH_MESH_CIDR = shared.MESH_ALLOCATION_CIDR
 SSH_CERT_DEFAULT_TTL = 300      # 5 minutes (R5 card D6)
 SSH_CERT_WIRE_MAX_TTL = 3600    # wire-level sanity bound; rule maxTTL is tighter
 

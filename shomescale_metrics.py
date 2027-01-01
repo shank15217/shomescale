@@ -43,6 +43,8 @@ import os
 import re
 import threading
 import time
+
+import shared
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Callable, Dict, Optional, Tuple
 
@@ -65,7 +67,8 @@ DIAG_COUNTERS = ("route_apply_failures", "dns_apply_failures",
                  "control_request_failures", "peer_fetch_failures",
                  "path_failures", "relay_fallbacks", "reconnect_count")
 
-CGNAT_RESERVED = ipaddress.ip_network("100.64.0.0/10")
+# R10-M1: single source shared.MESH_SECURITY_CIDR (full RFC 6598 space).
+CGNAT_RESERVED = ipaddress.ip_network(shared.MESH_SECURITY_CIDR)
 
 METRICS_PATH = "/metrics"
 TEXT_FORMAT = "text/plain; version=0.0.4; charset=utf-8"
