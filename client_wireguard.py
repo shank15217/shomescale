@@ -321,7 +321,13 @@ def generate_conf(config, peers, include_interface=True, subnet=None, nat=None):
             continue
         lines.append("[Peer]")
 
-        # Local mesh: pick best endpoint
+        # Local mesh: pick best endpoint. R10 note: with the default path
+        # engine on, every tracked peer carries an aim below, so this pin
+        # only decides the FIRST conf (before the engine's first sync) —
+        # and local-first bring-up makes that choice the same one the
+        # engine would make. The v1.0.0 blackhole bug was this pin with NO
+        # engine to demote off it; the engine (or its demote) always
+        # overrides via ``aims`` from then on.
         endpoint = peer["endpoint"]  # default: public/NAT'd
         if subnet and my_local_ip and peer.get("local_endpoint"):
             peer_local_ip = peer["local_endpoint"].rsplit(":", 1)[0]

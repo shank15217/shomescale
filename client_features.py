@@ -1,19 +1,28 @@
 """shomescale client: effective feature set (design §7.1).
 
-One ``features.json`` lives next to the client config. Everything is OFF by
-default: with the defaults, the client's dataplane behaviour is byte-identical
-to the pre-S1 code — the route manager never runs, no routes are programmed,
-no sysctl is touched. A node only applies what it is granted, and every daemon
-start logs the effective feature set (the single most useful line in a support
-bundle).
+One ``features.json`` lives next to the client config. As of R10
+(decision t_3c1ed27c D3) ``adaptive_path`` is ON by default — the single
+documented exception below; everything else is OFF, and with those
+settings the client's remaining dataplane behaviour is byte-identical to
+the pre-S1 code — the route manager never runs, no routes are programmed,
+no sysctl is touched. A node only applies what it is granted, and every
+daemon start logs the effective feature set (the single most useful line
+in a support bundle).
 
 Schema (all keys optional, unknown keys are kept and passed through)::
 
-    {"route_manager": false, "subnet_routing": false, "nat_traversal": false,
+    {"adaptive_path": true, "route_manager": false,
+     "subnet_routing": false, "nat_traversal": false,
      "relay": false, "ha_epochs": false,
+     "port_spray": {"enabled": true, "budget": 128, "rate_pps": 10,
+                    "max_peers": 8},
      "port_mapping": {"enabled": false, "upnp": false, "gateway": null},
      "exit": {"enabled": false, "allow_peers": [], "kill_switch": true,
               "require_ipv6_route": true}}
+
+``path_profile`` (``"desktop"`` default | ``"mobile"``) is a *config* key
+(client config JSON, not features.json): the mobile profile backs off
+idle on-wire probes to 30 s and never sprays while idle.
 """
 
 import copy
@@ -24,18 +33,31 @@ import os
 logger = logging.getLogger("shomescale-features")
 
 DEFAULT_FEATURES = {
+    # R10 (decision t_3c1ed27c D3): the adaptive path engine is the FIRST
+    # default-on feature. This intentionally ends the v1.0.0 "byte-identical
+    # with all flags off" contract for the default client — a stock v1.1.0
+    # daemon builds the PathManager, brings peers up LOCAL-FIRST, and
+    # auto-falls back off a dead LAN (the v1.0.0 live blackhole bug). The
+    # ladder rewrites only per-peer AllowedIPs/Endpoint — never the default
+    # route, never ip_forward — so safe_mode does NOT disable it (row 9:
+    # semantics unchanged + documented; the exit gate below stays the only
+    # safe-mode kill).
+    "adaptive_path": True,
     "route_manager": False,
     "subnet_routing": False,
     "nat_traversal": False,
     "relay": False,
     "ha_epochs": False,
     # D8b (R1 parity audit row D8): birthday-attack port spraying for peers
-    # whose mapping VARIES. OFF by default; every knob is a bound, clamped
-    # hard in client_path.spray_config() (budget <= 512 packets/attempt,
-    # pacing <= 20 pps, concurrency <= 16 peers) — a features.json typo
-    # cannot turn the node into a port scanner.
+    # whose mapping VARIES. R10 D3 turns the DEFAULT on (Tailscale sprays
+    # by default too) — but spraying still requires the STUN/observed
+    # machinery, so it only ever fires with nat_traversal enabled. Every
+    # knob stays a hard-bound clamp in client_path.spray_config()
+    # (budget <= 512 packets/attempt, pacing <= 20 pps, concurrency <= 16
+    # peers) — a features.json typo cannot turn the node into a port
+    # scanner. Mobile path_profile additionally never sprays while idle.
     "port_spray": {
-        "enabled": False,
+        "enabled": True,
         "budget": 128,
         "rate_pps": 10,
         "max_peers": 8,
@@ -78,9 +100,11 @@ def _merge(base, override):
 def load_features(path=None):
     """Load the effective feature dict, filling defaults for anything absent.
 
-    A missing or corrupt file yields the all-off defaults — feature loading
-    must never take the daemon down, and never guessing means never defaulting
-    to *on*.
+    A missing or corrupt file yields the defaults — feature loading must
+    never take the daemon down. As of R10 the defaults are no longer all
+    off (``adaptive_path`` is on by decision t_3c1ed27c D3); everything
+    else still defaults off, and "never guessing" still means a corrupt
+    file never turns anything EXTRA on beyond the documented defaults.
     """
     features = copy.deepcopy(DEFAULT_FEATURES)
     if path and os.path.exists(path):

@@ -209,15 +209,21 @@ class DaemonWiringTests(unittest.TestCase):
         self.assertIn("if transitions or snap_cadence.due(", self.src)
         self.assertIn("force=control_recovered", self.src)
 
+    # R10 (t_622988db): tick() moved to the dedicated path thread, so
+    # "Path manager tick failed" no longer terminates the main-loop
+    # blocks; the bounded forced-refetch gate (decision 7) is the new
+    # in-block end anchor. Invariants asserted are unchanged.
+    _MAINLOOP_END = "if transitions and refetch_bucket.take():"
+
     def test_snapshot_send_carries_full_state_and_changes(self):
         block = _between(self.src, '"action": "report_path"',
-                         "Path manager tick failed")
+                         self._MAINLOOP_END)
         self.assertIn('"paths": nat_mgr.state_snapshot()', block)
         self.assertIn('"changed": transitions', block)  # [] when no changes
 
     def test_cadence_marked_only_after_successful_send(self):
         block = _between(self.src, "if transitions or snap_cadence.due(",
-                         "Path manager tick failed")
+                         self._MAINLOOP_END)
         i_send = block.index("send_request")
         i_mark = block.index("snap_cadence.mark")
         i_exc = block.index("except (ConnectionRefusedError")
@@ -237,16 +243,19 @@ class DaemonWiringTests(unittest.TestCase):
                       block)
 
     def test_transition_only_effects_stay_transition_gated(self):
-        # periodic snapshots must NOT force a peer refetch / re-aim
-        block = _between(self.src, "if transitions:\n"
-                         "                        # Re-aim",
-                         "Path manager tick failed")
+        # periodic snapshots must NOT force a peer refetch / re-aim;
+        # R10 decision 7 additionally BOUNDS the transition-forced refetch
+        # (per-node token bucket: burst 3, >=15 s between forced refetches)
+        block = _between(self.src, "if transitions and "
+                         "refetch_bucket.take():",
+                         "if spray_runner and \\")
         self.assertIn("last_peer_check = 0", block)
         self.assertIn("last_peers_hash = None", block)
+        self.assertIn("refetch_bucket.take()", block)
 
     def test_report_path_failure_is_caught_locally(self):
         block = _between(self.src, '"action": "report_path"',
-                         "Path manager tick failed")
+                         self._MAINLOOP_END)
         self.assertIn("except (ConnectionRefusedError, ConnectionError,",
                       block)
         self.assertIn("report_path failed", block)  # logs only

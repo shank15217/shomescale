@@ -389,10 +389,13 @@ class DaemonWiringTests(unittest.TestCase):
     def test_ladder_classification(self):
         i = self.src.find('if to == "BLOCKED":')
         self.assertGreater(i, 0)
-        window = self.src[i:i + 900]
+        # R10 (t_622988db): the handler window grew (longer R10 comments,
+        # RELAY_TIERS set membership instead of the lone DERP_RELAY
+        # literal); the classified fallback still sits in the same block.
+        window = self.src[i:i + 1600]
         self.assertIn('bump("path_failures")', window)
         self.assertIn('bump("relay_fallbacks")', window)
-        self.assertIn('"DERP_RELAY"', window)
+        self.assertIn('RELAY_TIERS', window)
         # recovery out of BLOCKED must NOT count as a fallback
         self.assertIn('(None, "", "BLOCKED")', window)
 

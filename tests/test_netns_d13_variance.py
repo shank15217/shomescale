@@ -542,8 +542,14 @@ def test_ac1_variance_direct_rate_delta(lab):
 
 
 def test_ac4_symmetric_pair_stays_relay(lab):
-    """AC4: symmetric<->symmetric with spraying ENABLED must remain
-    relay-classified: no DIRECT_WAN rung, no spray, no direct handshake."""
+    """AC4 (R10 vocabulary): symmetric<->symmetric with spraying ENABLED
+    must never attempt direct traversal of the OBSERVED surface: no
+    OBSERVED_DIRECT rung, no spray, no handshake toward the observed
+    endpoint; the path only works over the directory endpoint (the lab
+    relay). R10 D1 (t_3c1ed27c #1) moved the directory endpoint out of the
+    fake RELAY_TLS slot into its own PUBLIC_DIRECT rung, so the rung NAME
+    changed while the aim ADDRESS is identical to v1.0.0. RELAY_TLS is the
+    reserved-empty Option-C slot and never materialises in v1.1.0."""
     lab.reset_attempt()
     pub_c, pub_s = lab.keys["c"][1], lab.keys["s"][1]
     lab.wg_add_peer(fm.NS_C, "c", pub_s, fm.RELAY_EP)
@@ -557,7 +563,12 @@ def test_ac4_symmetric_pair_stays_relay(lab):
                                "observed_endpoint": "10.248.0.12:40001"}],
                              my_nat="symmetric"))
     pm.take_transitions()
-    assert pm.state_snapshot()["a"]["ladder"] == [client_path.DERP_RELAY]
+    snap = pm.state_snapshot()["a"]
+    # v1.1.0 contract: exactly one rung — the directory endpoint under its
+    # own honest name. OBSERVED_DIRECT is suppressed by the both-symmetric
+    # rule; RELAY_TLS can never materialise (reserved-empty Option C).
+    assert snap["ladder"] == [client_path.PUBLIC_DIRECT]
+    assert client_path.RELAY_TLS not in snap["ladder"]
     t0 = time.monotonic()
     while time.monotonic() - t0 < 12.0:
         fm.ns_exec(fm.NS_C, "ping", "-c", "1", "-W", "0.5", fm.MESH["s"],
@@ -565,8 +576,8 @@ def test_ac4_symmetric_pair_stays_relay(lab):
         pm.tick()
         time.sleep(0.35)
     assert pm.spray_requests() == {}
-    assert pm.state_snapshot()["a"]["state"] == client_path.DERP_RELAY
-    assert pm.path_labels().get(pub_s) == "relay"
+    assert pm.state_snapshot()["a"]["state"] == client_path.PUBLIC_DIRECT
+    assert pm.path_labels().get(pub_s) == "direct_ipv4"
     eps = lab.wg_endpoints(fm.NS_C) + lab.wg_endpoints(fm.NS_S)
     assert "10.248.0." not in eps, (
         "symmetric pair must never aim at the public surface: %s" % eps)

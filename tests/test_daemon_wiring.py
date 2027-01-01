@@ -297,8 +297,26 @@ def _drive_nat(tmp_path, features=None, extra_config=None, tick_result=None):
 
 
 class TestDaemonWiringNat:
-    def test_flag_off_no_beacon_no_path_manager(self, tmp_path):
+    def test_default_builds_path_engine_without_stun(self, tmp_path):
+        """R10 D3 (rewritten contract — decision 3): adaptive_path is ON
+        by default, so a STOCK node builds the PathManager (local-first
+        ladder, automatic fallback) but NOT the STUN/beacon half: no
+        beacon_endpoint in the conf, no nat_type on the wire (R6 byte
+        compatibility of hello is preserved — STUN-class evidence stays
+        under nat_traversal)."""
         m_path, m_conf, requests = _drive_nat(tmp_path, features=None)
+        m_path.assert_called_once()
+        kwargs = m_conf.call_args[1]
+        nat = kwargs.get("nat")
+        assert not (nat or {}).get("beacon_endpoint")
+        hello = [r for r in requests if r["action"] == "hello"][0]
+        assert "nat_type" not in hello
+
+    def test_adaptive_off_and_nat_off_builds_no_path_manager(self, tmp_path):
+        """The documented way back to the v1.0.0 dataplane: explicit
+        adaptive_path=false (+nat_traversal off, the default)."""
+        m_path, m_conf, requests = _drive_nat(
+            tmp_path, features={"adaptive_path": False})
         m_path.assert_not_called()
         _, kwargs = m_conf.call_args
         assert kwargs.get("nat") is None
