@@ -317,6 +317,7 @@ class TestNoBlackoutBoundedWindow:
         aim_open_tick = None
         rx_each = []
         windows = []          # (opened_wall, closed_wall) per retry_failed
+        struck = []           # strike ledger on the failed rung at collapse
         for i in range(14):
             tr = pm._tracks[PUB]
             if tr.aim != tr.state and aim_open_tick is None:
@@ -329,6 +330,10 @@ class TestNoBlackoutBoundedWindow:
             for e in ev:
                 if e["kind"] == "retry_failed" and aim_open_tick is not None:
                     windows.append((aim_open_tick, clock.t))
+                    # R11: the collapse strikes the failed rung's ledger
+                    # (two strikes => the next window aims past it; the
+                    # ledger fair-cycles so nothing is pinned forever).
+                    struck.append(tr.skip_until.get(cp.PUBLIC_DIRECT, 0))
                     aim_open_tick = None
             pm.sync_aims(k.apply)
 
@@ -344,10 +349,14 @@ class TestNoBlackoutBoundedWindow:
         assert windows, kinds(events)
         for opened, closed in windows:
             assert closed - opened <= BENCH["direct_evidence_hold"] + 1.0
-        # and the dead rung is SKIPPED for its retry window: at this
-        # instant either a fresh window is open (skip armed at collapse)
-        # or the rung stays condemned
-        assert tr.skip_until.get(cp.PUBLIC_DIRECT, 0.0) >= clock.t - 5.0
+        # every collapse LEFT ITS MARK on the strike ledger, and the
+        # re-aim is gated by at least the 3-probe retry window (the
+        # time-based skip of v2 was replaced by strikes for the fake-clock
+        # lanes: wall-clock skip stamps are unobservable there)
+        assert struck and all(s >= 1 for s in struck), struck
+        opens = [o for o, _ in windows]
+        for a, b in zip(opens, opens[1:]):
+            assert b - a >= 3.0, (opens, struck)
 
 
 # ---------------------------------------------------------------------------
