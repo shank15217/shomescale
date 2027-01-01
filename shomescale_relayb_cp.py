@@ -43,7 +43,10 @@ import json
 import os
 import threading
 import time
-from typing import Dict, Optional, Tuple
+from typing import TYPE_CHECKING, Dict, Optional, Tuple
+
+if TYPE_CHECKING:                      # runtime import stays lazy in-body
+    import shomescale_relayb
 
 
 def norm_pub_hex(value) -> Optional[str]:
@@ -256,6 +259,41 @@ class RelayBControlPlane:
                 if rec.get("uuid") == uuid]
         return sum(self.drop_node(p) for p in pubs)
 
+    def prune(self, active_pub_hexes) -> int:
+        """R10-IMPL-RELAY GC backstop: drop everything (allocations +
+        capability marks) for node keys NOT in ``active_pub_hexes``.
+
+        The event-driven drops (revoke / rotate / logout dispatch) cover
+        the instant paths; this reconciles the lazy ones — leases that
+        EXPIRED silently, peers removed out-of-band, capability marks of
+        nodes that never came back. A wrongly-dropped allocation is
+        fail-safe (the pair lazily re-allocates on the next pair of
+        capable hellos); a wrongly-KEPT allocation is a grant for a node
+        that left the tailnet. So prune is safe to run on a coarse timer
+        and the caller MUST pass the authoritative live set (never an
+        empty set on a store error — the server reaper skips the pass).
+
+        Members of live allocations are handled even when their
+        capability mark is already gone (stale pair with unmarked nodes).
+        Returns the number of dropped allocations.
+        """
+        active = {norm_pub_hex(p) for p in active_pub_hexes}
+        active.discard(None)
+        with self._lock:
+            stale = set()
+            for _key, (a, b) in list(self._vnis.items()):
+                if a not in active:
+                    stale.add(a)
+                if b not in active:
+                    stale.add(b)
+            for pub in list(self._capable):
+                if pub not in active:
+                    stale.add(pub)
+            dropped = 0
+            for pub in stale:
+                dropped += self.drop_node(pub)
+            return dropped
+
     # -- diagnostics -----------------------------------------------------------
 
     def stats(self) -> Dict[str, int]:
@@ -311,11 +349,24 @@ class RelayBControlPlane:
 
 
 def colocated(state_path: Optional[str] = None, host: str = "127.0.0.1",
-              port: int = 0) -> Tuple["object", RelayBControlPlane]:
+              port: int = 0,
+              cp_state_path: Optional[str] = None
+              ) -> Tuple["shomescale_relayb.RelayBServer",
+                         RelayBControlPlane]:
     """Build a wired pair for in-process deployments and tests: the
     relay's ``grant_lookup`` consults the control plane, the control
     plane's ``authority`` is the relay itself. The caller starts the
-    relay (``relay.start()``) when it wants the socket live."""
+    relay (``relay.start()``) when it wants the socket live.
+
+    ``cp_state_path`` (R10-IMPL-RELAY) persists the DIRECTORY-side
+    allocation table too. Without it a server restart loses every
+    allocation and capability mark while the relay's own state file
+    still holds grants on the OLD vnis — lazy re-allocation then collides
+    with the stale relay grants and the tier stays dead until the relay
+    state is cleared. The co-located startup passes both paths so the
+    directory table survives and re-pushes its grants (``_load``) to a
+    relay that restarted empty.
+    """
     import shomescale_relayb as relayb
     holder: dict = {}
 
@@ -325,6 +376,6 @@ def colocated(state_path: Optional[str] = None, host: str = "127.0.0.1",
 
     relay = relayb.RelayBServer(host=host, port=port, state_path=state_path,
                                 grant_lookup=_lookup)
-    cp = RelayBControlPlane(authority=relay)
+    cp = RelayBControlPlane(authority=relay, state_path=cp_state_path)
     holder["cp"] = cp
     return relay, cp
