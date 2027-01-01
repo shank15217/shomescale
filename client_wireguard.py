@@ -31,6 +31,18 @@ WG_CONF_MODE = 0o600
 logger = logging.getLogger("shomescale-wg")
 
 
+def _tool(argv, timeout=shared.TOOL_TIMEOUT_QUICK, **kwargs):
+    """check_call/check_output shape on the shared bounded runner (R11-Q1).
+
+    Returns CompletedProcess; raises subprocess.CalledProcessError on a
+    non-zero rc (existing handlers unchanged) and shared.ToolTimeout once
+    the explicit budget expires — the child is killed, the loop is never
+    wedged. Every ``wg``/``wg-quick``/``ip`` call in this module goes
+    through here because a wedged ``wg`` also stops daemon heartbeats.
+    """
+    return shared.run_tool(argv, timeout=timeout, check=True, **kwargs)
+
+
 def ensure():
     """Install WireGuard if not already present."""
     if is_installed():
@@ -42,24 +54,28 @@ def ensure():
     version_id = distro.get("VERSION_ID", "")
 
     if distro_id in ("ubuntu", "debian") or "debian" in id_like:
-        subprocess.check_call(["apt-get", "update"], stdout=subprocess.DEVNULL)
-        subprocess.check_call(["apt-get", "install", "-y", "wireguard"])
+        _tool(["apt-get", "update"], timeout=shared.TOOL_TIMEOUT_INSTALL,
+              stdout=subprocess.DEVNULL)
+        _tool(["apt-get", "install", "-y", "wireguard"],
+              timeout=shared.TOOL_TIMEOUT_INSTALL)
     elif distro_id in ("rhel", "rocky", "centos", "almalinux", "redhat") or "rhel" in id_like:
         try:
             major = int(version_id.split(".")[0]) if version_id else 0
             if major >= 9:
-                subprocess.check_call(["dnf", "install", "-y", "wireguard-tools"])
+                _tool(["dnf", "install", "-y", "wireguard-tools"],
+                      timeout=shared.TOOL_TIMEOUT_INSTALL)
             else:
-                subprocess.check_call([
+                _tool([
                     "dnf", "install", "-y",
                     "https://dl.fedoraproject.org/pub/epel/epel-release-latest-8.noarch.rpm",
-                ])
-                subprocess.check_call([
+                ], timeout=shared.TOOL_TIMEOUT_INSTALL)
+                _tool([
                     "dnf", "install", "-y",
                     "https://www.elrepo.org/elrepo-release-8.el8.elrepo.noarch.rpm",
-                ])
-                subprocess.check_call(["dnf", "install", "-y", "kmod-wireguard", "wireguard-tools"])
-        except subprocess.CalledProcessError as e:
+                ], timeout=shared.TOOL_TIMEOUT_INSTALL)
+                _tool(["dnf", "install", "-y", "kmod-wireguard", "wireguard-tools"],
+                      timeout=shared.TOOL_TIMEOUT_INSTALL)
+        except (subprocess.CalledProcessError, shared.ToolTimeout) as e:
             logger.error("Failed to install WireGuard: %s", e)
             sys.exit(1)
     else:
@@ -73,13 +89,15 @@ def ensure():
 
 def is_installed():
     try:
-        subprocess.check_call(
+        _tool(
             ["wg", "--version"],
+            timeout=shared.TOOL_TIMEOUT_QUICK,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
         return True
-    except (subprocess.CalledProcessError, FileNotFoundError):
+    except (subprocess.CalledProcessError, FileNotFoundError,
+            shared.ToolTimeout):
         return False
 
 
@@ -96,10 +114,14 @@ def get_distro_info():
 
 def generate_keys():
     """Generate a WireGuard keypair. Returns (privkey, pubkey)."""
-    privkey = subprocess.check_output(["wg", "genkey"]).decode().strip()
-    pubkey = subprocess.check_output(
-        ["wg", "pubkey"], input=privkey.encode()
-    ).decode().strip()
+    privkey = _tool(["wg", "genkey"],
+                    timeout=shared.TOOL_TIMEOUT_QUICK,
+                    capture_output=True).stdout.decode().strip()
+    pubkey = _tool(
+        ["wg", "pubkey"], input=privkey.encode(),
+        timeout=shared.TOOL_TIMEOUT_QUICK,
+        capture_output=True,
+    ).stdout.decode().strip()
     return privkey, pubkey
 
 
@@ -385,16 +407,24 @@ def update(conf_full, conf_sync, wg_conf_file="wg0.conf"):
         os.chmod(tmp_sync, WG_CONF_MODE)
 
         try:
-            subprocess.check_call(
+            _tool(
                 ["wg", "show", WG_INTERFACE],
+                timeout=shared.TOOL_TIMEOUT_QUICK,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
-            subprocess.check_call(["wg", "syncconf", WG_INTERFACE, tmp_sync])
+            # wg syncconf is the daemon's hot path: a wedged netlink must
+            # fail this update() in bounded time, not stop heartbeats.
+            _tool(["wg", "syncconf", WG_INTERFACE, tmp_sync],
+                  timeout=shared.TOOL_TIMEOUT_WG_APPLY)
             logger.info("WireGuard config synced.")
-        except subprocess.CalledProcessError:
+        except (subprocess.CalledProcessError, shared.ToolTimeout):
+            # A hung `wg show`/`syncconf` lands here too: the fallback
+            # bring-up below is itself bounded, so the worst case stays
+            # bounded and visible instead of an eternal wedge.
             _write_conf(abs_conf, conf_full)
-            subprocess.check_call(["wg-quick", "up", abs_conf])
+            _tool(["wg-quick", "up", abs_conf],
+                  timeout=shared.TOOL_TIMEOUT_WG_APPLY)
             logger.info("WireGuard interface %s brought up.", WG_INTERFACE)
     finally:
         try:
@@ -434,7 +464,9 @@ def _write_conf(path, content):
 def verify_listening_port(config, wg_interface=WG_INTERFACE):
     """Check if WireGuard is listening on the configured port."""
     try:
-        output = subprocess.check_output(["wg", "show", wg_interface]).decode()
+        output = _tool(["wg", "show", wg_interface],
+                       timeout=shared.TOOL_TIMEOUT_QUICK,
+                       capture_output=True).stdout.decode()
         match = re.search(r"listening port: (\d+)", output)
         if match:
             actual = int(match.group(1))
@@ -449,7 +481,7 @@ def verify_listening_port(config, wg_interface=WG_INTERFACE):
                 return False
         logger.warning("Could not find listening port in wg show output.")
         return False
-    except subprocess.CalledProcessError as e:
+    except (subprocess.CalledProcessError, shared.ToolTimeout) as e:
         logger.error("Error checking listening port: %s", e)
         return False
 
@@ -458,11 +490,13 @@ def restart(wg_conf_file="wg0.conf"):
     """Bring interface down and back up."""
     abs_conf = os.path.abspath(wg_conf_file)
     try:
-        subprocess.check_call(["wg-quick", "down", abs_conf])
-        subprocess.check_call(["wg-quick", "up", abs_conf])
+        _tool(["wg-quick", "down", abs_conf],
+              timeout=shared.TOOL_TIMEOUT_WG_APPLY)
+        _tool(["wg-quick", "up", abs_conf],
+              timeout=shared.TOOL_TIMEOUT_WG_APPLY)
         logger.info("WireGuard interface restarted.")
         return True
-    except subprocess.CalledProcessError as e:
+    except (subprocess.CalledProcessError, shared.ToolTimeout) as e:
         logger.error("Failed to restart WireGuard: %s", e)
         return False
 
@@ -471,10 +505,11 @@ def wg_down(wg_conf_file="wg0.conf"):
     """Bring WireGuard interface down."""
     abs_conf = os.path.abspath(wg_conf_file)
     try:
-        subprocess.check_call(["wg-quick", "down", abs_conf])
+        _tool(["wg-quick", "down", abs_conf],
+              timeout=shared.TOOL_TIMEOUT_WG_APPLY)
         logger.info("WireGuard %s brought down.", WG_INTERFACE)
         return True
-    except subprocess.CalledProcessError as e:
+    except (subprocess.CalledProcessError, shared.ToolTimeout) as e:
         logger.error("Failed to bring down WireGuard: %s", e)
         return False
 
@@ -485,13 +520,17 @@ def is_configured(wg_interface=WG_INTERFACE):
     proves; teardown call sites need existence, not state (a configured
     but admin-down device must still be brought down cleanly)."""
     try:
-        subprocess.check_call(
+        _tool(
             ["wg", "show", wg_interface],
+            timeout=shared.TOOL_TIMEOUT_QUICK,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
         return True
-    except subprocess.CalledProcessError:
+    except (subprocess.CalledProcessError, shared.ToolTimeout):
+        # A timed-out `wg show` proves exactly as little as a failing one
+        # (docstring above: existence is what wg show must PROVE), so the
+        # bounded answer is the same: not proven, False.
         return False
 
 
@@ -506,11 +545,14 @@ def is_up(wg_interface=WG_INTERFACE):
     devices report operstate UNKNOWN even when running, so the honest
     evidence is the IFF flags set: UP + LOWER_UP."""
     try:
-        out = subprocess.check_output(
+        out = _tool(
             ["ip", "-o", "link", "show", wg_interface],
+            timeout=shared.TOOL_TIMEOUT_QUICK,
             stderr=subprocess.DEVNULL,
-        ).decode()
-    except (subprocess.CalledProcessError, OSError):
+            capture_output=True,
+        ).stdout.decode()
+    except (subprocess.CalledProcessError, OSError,
+            shared.ToolTimeout):
         return False
     start, end = out.find("<"), out.rfind(">")
     if start < 0 or end <= start:
