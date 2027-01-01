@@ -4,6 +4,7 @@
 if [ "$1" = "purge" ]; then
     rm -f /etc/ssh/sshd_config.d/shomescale.conf
     rm -f /etc/default/shomescaled
+    rm -f /etc/default/shomescale-server
     rm -rf /etc/shomescale
     if [ -d /run/systemd/system ]; then
         systemctl daemon-reload || true

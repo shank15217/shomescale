@@ -46,11 +46,20 @@ sys.path.insert(0, "/usr/lib/shomescale")
 from shomescaled import main
 main()
 EOF
-chmod 0755 "$DEST/usr/bin/shomescale" "$DEST/usr/bin/shomescaled"
+cat > "$DEST/usr/bin/shomescale-server" <<'EOF'
+#!/usr/bin/python3
+import sys
+sys.path.insert(0, "/usr/lib/shomescale")
+from server import main
+main()
+EOF
+chmod 0755 "$DEST/usr/bin/shomescale" "$DEST/usr/bin/shomescaled" "$DEST/usr/bin/shomescale-server"
 
 install -m 0644 "$SRC/packaging/systemd/shomescaled.service"       "$DEST/usr/lib/systemd/system/"
 install -m 0644 "$SRC/packaging/systemd/shomescale-online.service" "$DEST/usr/lib/systemd/system/"
 install -m 0644 "$SRC/packaging/systemd/shomescale-online.target"  "$DEST/usr/lib/systemd/system/"
+install -m 0644 "$SRC/packaging/systemd/shomescale-server.service" "$DEST/usr/lib/systemd/system/"
 install -m 0644 "$SRC/packaging/sshd/shomescale.conf"              "$DEST/usr/share/shomescale/sshd/"
 install -m 0644 "$SRC/packaging/sshd/shomescale.conf.disabled"     "$DEST/usr/share/shomescale/sshd/"
 install -m 0644 "$SRC/packaging/etc-default-shomescaled"           "$DEST/etc/default/shomescaled"
+install -m 0644 "$SRC/packaging/etc-default-shomescale-server"     "$DEST/etc/default/shomescale-server"

@@ -9,7 +9,7 @@ Type=simple
 EnvironmentFile=-/etc/default/shomescaled
 Environment=SHOMESCALE_STATE_DIR=/var/lib/shomescale
 StateDirectory=shomescale
-ExecStart=/usr/bin/shomescaled ${SHOMESCALED_ARGS}
+ExecStart=/usr/bin/shomescaled $SHOMESCALED_ARGS
 Restart=on-failure
 RestartSec=2
 # Identity + metrics/health snapshots live under /var/lib/shomescale and

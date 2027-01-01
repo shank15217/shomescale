@@ -1,0 +1,6 @@
+# Options for /usr/lib/systemd/system/shomescale-server.service
+# Word-split; keep flags space-separated.
+#   SHOMESCALE_SERVER_ARGS="--port 10000 --web-port 8080 --web-host 127.0.0.1 --metrics-port 9101 --metrics-bind 127.0.0.1"
+# Enrollment gate (optional; leave unset for open enrollment on a trusted LAN):
+#   SHOMESCALE_ENROLL_TOKEN="change-me"
+SHOMESCALE_SERVER_ARGS="--port 10000 --web-port 8080 --web-host 127.0.0.1 --metrics-port 9101 --metrics-bind 127.0.0.1"

@@ -51,7 +51,22 @@ def main() -> None:
         print(f"shomescaled: no state at {config_file}; run "
               "'shomescale register …' first", file=sys.stderr)
         sys.exit(1)
-    client_daemon.run(config, config_file)
+    # systemd owns the foreground process; publish its PID so `shomescale
+    # status` (and the health object) see the daemon as running rather than
+    # reporting daemon_stopped just because the unit never double-forks.
+    pid_file = paths["pid"]
+    try:
+        with open(pid_file, "w") as f:
+            f.write(str(os.getpid()))
+        client_daemon.run(config, config_file)
+    finally:
+        try:
+            if os.path.exists(pid_file):
+                with open(pid_file) as f:
+                    if f.read().strip() == str(os.getpid()):
+                        os.remove(pid_file)
+        except OSError:
+            pass
 
 
 def _version() -> str:

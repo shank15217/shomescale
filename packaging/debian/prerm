@@ -10,6 +10,7 @@ fi
 # Best effort: stop the service before its binary disappears.
 if [ -d /run/systemd/system ]; then
     systemctl --no-reload stop shomescaled.service || true
+    systemctl --no-reload stop shomescale-server.service || true
     systemctl --no-reload stop shomescale-online.service || true
 fi
 exit 0
