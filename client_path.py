@@ -313,7 +313,7 @@ PROMOTE_HOLD = 300.0       # s of increasing transfer to commit a promotion
 # not counter-evidence (zeroing it is what pinned pairs on RELAY_UDP
 # forever). An upward aim that earns no fresh on-aim handshake within this
 # window collapses like a dead probe instead of outliving the relay.
-DIRECT_EVIDENCE_HOLD = 120.0     # s an upward aim waits for attribution
+DIRECT_EVIDENCE_HOLD = 10.0      # s floor; window = 3 probe intervals (R11)
 _RELAY_UNDERLAY_HOSTS = frozenset(("127.0.0.1", "::1", "[::1]"))
 COOLDOWN = 60.0            # s before the rung above may be (re)tried
 COOLDOWN_CAP = 900.0       # doubling cap after a failed promotion
@@ -684,6 +684,7 @@ class _PeerTrack:
         # from the same authenticated packet) — an endpoint that merely
         # equals the aim is our own sync_aims write echo and proves nothing.
         self.aim_epoch = None
+        self.aim_unattr = 0         # R11: unattributed probes this window
         self.aim_direct_at = None   # wall of last on-aim-underlay handshake
         # Wall instant we last OBSERVED the endpoint on the relay shim.
         # Attribution additionally requires hs strictly newer than it: a
@@ -707,9 +708,11 @@ class _PeerTrack:
         # back to the classic rule (no attribution requirement, no
         # attribution timeout) — same contract as the R6.2c gate.
         self.aim_ep_unknown = False
-        # R11: rung -> earliest clock its upward attempt may repeat. A
-        # failed upward probe condemns ITS rung only, never the whole
-        # climb (adjacent-only re-aiming was the second RELAY_UDP pin).
+        # R11: rung -> consecutive unattributed upward attempts. A rung
+        # earns a skip after two; adjacent-first stays the default so the
+        # ladder is climbed rung-by-rung with evidence, but a permanently
+        # dead middle rung can no longer pin the climb beneath it (the
+        # second RELAY_UDP pin). Cleared on any commit or full strike.
         self.skip_until = {}
         # Honest BLOCKED (D1): the terminal rung always carries a reason.
         self.blocked_reason = ("no_path" if not ladder else None)
@@ -1117,11 +1120,14 @@ class PathManager:
         attributed handshake — never a free skip onto unproven ground).
         """
         for rung in _rungs_above(tr.ladder, tr.state):
-            until = tr.skip_until.get(rung)
-            if until is not None and now < until:
-                continue
-            return rung
-        return None
+            if tr.skip_until.get(rung, 0) < 2:
+                return rung
+        # Every higher rung carries two unattributed attempts: the strike
+        # ledger resets so no rung can be pinned out forever (fair cycle),
+        # and the climb restarts adjacent-first, rung by rung.
+        tr.skip_until.clear()
+        above = _rungs_above(tr.ladder, tr.state)
+        return above[0] if above else None
 
     def _rotate_lan(self, tr, now):
         """Candidate-then-cooldown: move the LAN aim to the next candidate
@@ -1291,20 +1297,59 @@ class PathManager:
         if tr.aim != tr.state:
             _obs = endpoints.get(pk)
             _aim_ep = tr.endpoint()
+            # endpoint of the SETTLED leg (where the live session rides
+            # now): observations there are expected-roam, never
+            # counter-evidence against an upward aim.
+            _state_ep = tr.ctx.get(tr.state)
             if _obs is None or _aim_ep is None:
                 tr.aim_ep_unknown = True   # evidence-free: classic rules
             elif _obs is not None and _aim_ep is not None:
                 _obs_host = _obs.rsplit(":", 1)[0]
                 _aim_host = _aim_ep.rsplit(":", 1)[0]
                 if _obs_host == _aim_host:
-                    if hs is not None and (
+                    if _aim_host in _RELAY_UNDERLAY_HOSTS:
+                        # The aim IS the relay shim: observation == aim
+                        # means the packet arrived on the aimed underlay
+                        # BY CONSTRUCTION (the shim is that underlay).
+                        # The freshness watermarks protect DIRECT aims
+                        # from relay-roaming evidence; applying them to
+                        # a relay aim would veto legitimate TLS->B
+                        # climbs whose session handshake predates the
+                        # window (endpoint unchanged => kernel does NOT
+                        # re-handshake).
+                        if hs is not None:
+                            tr.aim_direct_at = hs
+                            tr.aim_unattr = -1
+                    elif hs is not None and (
                             tr.aim_epoch is None or hs > tr.aim_epoch) and (
                             tr.last_roam_wall is None
                             or hs > tr.last_roam_wall) and (
                             tr.aim_write_wall is None
                             or hs >= int(tr.aim_write_wall)):
                         tr.aim_direct_at = hs   # on-underlay attribution
-                elif _obs_host in _RELAY_UNDERLAY_HOSTS:
+                        tr.aim_unattr = -1
+                    elif (hs is not None and rx is not None
+                          and tr.last_rx is not None and rx > tr.last_rx):
+                        # R11: rx-growth attribution. A LIVE session does
+                        # not re-handshake when the path heals (kernel
+                        # rekeys only ~120 s), so handshake freshness
+                        # alone can never prove a recovered direct leg
+                        # (netns L2 proved this: hs frozen, pings flowing).
+                        # The kernel stamps the peer endpoint from EVERY
+                        # authenticated packet's source, so observing
+                        # endpoint == aim at sample time WHILE rx climbs
+                        # means the newest packet rode the aimed
+                        # underlay: a relayed packet would have
+                        # re-stamped the shim (the roam branch) instead.
+                        # This is the same kernel fact DEFECT-1
+                        # weaponized, and it still refuses the
+                        # review-#3 write echo: an echo alone has no rx
+                        # growth (relay bytes always roam first).
+                        tr.aim_direct_at = self.wall()
+                        tr.aim_unattr = -1
+                elif _obs_host in _RELAY_UNDERLAY_HOSTS or (
+                        _state_ep is not None
+                        and _obs_host == _state_ep.rsplit(":", 1)[0]):
                     # R11 DEFECT-1: the option-B shim injects every relayed
                     # keepalive from 127.0.0.1:<port>, so while the binding
                     # is alive the kernel endpoint ROAMS back to the shim
@@ -1322,6 +1367,15 @@ class PathManager:
                 elif alive:
                     alive = False
                     healthy = False
+        if (tr.aim != tr.state and not tr.aim_ep_unknown):
+            # R11: count EVERY window tick that earned no attribution
+            # (write echo, shim roam, unknown-source silence...); a tick
+            # that did attribute resets the ledger to zero. demote_after
+            # consecutive unattributed ticks collapse the window on the
+            # LEGACY fail cadence — while the relay's own freshness keeps
+            # alive/healthy honest (a roam tick is NEUTRAL, never a miss,
+            # so the settled relay tier can never demote under a probe).
+            tr.aim_unattr = max(0, tr.aim_unattr + 1) if tr.aim_unattr >= 0 else 0
         evidence = {"tier": tr.state, "assumed": tr.assumed,
                     "last_handshake_age": None if age is None else round(age, 1),
                     "rx_bytes": rx, "tx_bytes": tx,
@@ -1406,7 +1460,7 @@ class PathManager:
                 # EXTRA window beyond its own retry cooldown: the next
                 # window must aim PAST a dead middle rung (LAN recovery
                 # behind a dead PUBLIC), not re-anchor onto it.
-                tr.skip_until[tr.aim] = now + 2.0 * tr.cooldown
+                tr.skip_until[tr.aim] = tr.skip_until.get(tr.aim, 0) + 1  # R11
                 tr.aim = tr.state
                 tr.aim_epoch = None
                 tr.aim_direct_at = None
@@ -1487,7 +1541,17 @@ class PathManager:
             seen = endpoints.get(pk)
             aim_host = aim_ep.rsplit(":", 1)[0] if aim_ep else None
             seen_host = seen.rsplit(":", 1)[0] if seen else None
-            shim_roam = (seen_host in _RELAY_UNDERLAY_HOSTS
+            _seen_leg = tr.ctx.get(tr.state)
+            _state_host = _seen_leg.rsplit(":", 1)[0] if _seen_leg else None
+            # R11: any packet roams the kernel endpoint to its source, so
+            # an observation on the RELAY SHIM or on the SETTLED leg's own
+            # underlay is the EXPECTED roam, not counter-evidence against
+            # the upward aim (both keep the live session riding; only the
+            # shim variant was known pre-R11 because only option-B was
+            # live-and-carrying during promotion windows).
+            shim_roam = ((seen_host in _RELAY_UNDERLAY_HOSTS
+                          or (_state_host is not None
+                              and seen_host == _state_host))
                          and aim_host is not None and aim_host != seen_host)
             if aim_host is not None and seen_host is not None \
                     and aim_host != seen_host and not shim_roam:
@@ -1497,7 +1561,7 @@ class PathManager:
                 if now - tr.upward_since >= self.upward_probe_hold:
                     tr.was_upward = False
                     tr.cooldown = min(tr.cooldown * 2, self.cooldown_cap)
-                    tr.skip_until[tr.aim] = now + 2.0 * tr.cooldown   # R11
+                    tr.skip_until[tr.aim] = tr.skip_until.get(tr.aim, 0) + 1  # R11
                     failed = tr.aim
                     tr.aim = tr.state
                     tr.aim_epoch = None
@@ -1525,13 +1589,11 @@ class PathManager:
             # relay. The shim-roam ticks that produced the original DEFECT-1
             # pin land here once their aim has proven itself — a LIVE direct
             # leg re-proves itself every sync_aims re-assert instead.
-            _ev_ref = (tr.aim_direct_at if tr.aim_direct_at is not None
-                       else tr.aim_epoch)
-            if (_ev_ref is not None and not tr.aim_ep_unknown
-                    and self.wall() - _ev_ref >= self.direct_evidence_hold):
+            if (not tr.aim_ep_unknown
+                    and tr.aim_unattr >= self.demote_after):
                 tr.was_upward = False
                 tr.cooldown = min(tr.cooldown * 2, self.cooldown_cap)
-                tr.skip_until[tr.aim] = now + 2.0 * tr.cooldown
+                tr.skip_until[tr.aim] = tr.skip_until.get(tr.aim, 0) + 1  # R11
                 failed = tr.aim
                 tr.aim = tr.state
                 tr.aim_epoch = None
@@ -1615,6 +1677,13 @@ class PathManager:
                 tr.was_upward = True
                 tr.promote_clock = None    # hold accumulates only on new aim
                 tr.aim_epoch = self.wall()  # R11 attribution reference
+                tr.aim_unattr = 0
+                # R11: the endpoint-evidence clock belongs to the WINDOW.
+                # Collapses that re-anchor onto the settled rung must not
+                # leak upward_since into the next window — a stale stamp
+                # made the very first mismatched tick collapse a fresh aim
+                # (instant 1-tick death of every retry after a mismatch).
+                tr.upward_since = None
                 tr.aim_direct_at = None
                 tr.aim_ep_unknown = False
                 tr.aim_write_wall = None
