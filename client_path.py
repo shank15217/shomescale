@@ -659,6 +659,19 @@ class _PeerTrack:
         # latest-handshake (age still below max_age right after the
         # demote) must never resurrect it (R0 exactly-one-transition).
         self.blocked_since = None
+        # A1: rung -> wall-clock instant a failed probe DEMOTED off it.
+        # Re-promoting back ONTO a rung condemned this lifetime requires
+        # a handshake completed AFTER that instant (mirror of
+        # blocked_since). On a total partition the frozen
+        # latest-handshake of the just-live session is NOT evidence the
+        # dead rung recovered: LAN's 0 s promote hold and the D8b1
+        # endpoint gate are both inert while zero packets flow anywhere
+        # (no roaming moves the kernel endpoint off the manually-set
+        # endpoint, and kick-condemn needs ``carrying``, which _emit
+        # resets on every transition). A real recovery completes a NEW
+        # handshake (rekey / session re-establishment), which passes this
+        # gate — the live-leg case (R0) is unaffected.
+        self.condemned_at = {}
 
     def _lan_ep(self):
         if not self.lan_eps:
@@ -1343,7 +1356,22 @@ class PathManager:
             hold_ok = (aim_hold <= 0.0
                        or (tr.promote_clock is not None
                            and now - tr.promote_clock >= aim_hold))
-            if healthy and hold_ok:
+            # A1: a rung condemned earlier this lifetime (demote/exhausted)
+            # may only be re-promoted onto with a handshake completed AFTER
+            # the condemnation — mirror of the blocked_since guard in the
+            # BLOCKED branch. While zero packets flow anywhere the frozen
+            # latest-handshake of the just-live session otherwise re-qualifies
+            # as "healthy" inside every rung's max-age window (LAN hold 0 +
+            # endpoint gate inert: the kernel endpoint never roams off the
+            # manually-set endpoint), so the descent saw-tooths back onto the
+            # just-condemned rung. Silence here holds the aim instead: if the
+            # peer rekeys (a NEW handshake) the promotion proceeds normally;
+            # if the handshake ages out the classic fail/collapse path runs
+            # unchanged.
+            condemned = tr.condemned_at.get(tr.aim)
+            if healthy and hold_ok and (
+                    condemned is None
+                    or (hs is not None and hs > condemned)):
                 frm = tr.state
                 tr.state = tr.aim
                 tr.was_upward = False
@@ -1648,6 +1676,11 @@ class PathManager:
             tr.blocked_since = t["ts"]
         elif frm == BLOCKED:
             tr.blocked_since = None
+        # A1: the rung a failed probe just demoted OFF is condemned at
+        # this instant; _probe's promotion gate only trusts a handshake
+        # newer than the stamp (mirror of blocked_since above).
+        if kind in ("demote", "exhausted") and frm != to:
+            tr.condemned_at[frm] = t["ts"]
         tr.last_transition = {"kind": kind, "from": frm, "to": to,
                               "ts": t["ts"]}
         return t

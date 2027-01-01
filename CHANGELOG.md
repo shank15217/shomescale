@@ -77,6 +77,19 @@
   never a fake rung. IPv6-only pairs have no rung in v1.1.0 and land in
   `BLOCKED` with `blocked_reason=no_path` (matrix row R22).
 
+### Fixed (v1.1.0 review follow-ups)
+
+- **Total-partition descent sawtooth (A1, R10-REVIEW t_99bcfa97):** with
+  EVERY rung blackholed mid-session and a frozen `latest-handshakes`
+  from the just-live session, the ladder could re-promote off the next
+  rung back onto the just-condemned one (LAN promote hold 0 s; the
+  endpoint-evidence gate is inert while zero packets flow anywhere).
+  Promotion back ONTO a rung condemned during this lifetime now
+  requires a handshake completed after the condemnation — mirroring the
+  existing `blocked_since` guard. Descent is exactly one transition per
+  rung, zero promotes, terminating in BLOCKED. The live-leg case (R0)
+  is unchanged: real recovery there completes a new handshake.
+
 ## v1.0.0 — 2026-12-31
 
 First versioned shomescale release.
