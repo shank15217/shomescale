@@ -34,6 +34,12 @@ ALLOWLIST = {
         "DNS-rebinding BLOCKLIST: blocks these ranges, never dials them",
     ("shomescale_dns_policy.py", "172.16.0.0/12"):
         "DNS-rebinding BLOCKLIST: blocks these ranges, never dials them",
+    ("shared.py", "172.16.0.0/12"):
+        "RFC1918 DEFINITION set sanitizing advertised local endpoints "
+        "(shared._RFC1918_CIDRS): a protocol fact, never a dial default",
+    ("shared.py", "192.168.0.0/16"):
+        "RFC1918 DEFINITION set sanitizing advertised local endpoints "
+        "(shared._RFC1918_CIDRS): a protocol fact, never a dial default",
 }
 
 
