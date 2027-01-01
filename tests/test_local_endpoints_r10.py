@@ -16,6 +16,22 @@ import shared
 from shomescale_store import PeersStore
 
 
+@pytest.fixture(autouse=True)
+def _pin_own_iface_enumeration(monkeypatch):
+    """A2 made the aim guard enumerate our own physical interfaces. Pin a
+    synthetic table (primary 192.168.1.10 + secondary 10.5.0.7) so every
+    row in this file is host-independent, and reset the 30 s TTL cache
+    around each test (mirrors the _GW_CACHE reset convention)."""
+    fixed = (frozenset(), 0.0)
+    monkeypatch.setattr(cc, "_OWN_CACHE", fixed)
+    monkeypatch.setattr(
+        cc, "physical_addrs",
+        lambda table=None: {"eth0": ("192.168.1.10", 24),
+                            "wlan0": ("10.5.0.7", 16)})
+    yield
+    cc._OWN_CACHE = fixed
+
+
 # --------------------------------------------------------------------------
 # shared.sanitize_local_endpoints — server trust-boundary filter
 # --------------------------------------------------------------------------
@@ -209,6 +225,110 @@ class TestAimGuard:
         monkeypatch.setattr(cc, "_GW_CACHE", (None, 0.0))
         assert cc.is_provable_candidate("192.168.1.1:51820",
                                         local_ip="192.168.1.10") is False
+
+
+# --------------------------------------------------------------------------
+# A2 (t_292b7da9): the docstring's "NOT one of our own interface addresses"
+# is now CODE — the guard consults the physical-interface enumeration, so a
+# hostile peer cannot aim WG packets at a secondary local interface.
+# --------------------------------------------------------------------------
+class TestOwnInterfaceAimGuard:
+    OWN = {"192.168.1.10", "10.5.0.7"}
+
+    def test_secondary_own_interface_rejected(self):
+        # The primary (192.168.1.10) was always excluded via local_ip;
+        # the SECONDARY own interface is the A2 closure. A neighbour on
+        # the same secondary subnet stays provable.
+        assert cc.is_provable_candidate(
+            "10.5.0.7:51820", local_ip="192.168.1.10",
+            gateway_ip="192.168.1.1", own_addrs=self.OWN) is False
+        assert cc.is_provable_candidate(
+            "10.5.0.8:51820", local_ip="192.168.1.10",
+            gateway_ip="192.168.1.1", own_addrs=self.OWN) is True
+
+    def test_own_addrs_auto_resolved_from_enumeration(self, monkeypatch):
+        # Without an explicit set the guard enumerates physical
+        # interfaces itself (wg0 is filtered out by design; its mesh IP
+        # is covered by the CGNAT rule instead).
+        monkeypatch.setattr(cc, "_OWN_CACHE", (frozenset(), 0.0))
+        monkeypatch.setattr(
+            cc, "physical_addrs",
+            lambda table=None: {"eth0": ("192.168.1.10", 24),
+                                "wlan0": ("10.5.0.7", 16),
+                                "wg0": ("100.64.0.9", 10)})
+        assert cc.is_provable_candidate("10.5.0.7:51820",
+                                        local_ip="192.168.1.10",
+                                        gateway_ip="192.168.1.1") is False
+        assert cc.is_provable_candidate("192.168.1.10:51820",
+                                        local_ip="192.168.1.10",
+                                        gateway_ip="192.168.1.1") is False
+        assert cc.is_provable_candidate("10.5.0.8:51820",
+                                        local_ip="192.168.1.10",
+                                        gateway_ip="192.168.1.1") is True
+
+    def test_seam_drops_own_secondary_interface(self, monkeypatch):
+        # End-to-end at the seam: a hostile netmap entry equal to our own
+        # secondary iface never yields a Candidate; honest ones survive.
+        monkeypatch.setattr(cc, "_OWN_CACHE", (frozenset(), 0.0))
+        monkeypatch.setattr(
+            cc, "physical_addrs",
+            lambda table=None: {"eth0": ("192.168.1.10", 24),
+                                "wlan0": ("10.5.0.7", 16)})
+        peer = {"local_endpoints": ["10.5.0.7:51820", "10.7.7.7:51820"]}
+        cands = cc.peer_local_candidates(
+            peer, local_ip="192.168.1.10", local_subnet="192.168.1.0/24",
+            gateway_ip="192.168.1.1")
+        assert [c.endpoint for c in cands] == ["10.7.7.7:51820"]
+
+    def test_own_cache_honours_ttl(self, monkeypatch):
+        calls = []
+
+        def _counting(table=None):
+            calls.append(1)
+            return {"eth0": ("192.168.1.10", 24)}
+
+        monkeypatch.setattr(cc, "_OWN_CACHE", (frozenset(), 0.0))
+        monkeypatch.setattr(cc, "physical_addrs", _counting)
+        assert cc.own_interface_ips() == frozenset({"192.168.1.10"})
+        assert cc.own_interface_ips() == frozenset({"192.168.1.10"})
+        assert len(calls) == 1  # second read served from the 30 s cache
+
+
+# --------------------------------------------------------------------------
+# A3 (QA N1, t_292b7da9): defence-in-depth — the seam itself never returns
+# more than shared.MAX_LOCAL_ENDPOINTS, even if an upstream cap regressed.
+# --------------------------------------------------------------------------
+class TestSeamCap:
+    def _eps(self, n):
+        return ["10.7.7.%d:51820" % i for i in range(1, n + 1)]
+
+    def _seam(self, eps):
+        return cc.peer_local_candidates(
+            {"local_endpoints": eps}, local_ip="192.168.1.10",
+            local_subnet="192.168.1.0/24", gateway_ip="192.168.1.1")
+
+    def test_over_cap_returns_at_most_cap(self):
+        cap = shared.MAX_LOCAL_ENDPOINTS
+        eps = self._eps(cap + 4)
+        cands = self._seam(eps)
+        assert len(cands) == cap
+        # The cap keeps the RANKED head, never an arbitrary slice
+        # (all lan_routed here => lowest address first).
+        assert [c.endpoint for c in cands] == eps[:cap]
+
+    def test_exactly_cap_unaffected(self):
+        cap = shared.MAX_LOCAL_ENDPOINTS
+        cands = self._seam(self._eps(cap))
+        assert len(cands) == cap
+
+    def test_cap_applies_after_aim_guard(self):
+        # Over-cap input where the head is guard-filtered: the cap counts
+        # PROVABLE entries, so junk never starves the list.
+        cap = shared.MAX_LOCAL_ENDPOINTS
+        eps = ["192.168.1.10:51820", "8.8.8.8:53"] + self._eps(cap)
+        cands = self._seam(eps)
+        assert len(cands) == cap
+        assert cands[0].endpoint == "10.7.7.1:51820"
 
 
 class TestSeamContract:
