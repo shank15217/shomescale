@@ -248,13 +248,39 @@ def default_gateway_ip(now=None):
     return gw
 
 
-def is_provable_candidate(endpoint, local_ip=None, gateway_ip=None):
+# (own-IP frozenset, cache-expires-at); (frozenset(), 0.0) = nothing yet.
+_OWN_CACHE: "tuple[frozenset[str], float]" = (frozenset(), 0.0)
+
+
+def own_interface_ips(now=None):
+    """IPv4 addresses carried by OUR physical interfaces (the same
+    ``physical_addrs()`` enumeration the hello advertisement offers — the
+    aim guard therefore never accepts a candidate equal to an address we
+    would ourselves advertise). Cached ~30 s like the gateway lookup;
+    enumeration failure yields the empty set (the guard then simply keeps
+    its other exclusions, never a crash and never more permissiveness
+    than the pre-A2 behaviour)."""
+    global _OWN_CACHE
+    now = time.time() if now is None else now
+    ips, expires = _OWN_CACHE
+    if expires > now:
+        return ips
+    ips = frozenset(ip for ip, _pfx in physical_addrs().values())
+    _OWN_CACHE = (ips, now + 30.0)
+    return ips
+
+
+def is_provable_candidate(endpoint, local_ip=None, gateway_ip=None,
+                          own_addrs=None):
     """Client aim-guard (audit §6.1 handshake-cannon closure).
 
     A candidate endpoint is PROVABLE — safe for the path engine to re-aim
     WireGuard at — only when it is a canonical IPv4:port that is:
       * RFC1918 (the D2 boundary: private-range + completed handshake),
-      * NOT one of our own interface addresses / our primary local_ip,
+      * NOT one of our own physical interface addresses (the
+        ``own_interface_ips()`` set — closes the A2 gap where a hostile
+        peer could aim us at a secondary local interface) nor our
+        primary local_ip,
       * NOT the default-gateway address (never fire WG packets at the
         site router),
       * NOT in the mesh/CGNAT 100.64/10 space (a stale tunnel address or
@@ -262,6 +288,10 @@ def is_provable_candidate(endpoint, local_ip=None, gateway_ip=None):
     Server-side validation already enforces RFC1918; this is the SECOND
     independent gate on the consuming side (a compromised or buggy
     directory must not turn us into a scanner).
+
+    ``own_addrs`` overrides the own-interface enumeration (tests and the
+    seam pass an explicit set; None = consult the cached
+    ``own_interface_ips()``).
     """
     canon = shared.canonical_ipv4_endpoint(endpoint)
     if canon is None:
@@ -276,6 +306,10 @@ def is_provable_candidate(endpoint, local_ip=None, gateway_ip=None):
     if addr in _CGNAT:
         return False
     if local_ip and ip == local_ip:
+        return False
+    if own_addrs is None:
+        own_addrs = own_interface_ips()
+    if ip in own_addrs:
         return False
     if gateway_ip is None:
         gateway_ip = default_gateway_ip()
@@ -347,10 +381,11 @@ def peer_local_candidates(peer, local_ip, local_subnet,
     if not raw:
         legacy = peer.get("local_endpoint")
         raw = [legacy] if legacy else []
+    own = own_interface_ips()
     provable = []
     for ep in raw:
         if is_provable_candidate(ep, local_ip=local_ip,
-                                 gateway_ip=gateway_ip):
+                                 gateway_ip=gateway_ip, own_addrs=own):
             provable.append(ep)
     if not provable:
         return []
