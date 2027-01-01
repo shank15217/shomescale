@@ -33,9 +33,9 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__)))
 import client_path  # noqa: E402
 from client_path import (BLOCKED, HYSTERESIS, LAN_COOLDOWN_FLOOR,
                          LAN_DEMOTE_AFTER, LAN_DIRECT, OBSERVED_DIRECT,
-                         PATH_PROFILES, PATH_PROFILE_DEFAULT, PUBLIC_DIRECT,
-                         RELAY_UDP, PathManager)  # noqa: E402
-from tests.test_nat_path import (LAN_EP, PUB, REL_EP, WAN_EP, Clock,
+                         PATH_PROFILES, PATH_PROFILE_DEFAULT, PEER_RELAY,
+                         PUBLIC_DIRECT, RELAY_UDP, PathManager)  # noqa: E402
+from tests.test_nat_path import (LAN_EP, PR_EP, PUB, REL_EP, WAN_EP, Clock,
                                  FakeWG, feed)  # noqa: E402
 
 LAN2_EP = "192.168.35.10:51820"     # second same-subnet candidate
@@ -431,7 +431,78 @@ class TestHardHardRelayThenBlocked:
         assert snap["blocked_reason"] == "no_path"
 
 
-# ------------------------------------------------------------------ R14
+class TestTotalPartitionDescent:
+    """A1: total mid-session partition (EVERY rung blackholed) with a
+    frozen latest-handshake from the just-live session.
+
+    While zero packets flow anywhere the frozen handshake re-qualifies
+    as "healthy" inside the settled rung's max-age window, LAN's 0 s
+    promote hold is instant, and the D8b1 endpoint-evidence gate is
+    inert (no roaming moves the kernel endpoint off the manually-set
+    endpoint; kick-condemn needs ``carrying``, which every transition
+    resets). Pre-A1 the ladder saw-toothed back ONTO each just-condemned
+    rung for a few extra transitions. The promotion gate now mirrors the
+    blocked_since guard: a rung condemned this lifetime may only be
+    re-promoted onto with a handshake completed AFTER the condemnation.
+    Repro model: r10rev_probe.py P5c (t_99bcfa97), full-ladder variant.
+    """
+
+    def test_partition_descends_one_transition_per_rung_no_promotes(self):
+        wg = FakeWG()
+        clock = Clock(1000.0)
+        # Production handshake_max_age (270 s): the frozen handshake of
+        # the just-live session stays "within max age" for the whole
+        # descent — exactly the pre-A1 sawtooth window. (The PROD test
+        # preset's 45 s backstop would mask the bug by aging the
+        # handshake out before the next upward attempt.)
+        pm = pm_for(wg, clock, kicker=lambda name, ip: False,
+                    handshake_max_age=270.0)
+        contexts = pm.peer_contexts(
+            [lan_peer(endpoint=REL_EP, observed_endpoint=WAN_EP,
+                      peer_relay_endpoint=PR_EP, nat_type="eim")],
+            my_nat="eim", exclude_name="me", peer_relay=True, **LOCAL)
+        # Live LAN session: last rekey at t1015, rx demonstrably carried,
+        # kernel endpoint on the LAN leg.
+        wg.handshake[PUB] = 1015
+        wg.transfer[PUB] = (300, 100)
+        wg.endpoint[PUB] = LAN_EP
+        pm.sync(contexts)
+        pm.take_transitions()
+        tr = pm._tracks[PUB]
+        assert tr.ladder == [LAN_DIRECT, OBSERVED_DIRECT, PUBLIC_DIRECT,
+                             PEER_RELAY], tr.ladder
+        assert tr.state == LAN_DIRECT
+        # t1020: last rx growth (carrying). TOTAL PARTITION from here:
+        # handshake frozen at 1015, rx flat, endpoint pinned, no ping
+        # answers anywhere.
+        events = []
+        blocked_at = None
+        for i in range(60):                    # <= 600 simulated seconds
+            if i == 1:
+                wg.transfer[PUB] = (400, 100)  # carried, then silence
+            clock.advance(10.0)
+            events.extend(pm.tick())
+            if tr.state == BLOCKED:
+                blocked_at = clock.t
+                break
+        assert blocked_at is not None          # bounded: lands BLOCKED
+        real = [(t["from"], t["to"], t["kind"]) for t in events
+                if t["from"] != t["to"]]
+        # Exactly one transition per rung, straight down, zero promotes
+        # in the descent (pre-A1: promote back onto LAN re-fired here
+        # while the frozen handshake was still inside the window).
+        assert real == [
+            (LAN_DIRECT, OBSERVED_DIRECT, "demote"),
+            (OBSERVED_DIRECT, PUBLIC_DIRECT, "demote"),
+            (PUBLIC_DIRECT, PEER_RELAY, "demote"),
+            (PEER_RELAY, BLOCKED, "exhausted"),
+        ], real
+        assert not [t for t in events if t["kind"] == "promote"]
+        assert pm.state_snapshot()["b"]["state"] == BLOCKED
+        assert tr.blocked_reason == "all_rungs_dead"
+
+
+# --------------------------------------------------------------------- R14
 class TestDirectorySilence:
     def test_healthy_session_survives_five_minutes_without_sync(self):
         wg, clock = FakeWG(), Clock(1000.0)
