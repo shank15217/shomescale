@@ -692,6 +692,10 @@ class _PeerTrack:
         # the sampled endpoint has since been re-written to the aim (our
         # own sync_aims re-assert). last_roam_wall closes that race.
         self.last_roam_wall = None
+        # R11 v5: wall of the last observed rx growth (hold-streak cadence
+        # guard: flat SAMPLES between keepalive answers must not reset the
+        # window clock, but a truly frozen transfer must).
+        self.last_rx_growth_wall = None
         # Wall of our own LAST endpoint re-assert to the kernel (sync_aims).
         # Attribution additionally requires the handshake stamp at or after
         # that second: with `wg`'s integer-second latest-handshakes the
@@ -1413,7 +1417,26 @@ class PathManager:
         tr.last_evidence = evidence
 
         # rx streak bookkeeping (promotion evidence)
-        if rx is not None and tr.last_rx is not None and rx > tr.last_rx:
+        # R11 v5: inside an upward window, a rx-FLAT tick must not break
+        # the hold streak while rx has grown RECENTLY (<= 3 probe ticks).
+        # Both legs answer on a ~25 s keepalive cadence while we probe
+        # every 10 s: most ticks sample no new bytes, so a per-tick
+        # increasing-rx streak could never complete 300 s and the PUBLIC
+        # leg starved 29 min on the live lab (no collapse, healthy, aim
+        # held — the hold clock just kept resetting). GROWTH must still
+        # START the streak and keep re-appearing: a pair whose transfer
+        # is truly frozen (health without transfer — keepalive handshakes
+        # only) never promotes, the classic contract, because the hold
+        # lapses after 3 probe intervals. Attribution (direct_fresh)
+        # remains the proof the bytes rode the aimed underlay.
+        _rx_grew = (rx is not None and tr.last_rx is not None
+                    and rx > tr.last_rx)
+        if _rx_grew:
+            tr.last_rx_growth_wall = self.wall()
+        if _rx_grew or (tr.aim != tr.state
+                        and tr.last_rx_growth_wall is not None
+                        and self.wall() - tr.last_rx_growth_wall
+                        <= 3.0 * self.probe_interval):
             if tr.promote_clock is None:
                 tr.promote_clock = now
         else:

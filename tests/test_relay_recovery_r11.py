@@ -486,3 +486,80 @@ class TestColocatedRelayHost:
             pm.sync_aims(k.apply)
 
         assert tr.state == cp.PUBLIC_DIRECT, kinds(events)
+
+# ---------------------------------------------------------------------------
+# Row 9 — keepalive cadence vs probe cadence (live v4 S2 demo, PUBLIC leg):
+# both legs answer on a ~25 s keepalive cadence while the path engine probes
+# every 10 s. rx therefore FLATLINES on the ticks between events, and the
+# rx-streak promote_clock was reset by every such tick — the 300 s hold could
+# never accumulate even though the window kept earning attributed on-aim
+# evidence (live: window open 29 min, no collapse, commit only after an
+# accidental 301 s uninterrupted rx streak). The hold must be allowed to
+# accumulate while the window keeps proving the aimed leg, not only on ticks
+# that happen to sample fresh bytes.
+# ---------------------------------------------------------------------------
+
+PROD9 = dict(probe_interval=10.0, demote_after=3, promote_hold=300.0,
+             handshake_max_age=270.0, cooldown=60.0,
+             direct_evidence_hold=120.0)
+
+
+class TestKeepaliveCadenceStreakStarvation:
+    def test_hold_accumulates_across_rx_flat_ticks(self):
+        clock = Clock()
+        k = Kernel()
+        pm = cp.PathManager(runner=k.runner, clock=clock, wall=clock,
+                            **PROD9)
+        pm.sync([ctx(public=CO_PUB, b=CO_RELAY)])
+        tr = pm._tracks[PUB]
+        events = []
+
+        # settle on RELAY_UDP carrying (relay keepalive ~25 s cadence)
+        relay_next = clock.t + 25.0
+        for _ in range(12):
+            if clock.t >= relay_next:
+                k.relay_tick(clock.t, rekey=True)
+                relay_next += 25.0
+            clock.advance(10.0)
+            events.extend(pm.tick())
+            pm.sync_aims(k.apply)
+        assert tr.state == cp.RELAY_UDP
+
+        # direct leg WORKS but rides the cadence: every relay keepalive
+        # roams the endpoint to the shim; the sync_aims re-assert that
+        # follows earns a real handshake ~2 s later; in between the kernel
+        # endpoint is OUR OWN WRITE ECHO and no bytes move on most ticks.
+        direct_next = None
+        window_open = None
+        promoted_at = None
+        for _i in range(150):                      # 1500 s horizon
+            if clock.t >= relay_next:
+                k.relay_tick(clock.t)
+                relay_next += 25.0
+                direct_next = clock.t + 2.0        # roam-repair handshake
+            if direct_next is not None and clock.t >= direct_next:
+                k.direct_tick(clock.t, CO_PUB)
+                direct_next = None
+            clock.advance(10.0)
+            events.extend(pm.tick())
+            pm.sync_aims(k.apply)
+            if window_open is None and tr.aim != tr.state:
+                window_open = clock.t
+            if promoted_at is None and tr.state == cp.PUBLIC_DIRECT:
+                promoted_at = clock.t
+                break
+
+        assert tr.state == cp.PUBLIC_DIRECT, kinds(events)
+        promotes = [e for e in events if e["kind"] == "promote"]
+        assert len(promotes) == 1 and promotes[0]["from"] == cp.RELAY_UDP
+        # at most ONE evidence-only collapse (early-window attribution may
+        # not start before the first roam-repair); never a state flip
+        assert len([e for e in events
+                    if e["kind"] == "retry_failed"]) <= 1
+        # bounded recovery: hold (300 s) + one collapse cycle + cadence
+        # slack — not the 29-minute starvation the pre-v5 streak rule
+        # produced live (no collapse, healthy, aim held for 1767 s).
+        assert window_open is not None
+        assert promoted_at - window_open <= 300.0 + 180.0, (
+            "hold starved: %.0fs from window open to commit"
+            % (promoted_at - window_open))
