@@ -77,4 +77,21 @@ else
   echo "G7 PASS (no direct live-path state writes found)"
 fi
 
+echo "== G8: no operator-LAN IP literals in runtime defaults (R10-M7) =="
+# Tripwire against baked RFC1918 (192.168/16, 172.16/12) literals in VALUE
+# position (assignment/argument) in top-level runtime modules: a private-
+# network default is a deployment assumption that black-holes elsewhere
+# (FALLBACK_UPSTREAM class, audit t_1122cfc9). Comments and docstring
+# examples are fine. The AUTHORITATIVE check is the docstring-aware AST
+# gate tests/test_hardcoded_ip_literals_gate.py (allowlists with reasons).
+# Known grep blind spots (acceptable for a tripwire): continuation lines
+# with no = or ( on the line, and 10/8 (the netns-harness underlay
+# scaffolding uses 10.240/16 by design — audit §5 hygiene backlog).
+G8_PAT='[=(][[:space:]]*\[?[[:space:]]*["'\''](192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.)'
+if grep -nE "$G8_PAT" ./*.py; then
+  echo "G8 FAIL (operator-LAN literal in a runtime default — derive from config/route table or gate via the AST allowlist)"; fail=1
+else
+  echo "G8 PASS (no operator-LAN literals in runtime value position)"
+fi
+
 exit $fail
