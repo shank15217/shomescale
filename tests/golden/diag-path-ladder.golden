@@ -1,5 +1,6 @@
-connection ladder (tier per peer; bring-up starts at RELAY_TLS):
-  thresholds: probe=10s demote_after=3 promote_hold=300s cooldown=60s cap=900s handshake_max_age=270s demote_window=300s
+connection ladder (tier per peer; bring-up is LOCAL-FIRST, R10):
+  thresholds (WAN/relay): probe=10s demote_after=3 promote_hold=300s cooldown=60s cap=900s handshake_max_age=270s demote_window=300s
+  thresholds (LAN): demote_after=2 handshake_max_age=90s promote_hold=0s cooldown_floor=120s kick_age=2x probe
   node-a: tier=RELAY_TLS aim=RELAY_TLS@198.51.100.2:51820 fails=0 cooldown=60s [relayed]
     ladder=LAN_DIRECT>OBSERVED_DIRECT>RELAY_TLS
     evidence: last_handshake_age=12.0 rx_bytes=45678 endpoint=198.51.100.2:51820 consecutive_failures=0 assumed=False
@@ -14,3 +15,4 @@ connection ladder (tier per peer; bring-up starts at RELAY_TLS):
     ladder=RELAY_TLS
     evidence: last_handshake_age=None rx_bytes=0 endpoint=None consecutive_failures=3 assumed=False
     last_transition: exhausted RELAY_TLS->BLOCKED @1797000240.0
+  note: RELAY_TLS is reserved-empty — no TLS relay tier in this release; RELAY_UDP is the bottom rung

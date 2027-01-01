@@ -10,7 +10,7 @@ It is built from scratch as a learning project and a home/lab fleet tool: the da
 
 ## What you can do with it
 
-- **Connect a fleet** — laptops, servers, and Raspberry Pis join one private mesh. Traffic goes directly peer-to-peer when possible and falls back to an encrypted relay when NAT prevents a direct path.
+- **Connect a fleet** — laptops, servers, and Raspberry Pis join one private mesh. Traffic goes directly peer-to-peer when possible and falls back to an encrypted relay when NAT prevents a direct path (option-B UDP relay, v1.1.0; networks that block UDP entirely have **no relay path** until the Option-C TLS shim — see [docs/PATH-DIAGNOSTICS.md](docs/PATH-DIAGNOSTICS.md)).
 - **Control who can reach whom** — policy file v3 is deny-by-default and grants access by tags, users, groups, hosts, IP sets, and ports; a legacy `acls.json` format is still supported.
 - **Route beyond the mesh** — advertise a home LAN with a subnet router, or send all internet traffic through an approved exit node.
 - **Use familiar names and DNS** — `.shomescale` names, MagicDNS-style resolution, per-domain upstream resolvers, and host resolver integration that does not break existing DNS management.
@@ -32,7 +32,8 @@ It is built from scratch as a learning project and a home/lab fleet tool: the da
   └──────┬───────┘      └─────────────────────────────────────┘
          │
          ├── direct WireGuard (LAN or NAT-punched UDP) ──────> peer
-         └── encrypted relay (when direct is impossible) ─────> peer
+         └── encrypted relay (v1.1.0 UDP relay; none when UDP is
+             blocked outright — Option-C TLS shim is a follow-up) ──> peer
 ```
 
 The coordinator distributes configuration and policy; the actual traffic stays between nodes. A client can also be a **subnet router** (forward traffic to a LAN) or an **exit node** (forward internet traffic for other tailnet devices).
@@ -111,7 +112,7 @@ python3 shomescale_policy.py policy.json
 
 ## What is shipped today
 
-- **Data plane:** WireGuard full mesh (`wg0`), local-LAN direct paths, NAT traversal with STUN/observed endpoints and port mapping, birthday-spraying direct-path improvement, subnet routers/HA route election, and encrypted relay fallback (option-B UDP relay with a framed fallback ladder).
+- **Data plane:** WireGuard full mesh (`wg0`), the v1.1.0 adaptive connection ladder (local-first, `LAN_DIRECT > OBSERVED_DIRECT > PUBLIC_DIRECT > PEER_RELAY > RELAY_UDP > BLOCKED`, with per-peer "why" diagnostics — see [docs/PATH-DIAGNOSTICS.md](docs/PATH-DIAGNOSTICS.md)), NAT traversal with STUN/observed endpoints and port mapping, birthday-spraying direct-path improvement, subnet routers/HA route election, and encrypted relay fallback (option-B UDP relay). Honest history: in **v1.0.0** the relay code existed but the adaptive ladder was off and unwired by default, so relay fallback did **not** actually work in a default deployment; UDP-blocked networks still have **no relay path** until the Option-C TLS shim (triaged follow-up).
 - **Exit nodes:** policy authorization (`autogroup:internet`), admin approval bound to node identity/epoch, server-rendered exit contract, client `wg-exit0` data plane with kill switch/DNS/IPv6 policy/armed revert, and serving-side apply with a dedicated routing table. See [docs/EXIT-NODES.md](docs/EXIT-NODES.md).
 - **Identity and access:** policy v3 compiler with fail-closed validation and tests, client-generated key hierarchy v2, rotation/expiry/revocation, enrollment auth keys, tags, device approval, ephemeral nodes, Tailnet Lock (TKA), and audit events.
 - **Services and remote access:** identity-aware Serve, short-lived SSH user certificates with host CA/KRL management, and a reserved device-local stub surface (DNS + settings UI).

@@ -64,15 +64,32 @@ REPORT_PATH = os.environ.get("SHOMESCALE_D13_REPORT")
 # Declared outcome models: which candidate endpoints the fake network can
 # deliver on, per NAT combo (hole-punching literature; same taxonomy as
 # QA-N NAT-01..09). "alive" is what the aim-aware fake feeds evidence for.
+#
+# R10 (v1.1.0): the peer's DIRECTORY endpoint is its own rung
+# (PUBLIC_DIRECT). The pre-R10 fixture reused REL_EP as the ctx endpoint,
+# which under the new ladder makes the symmetric row self-contradictory
+# (the relay address sitting inside the reachable set makes a
+# handshake-confirmed PUBLIC_DIRECT *legitimate*, not a phantom). Give the
+# peer a distinct directory endpoint so each row can state its reachability
+# honestly.
+DIR_EP = "203.0.113.9:51820"
+
 SCENARIOS = {
-    # full-cone/EIM both sides: observed endpoint is punchable
-    "eim_eim": {"alive": {WAN_EP, REL_EP}, "expect": "direct"},
+    # full-cone/EIM both sides: observed endpoint is punchable (and so,
+    # trivially, is the registered directory endpoint)
+    "eim_eim": {"alive": {WAN_EP, REL_EP, DIR_EP}, "expect": "direct"},
     # port-restricted both sides: observed endpoint works once both
-    # sides have sent (drive() sends by aiming)
-    "port_restricted_pair": {"alive": {WAN_EP, REL_EP}, "expect": "direct"},
+    # sides have sent (drive() sends by aiming); once traffic flows the
+    # mapping admits the directory endpoint too (the pre-R10 row modelled
+    # this by sharing the REL_EP address with the ctx endpoint)
+    "port_restricted_pair": {"alive": {WAN_EP, REL_EP, DIR_EP},
+                             "expect": "direct"},
     # symmetric <-> symmetric: mapped ports differ per destination,
-    # observed endpoint is never reachable; only relay survives
-    "symmetric_symmetric": {"alive": {REL_EP}, "expect": "relay"},
+    # neither the observed NOR the directory endpoint is ever reachable.
+    # v1.1.0: with no relay configured on the scripted row (RELAY_UDP
+    # needs a relay_b endpoint, RELAY_TLS is reserved-empty), the honest
+    # outcome is BLOCKED — never a phantom direct.
+    "symmetric_symmetric": {"alive": {REL_EP}, "expect": "blocked"},
 }
 
 
@@ -96,7 +113,9 @@ def run_attempt(scenario):
     pm = mgr(wg, clock)
     # two-rung ladder (DERP -> DIRECT_WAN): the peer-relay tier is not the
     # subject of D13 rows; peer-relay transitions are covered by S4b.
-    pm.sync(pm.peer_contexts(ctx(), my_nat="eim", exclude_name="me"))
+    pm.sync(pm.peer_contexts(
+        [dict(c, endpoint=DIR_EP) if c["name"] == "b" else c
+         for c in ctx()], my_nat="eim", exclude_name="me"))
     pm.take_transitions()
     # ladder promotion needs PROMOTE_HOLD (300 s) of increasing rx per
     # rung plus per-rung cooldowns: 8 x 120 simulated seconds covers two
@@ -163,14 +182,18 @@ def test_attempt_ledger_accounting_and_bounded():
 
 def test_scenario_rows_classified_via_production_seam():
     """EIM rows must classify direct_ipv4 through path_labels(); the
-    symmetric row must land relay (DERP), never a phantom direct."""
+    symmetric row must never phantom a direct. v1.1.0: with no relay
+    rung on the scripted row, honest symmetric classification is BLOCKED
+    (CHANGELOG: UDP-blocked networks have no relay path until Option-C).
+    """
     for name, spec in SCENARIOS.items():
         r = measure(name, max(3, D13_N // 3))
         if spec["expect"] == "direct":
             assert r["direct"] == r["n"], (name, r)
             assert r["relay"] == 0 and r["blocked"] == 0
         else:
-            assert r["relay"] == r["n"] and r["direct"] == 0, (name, r)
+            assert r["direct"] == 0 and r["relay"] == 0, (name, r)
+            assert r["blocked"] == r["n"], (name, r)
 
 
 def test_report_json_written_when_requested():

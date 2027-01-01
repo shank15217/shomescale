@@ -33,12 +33,16 @@ from client_routes import RouteManager
 from client_router import RouterApplier
 from shomescale_nft import render_ruleset
 
-pytestmark = pytest.mark.skipif(
+pytestmark = [
+    pytest.mark.netns,
+    pytest.mark.skipif(
     not (os.geteuid() == 0
          and os.environ.get("SHOMESCALE_NETNS_TESTS") == "1"
          and shutil.which("ip") and shutil.which("nft")
          and shutil.which("wg")),
-    reason="needs root + ip/nft/wg + SHOMESCALE_NETNS_TESTS=1")
+    reason="needs root + ip/nft/wg + SHOMESCALE_NETNS_TESTS=1"
+    )
+]
 
 CLI, RTR, LAN, GUEST = "s2t_cli", "s2t_rtr", "s2t_lan", "s2t_guest"
 NS = (CLI, RTR, LAN, GUEST)

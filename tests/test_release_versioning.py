@@ -21,6 +21,16 @@ def test_version_strings_agree_with_shared_version():
     assert _version_in("packaging/rpm/shomescale.spec", r"^Version:\s*(\S+)") == shared.VERSION
 
 
+def test_api_version_tracks_shared_version():
+    """R10-V1: shomescale_api.API_VERSION was 0.6.0-dev long after the
+    release line hit 1.0.0 — telemetry/hello reported a stale dev API
+    version. The wire API version now TRACKS shared.VERSION; a deliberate
+    fork must replace this row with a documented compatibility matrix."""
+    import shomescale_api
+    import shared
+    assert shomescale_api.API_VERSION == shared.VERSION
+
+
 def test_install_tree_ships_coordinator_entry_and_unit():
     import subprocess
     import tempfile

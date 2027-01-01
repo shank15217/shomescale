@@ -177,7 +177,11 @@ def _build_cert(ca_seed_b64: str, subject_cn: str, pub32: bytes,
                 issuer_cn: str, not_before: float, not_after: float,
                 serial: int, ca: bool, sans_dns=()) -> bytes:
     validity = der_seq(der_time(not_before), der_time(not_after))
-    ski = der_octet(hashlib.sha1(der_bitstring(pub32)).digest())
+    # RFC 5280 4.2.1.1/4.2.1.2: SKI/AKI keyIdentifier is *defined* as
+    # SHA-1 over the subjectPublicKeyInfo BIT STRING — not a security
+    # digest, so usedforsecurity=False (R11-Q7 S324 triage).
+    ski = der_octet(hashlib.sha1(der_bitstring(pub32),
+                                 usedforsecurity=False).digest())
     # authorityKeyIdentifier (RFC 5280 4.2.1.1): keyIdentifier = SHA-1 of the
     # CA public-key BIT STRING — identical in shape to the SKI computation
     # above. OpenSSL 3.2+ REJECTS a cert chain where an issued cert lacks AKI
@@ -185,7 +189,8 @@ def _build_cert(ca_seed_b64: str, subject_cn: str, pub32: bytes,
     # cert we issue carries it; the self-signed CA cert carries it too (its
     # keyIdentifier is its own SKI, consistent per RFC 5280 4.2.1.1 note).
     ca_pub32 = ed25519_pub_from_seed(base64.b64decode(ca_seed_b64))
-    key_id = hashlib.sha1(der_bitstring(ca_pub32)).digest()
+    key_id = hashlib.sha1(der_bitstring(ca_pub32),
+                          usedforsecurity=False).digest()
     aki = der_seq(der_ctx(0, key_id, constructed=False))
     exts = [_ext(_OID_SKI, False, ski), _ext(_OID_AKI, False, aki)]
     if ca:
@@ -438,7 +443,9 @@ SSH_CA_STANDBY = "ca_ssh_standby"
 # source-address = the WHOLE mesh CIDR, not the requester IP: under S2 SNAT
 # / S3 exit-node forwarding sshd sees the ROUTER's address (R5 D3); the
 # identity binding is the R2.2 device signature, not the source IP.
-SSH_MESH_CIDR = "100.64.0.0/24"
+# R10-M1: SSH source-address pin covers the ALLOCATION range the store can
+# hand out (shared.MESH_ALLOCATION_CIDR), not the full security space.
+SSH_MESH_CIDR = shared.MESH_ALLOCATION_CIDR
 SSH_CERT_DEFAULT_TTL = 300      # 5 minutes (R5 card D6)
 SSH_CERT_WIRE_MAX_TTL = 3600    # wire-level sanity bound; rule maxTTL is tighter
 
@@ -488,9 +495,10 @@ class SshCaAuthority:
         for path in (self.active_key, self.standby_key):
             if os.path.exists(path):
                 continue
-            proc = subprocess.run(
+            proc = shared.run_tool(
                 ["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", path,
                  "-C", "shomescale-ssh-ca@%s" % self.tailnet],
+                timeout=shared.TOOL_TIMEOUT_DEFAULT,
                 stdin=subprocess.DEVNULL, capture_output=True, text=True)
             if proc.returncode != 0:
                 raise SshCaError("ssh-keygen keygen failed: %s"
@@ -607,7 +615,7 @@ class SshCaAuthority:
             with open(pub_path, "w") as f:
                 f.write(pub + "\n")
             os.chmod(pub_path, 0o600)
-            proc = subprocess.run(
+            proc = shared.run_tool(
                 ["ssh-keygen", "-q", "-s", self.active_key,
                  "-I", key_id, "-n", principal,
                  "-V", v_window, "-z", str(serial),
@@ -616,6 +624,7 @@ class SshCaAuthority:
                  "-O", "no-x11-forwarding", "-O", "no-user-rc",
                  "-O", "source-address=" + SSH_MESH_CIDR,
                  pub_path],
+                timeout=shared.TOOL_TIMEOUT_DEFAULT,
                 stdin=subprocess.DEVNULL, capture_output=True, text=True)
             if proc.returncode != 0:
                 raise SshCaError("ssh-keygen signing failed: %s"

@@ -30,6 +30,8 @@ postrouting masquerade is rendered ONLY for prefixes with ``mode=nat``
 
 import re
 
+import shared
+
 TABLE = "shomescale"
 
 
@@ -43,7 +45,7 @@ def _elements(items):
     return "{ " + ", ".join(sorted(items)) + " }"
 
 
-def render_ruleset(prefixes, mesh_prefix="100.64.0.0/24", wg_if="wg0",
+def render_ruleset(prefixes, mesh_prefix=shared.MESH_ALLOCATION_CIDR, wg_if="wg0",
                    clamp=True, table=TABLE):
     """Render the full inet-table ruleset text.
 

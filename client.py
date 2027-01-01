@@ -13,11 +13,34 @@ import logging
 import os
 import sys
 import time
+from typing import NoReturn
 
 import shared
 from shomescale_protocol import send_json, recv_json
 
 logger = logging.getLogger("shomescale-client")
+
+
+def _wait_timeout_default(fallback=10.0, env=None):
+    """R10-M10: ``shomescale wait --timeout`` default from the environment.
+
+    The ``shomescale-online`` unit sets ``SHOMESCALE_WAIT_TIMEOUT`` (300 s
+    shipped) so operators can retune the boot wait with a systemd drop-in
+    instead of editing the unit. An explicit ``--timeout`` on the command
+    line still wins (argparse default is only consulted when the flag is
+    absent); a non-numeric value warns on stderr and falls back — the CLI
+    must never die on a typo'd env value.
+    """
+    env = os.environ if env is None else env
+    raw = (env.get("SHOMESCALE_WAIT_TIMEOUT") or "").strip()
+    if not raw:
+        return fallback
+    try:
+        return float(raw)
+    except ValueError:
+        print("warning: ignoring non-numeric SHOMESCALE_WAIT_TIMEOUT=%r"
+              % raw, file=sys.stderr)
+        return fallback
 
 
 def _resolve_paths():
@@ -397,6 +420,53 @@ def cmd_stop(paths):
         os.remove(paths["pid"])
 
 
+def _paths_status(config_file):
+    """R10-DIAG: per-peer ladder summary for ``status`` (read-only).
+
+    Reads the daemon-written ``path_state.json`` — no daemon round-trip,
+    so it answers "why is this pair local/public/relayed/blocked?" even
+    during a control-plane outage. None when the ladder has never run.
+    Values are already bounded metadata on disk (daemon-sanitized);
+    nothing here re-emits secrets, only rung facts + reasons.
+    """
+    path = os.path.join(os.path.dirname(config_file) or ".",
+                        "path_state.json")
+    try:
+        with open(path) as f:
+            payload = json.load(f)
+    except (OSError, ValueError):
+        return None
+    peers = {}
+    counts = {}
+    for name, p in sorted((payload.get("peers") or {}).items()):
+        ev = p.get("evidence") or {}
+        entry = {
+            "state": p.get("state"),
+            "sub_label": p.get("sub_label"),
+            "aim": p.get("aim"),
+            "endpoint": p.get("aim_endpoint"),
+            "ladder": p.get("ladder"),
+            "blocked_reason": p.get("blocked_reason"),
+            "handshake_age_s": p.get("handshake_age_s",
+                                     ev.get("last_handshake_age")),
+            "rx_bytes": p.get("rx_bytes", ev.get("rx_bytes")),
+            "tx_bytes": p.get("tx_bytes", ev.get("tx_bytes")),
+            "transfer_age_s": p.get("transfer_age_s"),
+            "reason": p.get("reason"),
+            "kick": p.get("kick"),
+            "last_transition": p.get("last_transition"),
+            "transitions": (p.get("transitions") or [])[-5:],
+        }
+        peers[name] = entry
+        rung = p.get("state") or "UNKNOWN"
+        counts[rung] = counts.get(rung, 0) + 1
+    return {"updated": payload.get("updated"),
+            "thresholds": payload.get("thresholds"),
+            "counts": counts, "peers": peers,
+            "note": "RELAY_TLS reserved-empty: no TLS relay tier in "
+                    "this release"}
+
+
 def cmd_status(server_host, server_port, paths, as_json=False):
     from client_wireguard import is_up
     from client_daemon import daemonize_check_stale, load_config as load_conf
@@ -430,6 +500,7 @@ def cmd_status(server_host, server_port, paths, as_json=False):
                                     "since": None, "ids": {},
                                     "fields": {"observed_by": "cli"}})
                 seen.add(code)
+        paths_status = _paths_status(paths["config"])
         print(json.dumps({
             "daemon_running": running,
             "interface_up": iface_up,
@@ -437,6 +508,7 @@ def cmd_status(server_host, server_port, paths, as_json=False):
             "internal_ip": config["internal_ip"] if config else None,
             "listen_port": config["listen_port"] if config else None,
             "health": health_msgs,
+            "paths": paths_status,
             "metrics_file": paths["metrics"]
                             if os.path.exists(paths["metrics"]) else None,
         }, indent=2))
@@ -450,6 +522,17 @@ def cmd_status(server_host, server_port, paths, as_json=False):
         print(f"Listen Port: {config['listen_port']}")
     else:
         print("Not registered.")
+    # R10-DIAG: one-line ladder posture; `diag` renders the full why.
+    ps = _paths_status(paths["config"])
+    if ps and ps["peers"]:
+        print("Paths: %s (shomescale diag for the per-peer why)"
+              % (", ".join("%s=%d" % kv
+                           for kv in sorted(ps["counts"].items()))))
+    elif ps:
+        print("Paths: ladder on, no peers yet")
+    else:
+        print("Paths: no ladder state (daemon not started, or "
+              "nat_traversal off)")
     # R2.6: peers this node's lock enforcement dropped, with the exact
     # approval command (card §2: status shows the exact lock sign command).
     import shomescale_lock as lockmod
@@ -597,8 +680,8 @@ def cmd_flows(args, paths):
 
 def cmd_diag(paths):
     """Read-only dataplane snapshot (§7.5): features, route diff, sysctl, wg."""
-    import subprocess
-    from client_features import load_features, effective_feature_set
+    from client_features import (load_features, effective_feature_set,
+                                 feature_warnings)
     from client_routes import route_diff
 
     config = _load_config(paths["config"])
@@ -606,6 +689,11 @@ def cmd_diag(paths):
     features = load_features(os.path.join(os.path.dirname(paths["config"]),
                                           "features.json"))
     print("features: %s" % effective_feature_set(features, safe_mode))
+    # R11-Q3: surface feature-file validation warnings (mistyped values,
+    # unknown keys, clamped bounds) right on the diag snapshot — a typo
+    # in features.json must be visible, not silently inert.
+    for w in feature_warnings():
+        print("features warning: %s" % w)
 
     # S4c: netcheck-equivalent report (daemon-cached; read-only here) and
     # the port-mapping posture. The report is a SELF-REPORT for diagnosis.
@@ -663,9 +751,11 @@ def cmd_diag(paths):
                 "net.ipv4.conf.wg0.rp_filter",
                 "net.ipv4.conf.all.src_valid_mark"):
         try:
-            value = subprocess.run(["sysctl", "-n", key], capture_output=True,
-                                   text=True).stdout.strip() or "?"
-        except OSError:
+            value = shared.run_tool(["sysctl", "-n", key],
+                                    timeout=shared.TOOL_TIMEOUT_QUICK,
+                                    capture_output=True,
+                                    text=True).stdout.strip() or "?"
+        except (OSError, shared.ToolTimeout):
             value = "?"
         print("sysctl %s = %s" % (key, value))
 
@@ -688,10 +778,12 @@ def cmd_diag(paths):
         print("connection ladder: path state unreadable (%s)" % e)
 
     try:
-        dump = subprocess.run(["wg", "show", "wg0"], capture_output=True,
-                              text=True)
+        dump = shared.run_tool(["wg", "show", "wg0"],
+                               timeout=shared.TOOL_TIMEOUT_QUICK,
+                               capture_output=True,
+                               text=True)
         print("wg show wg0:\n%s" % (dump.stdout.strip() or dump.stderr.strip()))
-    except OSError as e:
+    except (OSError, shared.ToolTimeout) as e:
         print("wg show wg0: unavailable (%s)" % e)
 
 
@@ -833,9 +925,10 @@ def _ensure_ssh_identity(ssh_dir, name):
     os.makedirs(ssh_dir, mode=0o700, exist_ok=True)
     key = os.path.join(ssh_dir, "id_ed25519")
     if not os.path.exists(key):
-        proc = subprocess.run(
+        proc = shared.run_tool(
             ["ssh-keygen", "-q", "-t", "ed25519", "-N", "",
              "-C", "shomescale@%s" % name, "-f", key],
+            timeout=shared.TOOL_TIMEOUT_DEFAULT,
             stdin=subprocess.DEVNULL, capture_output=True, text=True)
         if proc.returncode != 0:
             raise RuntimeError("ssh-keygen failed: %s" % proc.stderr.strip())
@@ -891,7 +984,6 @@ def cmd_ssh(args, paths):
     key — so the cert can never be offered to another host by agent or
     auto-pickup. Any args after `--` are passed through to ssh."""
     import getpass
-    import subprocess
     import time
     from shomescale_auth import authed_request
     import shomescale_identity as ident
@@ -953,8 +1045,9 @@ def cmd_ssh(args, paths):
                 resp.get("audit_id"))
 
     if args.print_cert:
-        proc = subprocess.run(["ssh-keygen", "-Lf", cert_path],
-                              capture_output=True, text=True)
+        proc = shared.run_tool(["ssh-keygen", "-Lf", cert_path],
+                               timeout=shared.TOOL_TIMEOUT_QUICK,
+                               capture_output=True, text=True)
         print(proc.stdout.strip() or proc.stderr.strip())
         return proc.returncode
     if args.request_only:
@@ -1376,7 +1469,9 @@ def cmd_exit(args, paths):
     exit_feats = feats.get("exit") or {}
     verb = args.exit_command
 
-    def _fail(msg, code=1):
+    def _fail(msg, code=1) -> NoReturn:
+        # R11-Q5: NoReturn is load-bearing — mypy narrows target/server_ip
+        # through every _fail() call below (exit-enable Optional handling).
         print(f"error: {msg}", file=sys.stderr)
         sys.exit(code)
 
@@ -1487,8 +1582,10 @@ def cmd_exit(args, paths):
               % resp.get("msg", resp.get("code")))
     target, err = client_exit.resolve_exit_target(
         resp["peers"], str(node), own_name=config.get("name"))
-    if err:
-        _fail(err)
+    if err or target is None:
+        # R11-Q5: explicit `target is None` makes the failure (and mypy
+        # narrowing through the NoReturn _fail) total for this call.
+        _fail(err or "exit target could not be resolved")
     # S4: wg-exit0 on the SERVING node listens on its own port (the well-
     # known serve port by default, see `exit serve status`); when it is not
     # the netmap (wg0 mesh) port, the operator aligns it explicitly.
@@ -1534,6 +1631,13 @@ def cmd_exit(args, paths):
         print("NOTICE: --dns-through-exit — the exit node now sees your "
               "DNS queries (that is what the opt-in buys; default keeps "
               "DNS on the direct bypass).")
+    if server_ip is None:
+        # R11-Q5: without this guard the None reaches
+        # client_exit.plan_bypass -> ipaddress.ip_address(None) and the
+        # operator sees "refused: ... is not a valid IPv4" for what is
+        # actually a missing server_host in config. Fail with the cause.
+        _fail("no control server configured (server_host unset): the "
+              "control-plane bypass needs the coordinator address", code=2)
     try:
         res = client_exit.enable_exit(
             privkey=config["privkey"], client_ip=config["internal_ip"],
@@ -2375,7 +2479,8 @@ def build_client_parser() -> argparse.ArgumentParser:
     # --- P9: service lifecycle -------------------------------------------
     p_wait = subparsers.add_parser(
         "wait", help="block until this node is online (exit 0) or timeout")
-    p_wait.add_argument("--timeout", type=float, default=10.0)
+    p_wait.add_argument("--timeout", type=float,
+                        default=_wait_timeout_default())
     p_wait.add_argument("--interval", type=float, default=0.25)
 
     p_state = subparsers.add_parser("state", help="export/import device state")

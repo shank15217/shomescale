@@ -1,37 +1,50 @@
-"""shomescale client: six-rung connection ladder v3 with hysteresis (S4b; R6.2b).
+"""shomescale client: seven-rung connection ladder v4 with per-rung
+hysteresis (S4b; R6.2b; R10 default-adaptive).
 
-Tiers, best to worst (R1 delta D1 + ADR-relay-dataplane §4 — the direct
-tier has two rungs, the relay tier has three):
+Tiers, best to worst (R10 decision t_3c1ed27c D1):
 
-    LAN_DIRECT      same_subnet() local_endpoint fast path                best
+    LAN_DIRECT      directory-advertised local candidate(s) (same real
+                    prefix first = lan_same_subnet, routed-local second =
+                    lan_routed), committed on completed WG handshake      best
     OBSERVED_DIRECT observed-endpoint / hole-punched direct (both EIM)
+    PUBLIC_DIRECT   the peer's DIRECTORY public endpoint — a DIRECT rung
+                    (pre-R10 this sat in the RELAY_TLS slot; the decision
+                    named it honestly and moved it)
     PEER_RELAY      relayed through another tailnet member (stub, below)
     RELAY_UDP       option B: framed UDP relay (70 B header, R6.2a)
-    RELAY_TLS       option C: same framing over TCP/TLS — always available
-    BLOCKED         terminal — nothing reachable
+    RELAY_TLS       option C: same framing over TCP/TLS — RESERVED for
+                    the real Option-C client (t_78be214a): NEVER
+                    materialises in v1.1.0, so the honest bottom is
+                    RELAY_UDP-or-BLOCKED with an explicit blocked_reason
+    BLOCKED         terminal — nothing reachable, always with a reason
 
-The relay tier split (R6.2b, t_6de6296b): what S4b called RELAY_TLS (the
-control-plane fallback endpoint, S5a's framed TLS relay = ADR option C) is
-now the BOTTOM relay rung, and option B (framed UDP through
-``shomescale_relayb``) sits directly above it: UDP beats TLS when it
-works, TLS is the always-available channel when UDP is blocked. Old name
+**Bring-up is LOCAL-FIRST (R10 D1, replaces relay-first)**: a peer with
+LAN candidates starts at LAN_DIRECT; otherwise at its lowest available
+rung. A dead LAN costs one bounded ~20-40 s detour (LAN demotes after 2
+failed probes, handshake_max_age 90 s, promote_hold 0 s); a live LAN is
+committed the moment a completed handshake plus one healthy probe are
+observed. Promotion walks *up* on evidence; demotion walks *down*.
+
+**Default behaviour (R10 D3)**: the ladder is built by default
+(``adaptive_path`` is the first default-on dataplane feature);
+``safe_mode`` does not disable it — endpoint re-aim never touches the
+default route or ``ip_forward``, so the ladder runs in safe mode too.
+
+The relay tier split (R6.2b, t_6de6296b): option B (framed UDP through
+``shomescale_relayb``) sits directly above option C TLS: UDP beats TLS
+when it works, TLS is the always-available channel when UDP is blocked.
+R10 makes RELAY_TLS honest: it is the REAL option C, reserved until the
+client shim lands — the directory endpoint got its own rung
+(PUBLIC_DIRECT) instead of wearing a relay's clothes. Old name
 ``DERP_RELAY`` and the v2 names stay importable as aliases carrying the
 new values.
 
-**Bring-up starts at RELAY_TLS, not at the top of the ladder** (R1 D2):
-"All connections start as relayed through a DERP server, and Tailscale then
-tries to upgrade them to a direct connection." The relay rung is the
-always-available signalling channel, it creates the NAT binding the
-observed-endpoint trick depends on, and it removes the ~30 s hole that
-direct-first leaves when nothing is mutually reachable. Promotion then
-walks *up* the ladder on evidence; demotion walks *down*.
-
 Ranking is absolute (R1 D1): a direct path always outranks a peer-relayed
-path, and peer-relayed outranks DERP, even when the worse path was
+path, and peer-relayed outranks a relay, even when the worse path was
 established first. The machine enforces this by construction: transitions
 are strictly between adjacent rungs of the peer's own ladder, state follows
 rank order, and a better rung is only *committed* after it shows completed
-handshakes with increasing transfer of its own.
+handshakes of its own.
 
 PEER_RELAY and RELAY_UDP are rungs in the ladder but need an external
 dataplane before they materialise for a peer: PEER_RELAY appears only
@@ -39,40 +52,52 @@ when the ``relay`` feature flag is on AND the control plane supplies a
 ``peer_relay_endpoint`` (S5a); RELAY_UDP appears only when this node
 holds a live, bound option-B allocation toward that peer (R6.2a
 ``shomescale_relayb`` shim, surfaced via ``peer_contexts(relay_b=...)``).
-With both off (default) the ladder is ``LAN_DIRECT > OBSERVED_DIRECT >
-RELAY_TLS > BLOCKED`` and ``RELAY_TLS`` points at the control-plane
-endpoint exactly as S4's ``RELAY`` did.
+With neither (the stock v1.1.0 deployment) the typical ladder is
+``LAN_DIRECT > PUBLIC_DIRECT > BLOCKED`` — no fake relay rung in the
+middle, and BLOCKED always carries a reason.
 
 All health evidence comes from ``wg show`` only — latest-handshakes,
-transfer, endpoints — never packets of our own. Hysteresis constants
-(explicit, tested; exported as ``HYSTERESIS`` for diagnostics):
+transfer, endpoints. The single exception is the R10 ACTIVE HANDSHAKE
+KICK (audit M3a): at most one packet per peer per probe tick toward the
+peer's mesh address, and ONLY to force a kernel handshake attempt whose
+completion is then judged like any other — a kick is never promotion
+evidence (AC4 holds). Hysteresis is per-rung (R10 D3; exported via
+``HYSTERESIS`` including the ``per_rung`` table):
 
 - ``PROBE_INTERVAL`` (10 s) between health probes;
-- demote one rung after ``DEMOTE_AFTER`` (3) consecutive failed probes;
-  a path "failed" means *no completed handshake ever* or a handshake older
-  than ``HANDSHAKE_MAX_AGE`` (270 s = 2 rekey intervals + margin), so the
-  worst-case death-detection window for a once-healthy path is
+- LAN rungs demote after ``LAN_DEMOTE_AFTER`` (2) failed probes with a
+  ``LAN_HANDSHAKE_MAX_AGE`` (90 s) backstop; WAN/relay demote after
+  ``DEMOTE_AFTER`` (3) with ``HANDSHAKE_MAX_AGE`` (270 s), so the
+  worst-case WAN death-detection window stays
   ``HANDSHAKE_MAX_AGE + DEMOTE_AFTER * PROBE_INTERVAL`` = 300 s
   (``DEMOTE_WINDOW``);
-- promote one rung when the aimed rung is healthy (completed handshake)
-  AND its ``transfer`` has been increasing for ``PROMOTE_HOLD`` (300 s),
-  at most one rung per 3-probe window;
+- promote one rung when the aimed rung shows a completed handshake on
+  ITS OWN endpoint; WAN/relay also require the transfer to be
+  increasing for ``PROMOTE_HOLD`` (300 s), LAN commits at
+  ``LAN_PROMOTE_HOLD`` (0 s = handshake + 1 healthy probe), at most one
+  rung per 3-probe window;
 - after a demotion or a failed promotion, the next rung above may only be
   tried once ``COOLDOWN`` (60 s) has passed; a *failed promotion* doubles
-  the cooldown (cap ``COOLDOWN_CAP`` 900 s), so a flapping path produces
+  the cooldown (cap ``COOLDOWN_CAP`` 900 s); demotions off LAN additionally
+  hit an anti-flap floor: ``LAN_COOLDOWN_FLOOR`` (120 s) minimum between
+  LAN attempts once ``LAN_DEMOTES_FOR_FLOOR`` (2) LAN demotions happened
+  inside ``LAN_COOLDOWN_FLOOR_WINDOW`` (600 s) — a flapping path produces
   one transition per doubling window, never a sawtooth;
 - every transition carries the evidence that caused it and is reported to
   the control plane via ``report_path`` (``state_snapshot`` includes the
-  per-peer ladder, tier, aim and last evidence so a dashboard can explain
-  *why* a pair is relayed; netcheck-shaped fields arrive with S4c).
+  per-peer ladder, tier, aim, LAN sub-label, blocked reason and last
+  evidence so a dashboard can explain *why* a pair sits where it does).
 
 Probe semantics note (kernel WG): ``latest-handshakes`` only advances on
 handshake completion, and keep-alives do not touch it, so "dead" is decided
-as *no completed handshake ever* OR *handshake older than 2.5 rekey
-intervals* — an active session rekeys well inside the threshold; a dead
-path produces no completions at all. Promotion additionally requires
-increasing ``transfer``, which an idle keep-alive-only session never shows —
-conservative by design.
+as *no completed handshake ever* OR *handshake older than the rung's max
+age* (plus the kick check above, which turns a silent rung into two failed
+probes ~20-30 s after a mid-session death instead of the measured
+240-290 s). Promotion additionally requires increasing ``transfer`` on
+WAN/relay rungs, which an idle keep-alive-only session never shows —
+conservative by design there; LAN commits without it (hold 0 s) because a
+completed handshake on a private candidate that passed the aim guard is
+the boundary the decision chose (D2/D4).
 """
 
 import logging
@@ -85,6 +110,8 @@ import sys
 import threading
 import time
 import weakref
+
+import shared
 
 logger = logging.getLogger("shomescale-path")
 
@@ -228,16 +255,30 @@ def spray_config(raw):
 
 LAN_DIRECT = "LAN_DIRECT"
 OBSERVED_DIRECT = "OBSERVED_DIRECT"
+#: R10 (decision t_3c1ed27c D1): the peer's DIRECTORY public endpoint is a
+#: direct rung, not a relay. Pre-R10 it sat in the RELAY_TLS slot
+#: (``peer_contexts``: RELAY_TLS = p["endpoint"]), which made every
+#: "relayed" label a lie and made relay-first mean public-endpoint-first.
+PUBLIC_DIRECT = "PUBLIC_DIRECT"
 PEER_RELAY = "PEER_RELAY"
 RELAY_UDP = "RELAY_UDP"        # option B: framed UDP relay (ADR §4, R6.2a)
-RELAY_TLS = "RELAY_TLS"        # option C: same framing over TCP/TLS (S5a)
+# RELAY_TLS = option C framing over TCP/TLS. RESERVED in v1.1.0: the real
+# Option-C client shim is follow-up card t_78be214a, so this rung never
+# materialises and the honest bottom of the ladder is RELAY_UDP or BLOCKED.
+RELAY_TLS = "RELAY_TLS"
 BLOCKED = "BLOCKED"
 
 #: Ladder order, best -> worst. QA-N NAT-02 pins this exact export
-#: (six rungs as of R6.2b t_6de6296b: the relay tier split into
-#: RELAY_UDP(B) > RELAY_TLS(C), ADR-relay-dataplane §4).
-PATH_ORDER = (LAN_DIRECT, OBSERVED_DIRECT, PEER_RELAY,
-              RELAY_UDP, RELAY_TLS, BLOCKED)
+#: (R10 t_622988db: seven entries — PUBLIC_DIRECT split out of RELAY_TLS
+#: per decision D1; RELAY_TLS stays in the order as the reserved Option-C
+#: slot for wire stability, PEER_RELAY stays as the reserved stub).
+PATH_ORDER = (LAN_DIRECT, OBSERVED_DIRECT, PUBLIC_DIRECT,
+              PEER_RELAY, RELAY_UDP, RELAY_TLS, BLOCKED)
+
+#: Rung classes for the per-rung hysteresis table (D3). LAN ranks candidates
+#: from the directory advertisement; WAN rungs are the observed/public
+#: directs; RELAY_* traverse someone else's box.
+WAN_RUNGS = (OBSERVED_DIRECT, PUBLIC_DIRECT)
 
 #: Rungs whose traffic traverses a relay (labelled ``relay`` for P7
 #: metrics and ``[relayed]`` in diag). PEER_RELAY counts: it is a relay
@@ -266,12 +307,52 @@ COOLDOWN_CAP = 900.0       # doubling cap after a failed promotion
 # 2 WG rekey intervals (120 s) + margin: a live session rekeys well inside.
 HANDSHAKE_MAX_AGE = 270.0
 
-#: Worst-case death-detection window at default thresholds: handshake
-#: staleness dominates, then DEMOTE_AFTER probes confirm. Published so the
-#: netns tests and ``diag`` quote the same numbers the machine enforces.
+# --- R10 per-rung timings (decision t_3c1ed27c D3) -------------------------
+# The WAN/relay values above stay EXACTLY as before (NAT-04 re-pins them);
+# the LAN rung gets the fast table because a wrong LAN claim is cheap to
+# test and expensive to sit on (the v1.0.0 live bug was a permanent pin).
+LAN_DEMOTE_AFTER = 2             # two failed probes (~20 s) off a LAN rung
+LAN_HANDSHAKE_MAX_AGE = 90.0     # s; active kick keeps live idles fresh,
+                                 # so a lower backstop cannot false-demote
+LAN_PROMOTE_HOLD = 0.0           # commit on completed handshake + 1 healthy
+                                 # probe (no 300 s transfer hold upward)
+LAN_COOLDOWN_FLOOR = 120.0       # s: minimum gap between LAN attempts once
+LAN_DEMOTES_FOR_FLOOR = 2        # this many LAN demotes happen inside
+LAN_COOLDOWN_FLOOR_WINDOW = 600.0  # this window (anti-flap floor)
+#: Active handshake kick (audit M3a): on a settled DIRECT rung, when the
+#: latest-handshake age exceeds KICK_AGE_FACTOR * probe_interval, one
+#: packet to the peer's internal IP forces a kernel handshake attempt;
+#: the NEXT tick judges the new latest-handshakes — an age still above the
+#: threshold means the kick produced no completion and the probe counts
+#: failed even below the rung's handshake_max_age. <=1 kick per peer per
+#: probe tick, skipped on relay rungs, NEVER promotion evidence (AC4).
+KICK_AGE_FACTOR = 2
+#: Mobile idle profile (D3): ladder probes are wg-show reads (free), the
+#: on-wire cost is kicks/spray — while a mobile-profile pair is settled
+#: and idle, kicks back off by this factor (10 s -> 30 s) and spray never
+#: fires. Constants ship now; the Android client itself is a later
+#: milestone (decision row 13).
+PATH_PROFILES = {
+    "desktop": {"idle_probe_backoff": 1.0, "idle_spray": True},
+    "mobile": {"idle_probe_backoff": 3.0, "idle_spray": False},
+}
+PATH_PROFILE_DEFAULT = "desktop"
+#: D3 transition-refetch bounding (audit risk 2): forced refetches driven
+#: by path transitions coalesce at the node — burst this many, then at
+#: least this many seconds between them (token bucket). Later transitions
+#: are served by the next natural peer tick.
+REFETCH_BURST = 3
+REFETCH_MIN_GAP = 15.0
+
+#: Worst-case death-detection window at default (WAN/relay) thresholds:
+#: handshake staleness dominates, then DEMOTE_AFTER probes confirm.
+#: Published so the netns tests and ``diag`` quote the same numbers the
+#: machine enforces. LAN_* death detection is the per-rung table below.
 DEMOTE_WINDOW = HANDSHAKE_MAX_AGE + DEMOTE_AFTER * PROBE_INTERVAL
 
 #: Machine-readable thresholds for report_path / diag / the NAT-04 row.
+#: The FLAT keys are the pre-R10 contract (kept, WAN/relay class values);
+#: the ``per_rung`` map publishes the R10 D3 table.
 HYSTERESIS = {
     "probe_interval": PROBE_INTERVAL,
     "demote_after": DEMOTE_AFTER,
@@ -280,7 +361,58 @@ HYSTERESIS = {
     "cooldown_cap": COOLDOWN_CAP,
     "handshake_max_age": HANDSHAKE_MAX_AGE,
     "demote_window": DEMOTE_WINDOW,
+    "lan_demote_after": LAN_DEMOTE_AFTER,
+    "lan_handshake_max_age": LAN_HANDSHAKE_MAX_AGE,
+    "lan_promote_hold": LAN_PROMOTE_HOLD,
+    "lan_cooldown_floor": LAN_COOLDOWN_FLOOR,
+    "kick_age_factor": KICK_AGE_FACTOR,
+    "refetch_burst": REFETCH_BURST,
+    "refetch_min_gap": REFETCH_MIN_GAP,
+    "per_rung": {
+        "LAN_DIRECT": {"probe_interval": PROBE_INTERVAL,
+                       "demote_after": LAN_DEMOTE_AFTER,
+                       "handshake_max_age": LAN_HANDSHAKE_MAX_AGE,
+                       "promote_hold": LAN_PROMOTE_HOLD,
+                       "cooldown": COOLDOWN, "cooldown_cap": COOLDOWN_CAP,
+                       "cooldown_floor": LAN_COOLDOWN_FLOOR},
+        "WAN": {"probe_interval": PROBE_INTERVAL,
+                "demote_after": DEMOTE_AFTER,
+                "handshake_max_age": HANDSHAKE_MAX_AGE,
+                "promote_hold": PROMOTE_HOLD,
+                "cooldown": COOLDOWN, "cooldown_cap": COOLDOWN_CAP},
+        "RELAY": {"probe_interval": PROBE_INTERVAL,
+                  "demote_after": DEMOTE_AFTER,
+                  "handshake_max_age": HANDSHAKE_MAX_AGE,
+                  "promote_hold": PROMOTE_HOLD,
+                  "cooldown": COOLDOWN, "cooldown_cap": COOLDOWN_CAP},
+    },
 }
+
+#: R10-DIAG: rung -> timing-class. ``HYSTERESIS["per_rung"]`` gains an
+#: entry under every ladder rung name (besides the class keys the pre-R10
+#: contract used), so status/metrics quote per-rung timings with the SAME
+#: names the ladder prints.
+RUNG_CLASSES = {LAN_DIRECT: "LAN_DIRECT", OBSERVED_DIRECT: "WAN",
+                PUBLIC_DIRECT: "WAN", PEER_RELAY: "RELAY",
+                RELAY_UDP: "RELAY", RELAY_TLS: "RELAY"}
+_PER_RUNG = HYSTERESIS["per_rung"]
+assert isinstance(_PER_RUNG, dict)   # typing alias (mypy) — same object
+for _rung, _cls in RUNG_CLASSES.items():
+    _PER_RUNG.setdefault(_rung, dict(_PER_RUNG[_cls]))
+del _rung, _cls
+
+#: Ladder-rank encoding for the ``shomescaled_peer_path_rung`` gauge:
+#: higher = better path quality; 0 = BLOCKED. One numeric series per peer
+#: avoids stale per-rung label series when a peer transitions.
+RUNG_RANK = {LAN_DIRECT: 6, OBSERVED_DIRECT: 5, PUBLIC_DIRECT: 4,
+             PEER_RELAY: 3, RELAY_UDP: 2, RELAY_TLS: 1, BLOCKED: 0}
+
+#: Honest ladder footnotes (audit rule: never render a fake rung).
+RUNG_NOTES = {RELAY_TLS: "no TLS relay tier in this release; RELAY_UDP "
+                         "is the bottom rung"}
+
+#: Closed set of blocked_reason codes (docs + metrics label set).
+BLOCKED_REASONS = ("no_path", "all_rungs_dead")
 
 # S4-era names kept as aliases so out-of-tree callers keep importing.
 DEFAULT_PROBE_INTERVAL = PROBE_INTERVAL
@@ -332,7 +464,7 @@ def exit0_mtu(tier):
     """
     if tier in (RELAY_UDP, RELAY_TLS):
         return EXIT0_MTU_RELAYED
-    if tier in (LAN_DIRECT, OBSERVED_DIRECT):
+    if tier in (LAN_DIRECT, OBSERVED_DIRECT, PUBLIC_DIRECT):
         return EXIT0_MTU_DIRECT
     return None
 
@@ -367,13 +499,19 @@ def exit0_plan_for_tier(tier):
     }
 
 
-def default_runner(argv):
-    try:
-        out = subprocess.check_output([str(a) for a in argv],
-                                      stderr=subprocess.DEVNULL)
-        return 0, out.decode()
-    except subprocess.CalledProcessError as e:
-        return e.returncode or 1, ""
+def default_runner(argv, timeout=shared.TOOL_TIMEOUT_PROBE):
+    """Bounded ``wg show`` runner for the ladder (R11-Q1).
+
+    The probe loop's whole value is bounded reaction time, so the probe
+    tool itself must be bounded: a wedged ``wg`` (netlink congestion,
+    interface mid-reconfigure) returns (124, msg) after `timeout` — the
+    ladder reads it as a failed probe (``_wg`` only trusts rc==0), logs
+    a warning, and keeps ticking. Timeout < PROBE_INTERVAL guarantees a
+    hung probe can never consume an entire tick. Missing-binary OSError
+    still propagates (callers gate on client_wireguard.is_installed()).
+    """
+    return shared.tool_runner(argv, timeout=timeout, stderr="ignore",
+                              missing_as_error=False, logger=logger)
 
 
 # ---------------------------------------------------------------------------
@@ -448,7 +586,7 @@ def _rung_below(ladder, state):
 class _PeerTrack:
     def __init__(self, ctx, ladder, now, cooldown=COOLDOWN):
         self.ctx = ctx              # name, pubkey, endpoint per state
-        self.ladder = ladder        # e.g. [OBSERVED_DIRECT, RELAY_TLS]
+        self.ladder = ladder        # e.g. [OBSERVED_DIRECT, PUBLIC_DIRECT]
         self.state, self.aim = _bringup(ladder)
         self.fails = 0
         self.last_rx = None
@@ -468,6 +606,15 @@ class _PeerTrack:
         self.last_evidence = {"tier": self.state, "assumed": self.assumed}
         self.last_transition = None
         self.transitions = []
+        # R10-DIAG: bounded ring of REAL rung changes (from != to) — the
+        # LOCAL operator history ``shomescale status/diag`` renders. The
+        # drained ``transitions`` list serves report_path; this ring
+        # survives the drain, capped so a flapping peer cannot grow it.
+        self.recent = []
+        self.recent_cap = 8
+        self.last_rx_growth = None   # wall clock of last observed rx rise
+        self.evidence_wall = None    # wall clock of last evidence sample
+        self.kick_last_reply = None  # reply outcome of the most recent kick
         # D8b spray state (pure bookkeeping; the sender lives in
         # client_punch). None | "due" | "running" | "done"; punch_endpoint
         # is the PONG-confirmed endpoint the DIRECT_WAN aim retargets to.
@@ -476,23 +623,79 @@ class _PeerTrack:
         self.spray_state = None
         self.punch_endpoint = None
         self.spray_packets = None
+        # --- R10 multi-candidate LAN state (decision D1/D2) ---------------
+        # LAN_DIRECT may carry an ORDERED candidate list (from the seam
+        # client_candidates.peer_local_candidates, aim-guarded and ranked
+        # same-prefix-first). A stale candidate costs its probe slot, not
+        # the rung: on consecutive failures we rotate to the next
+        # un-cooled candidate first and only then demote off LAN.
+        lan = ctx.get(LAN_DIRECT)
+        self.lan_eps = list(lan) if isinstance(lan, (list, tuple)) else []
+        self.lan_idx = 0
+        self.lan_cool = {}          # endpoint -> earliest next-use (clock)
+        self.lan_demotes = []       # clock stamps of LAN-rung demotions
+        # R10 active-kick bookkeeping: last_kick = clock of the last kick
+        # (rate limit); kick_judge = this tick's tightened freshness bar
+        # when the kick just fired (consumed once by _probe).
+        self.last_kick = None       # clock of the last kick (idle backoff)
+        self.kick_judge = None
+        # Real-kernel WG completes a NEW handshake only at rekey (~120 s)
+        # or session re-establishment — data packets/keepalives/pings do
+        # NOT advance latest-handshakes (empirically verified in the netns
+        # lab). So post-kick liveness is judged on THREE signals: fresh
+        # handshake, rx_bytes growth (the kick's ping reply rides the leg),
+        # or the kicker's own ping-reply bool. A rung that never carried
+        # any traffic (carrying False) cannot distinguish a blackhole from
+        # a mesh-silent peer, so the kick does not tighten its classic
+        # max-age rule — the anti-flap guard for pure-WG endpoints.
+        self.carrying = False       # this rung demonstrably delivered rx
+        self.kick_responded = False  # kicker ping got a reply this tick
+        # R10 fast-reaim bookkeeping for sync_aims() + diag sub-label.
+        self._aim_sig = object()    # never equals a real signature
+        # Honest BLOCKED (D1): the terminal rung always carries a reason.
+        self.blocked_reason = ("no_path" if not ladder else None)
+        # Wall-clock entry into BLOCKED: recovery requires a handshake
+        # completed AFTER this instant — the dead rung's own stale
+        # latest-handshake (age still below max_age right after the
+        # demote) must never resurrect it (R0 exactly-one-transition).
+        self.blocked_since = None
+
+    def _lan_ep(self):
+        if not self.lan_eps:
+            return None
+        return self.lan_eps[min(self.lan_idx, len(self.lan_eps) - 1)]
+
+    def sub_label(self, rung, endpoint):
+        """Diag sub-label for a LAN endpoint (lan_same_subnet/lan_routed)."""
+        if rung != LAN_DIRECT or not endpoint:
+            return None
+        return (self.ctx.get("lan_sub_labels") or {}).get(endpoint)
 
     def endpoint(self):
         if self.aim == DIRECT_WAN and self.punch_endpoint:
             return self.punch_endpoint
+        if self.aim == LAN_DIRECT and self.lan_eps:
+            return self._lan_ep()
         return self.ctx.get(self.aim) if self.aim in self.ladder else None
 
 
 def _bringup(ladder):
-    """Where a fresh peer starts: the *lowest* reachable rung (R1 D2).
+    """Where a fresh peer starts (R10 D1: LOCAL-FIRST).
 
-    RELAY_TLS when present (the always-available channel); otherwise the
-    worst rung the peer happens to have. A peer with no endpoint at all is
-    BLOCKED from birth — that is the only case where a pair ever starts
-    there, and never an intermediate stop for a pair that has a path.
+    With LAN candidates present, start there — the home case is the common
+    case, and a dead LAN now costs one bounded ~20-40 s detour instead of
+    the v1.0.0 permanent pin (and instead of the pre-R10 relay/public-start
+    that cost >= 300 s PROMOTE_HOLD to climb back to LAN). Without LAN
+    candidates, keep the historical rule on the peer's own ladder: the
+    reserved RELAY_TLS slot when the peer has it (acceptance harnesses
+    materialise it explicitly), else its worst rung. A peer with no
+    endpoint at all is BLOCKED from birth — the only birth-BLOCK case, and
+    never an intermediate stop for a pair that has a path.
     """
     if not ladder:
         return BLOCKED, BLOCKED
+    if LAN_DIRECT in ladder:
+        return LAN_DIRECT, LAN_DIRECT
     start = RELAY_TLS if RELAY_TLS in ladder else ladder[-1]
     return start, start
 
@@ -516,7 +719,8 @@ class PathManager:
                  demote_after=DEMOTE_AFTER, promote_hold=PROMOTE_HOLD,
                  handshake_max_age=HANDSHAKE_MAX_AGE, cooldown=COOLDOWN,
                  cooldown_cap=COOLDOWN_CAP, spray=None,
-                 upward_probe_hold=None):
+                 upward_probe_hold=None, kicker=None,
+                 profile=PATH_PROFILE_DEFAULT):
         self.iface = interface
         self.runner = runner or default_runner
         self.clock = clock
@@ -527,6 +731,22 @@ class PathManager:
         self.handshake_max_age = handshake_max_age
         self.cooldown0 = cooldown
         self.cooldown_cap = cooldown_cap
+        # R10 active handshake kick: fn(peer_name, internal_ip) sends ONE
+        # packet toward the peer's mesh address (the daemon runs `ping
+        # -c1`). Purely a forcing function for the kernel handshake — it
+        # never contributes promotion evidence (AC4). None = kick off
+        # (unit harnesses, relay-only deployments); detection then rides
+        # the handshake_max_age backstop as before.
+        self.kicker = kicker
+        prof = PATH_PROFILES.get(str(profile or PATH_PROFILE_DEFAULT))
+        if prof is None:
+            logger.warning("unknown path_profile %r; using %s", profile,
+                           PATH_PROFILE_DEFAULT)
+            prof = PATH_PROFILES[PATH_PROFILE_DEFAULT]
+        self.profile = (profile if str(profile) in PATH_PROFILES
+                        else PATH_PROFILE_DEFAULT)
+        self.idle_backoff = prof["idle_probe_backoff"]
+        self.idle_spray = prof["idle_spray"]
         # D8b1: how long an upward aim may look healthy ONLY over another
         # endpoint before it collapses (see _probe's aim-evidence gate).
         self.upward_probe_hold = (upward_probe_hold if upward_probe_hold
@@ -550,17 +770,37 @@ class PathManager:
 
     # ------------------------------------------------------------------ inputs
     def _wg(self, *args):
-        rc, out = self.runner(["wg", "show", self.iface] + list(args))
+        try:
+            rc, out = self.runner(["wg", "show", self.iface] + list(args))
+        except shared.ToolTimeout as e:
+            # Defense in depth (R11-Q1): the shipped default_runner returns
+            # the bounded (124, msg) contract, but an injected runner that
+            # RAISES on expiry must still not kill the probe loop — a dead
+            # probe thread is the "ladder silently stops" failure the
+            # timeout policy exists to eliminate. Failed probe == empty
+            # evidence; the demotion path handles it like any dead tick.
+            logger.warning("ladder probe tool timeout: %s", e)
+            return ""
         return out if rc == 0 else ""
 
     def peer_contexts(self, peers, local_subnet=None, my_nat=None,
                       local_ip=None, exclude_name=None, peer_relay=False,
-                      relay_b=None):
+                      relay_b=None, gateway_ip=None):
         """Build per-peer contexts from a get_peers payload.
 
-        LAN_DIRECT candidate: same-subnet ``local_endpoint`` (LAN fast path).
+        LAN_DIRECT candidates (R10): the aim-guarded, ordered list from
+        ``client_candidates.peer_local_candidates`` — the directory-
+        advertised ``local_endpoints[]`` (same real prefix first, then
+        routed-local private candidates; older single-``local_endpoint``
+        peers degrade to exactly that one candidate). NO same-subnet gate
+        anymore: same_subnet is a ranking hint, and the commit evidence is
+        the completed WG handshake the machine observes (AC4). No
+        candidates => no LAN rung (fail-closed).
         OBSERVED_DIRECT candidate: BOTH sides classified EIM and the control
         plane supplied a fresh ``observed_endpoint`` (observed / punched).
+        PUBLIC_DIRECT candidate (R10): the directory ``endpoint`` — the
+        peer's public address. It is a DIRECT rung; pre-R10 it was
+        mislabeled RELAY_TLS.
         PEER_RELAY candidate: only with the ``relay`` feature flag on AND a
         control-plane ``peer_relay_endpoint`` on the peer (S5a supplies
         both; until then the rung simply never materialises).
@@ -574,21 +814,26 @@ class PathManager:
         grant that revokes or a bind that dies simply vanishes from the
         mapping, and the next ``sync`` demotes the peer off the rung
         (R6.2 "demotion on recheck").
-        RELAY_TLS candidate: the control-plane ``endpoint`` — the address
-        the peer is reachable at via the always-available TLS-framed
-        fallback relay (S5a = ADR option C).
+        RELAY_TLS candidate: RESERVED, never produced in v1.1.0 — the real
+        Option-C TLS relay (shomescale_relay client shim) is follow-up
+        card t_78be214a. Until it lands the slot stays empty and the
+        honest bottom of the ladder is RELAY_UDP-or-BLOCKED (D1: honest by
+        construction; the directory endpoint must never masquerade as a
+        relay again).
         """
-        from client_wireguard import same_subnet
+        import client_candidates
         ctxs = []
         for p in peers:
             if exclude_name and p.get("name") == exclude_name:
                 continue
-            lan = None
-            if local_subnet and local_ip and p.get("local_endpoint") and \
-                    same_subnet(local_ip,
-                                p["local_endpoint"].rsplit(":", 1)[0],
-                                local_subnet):
-                lan = p["local_endpoint"]
+            lan_eps, lan_labels = [], {}
+            for c in client_candidates.peer_local_candidates(
+                    p, local_ip=local_ip or "", local_subnet=local_subnet,
+                    gateway_ip=gateway_ip, now=self.wall()):
+                if c.endpoint in lan_eps:
+                    continue
+                lan_eps.append(c.endpoint)
+                lan_labels[c.endpoint] = c.sub_label
             wan = None
             if my_nat == "eim" and p.get("nat_type") == "eim" \
                     and p.get("observed_endpoint"):
@@ -609,9 +854,14 @@ class PathManager:
                 cands = [p["observed_endpoint"]]
             ctx = {
                 "name": p.get("name"), "pubkey": p.get("pubkey"),
-                LAN_DIRECT: lan, OBSERVED_DIRECT: wan,
+                # mesh address for the active handshake kick (R10 D3)
+                "internal_ip": p.get("internal_ip"),
+                LAN_DIRECT: lan_eps or None,
+                "lan_sub_labels": lan_labels,
+                OBSERVED_DIRECT: wan,
+                PUBLIC_DIRECT: p.get("endpoint"),
                 PEER_RELAY: relay, RELAY_UDP: rel_b,
-                RELAY_TLS: p.get("endpoint"),
+                RELAY_TLS: None,     # reserved for Option-C (t_78be214a)
                 "observed_candidates": cands,
             }
             ctxs.append(ctx)
@@ -621,12 +871,17 @@ class PathManager:
         """Add/refresh peer contexts; drop peers that disappeared.
 
         Existing state survives churn (no reset); a NEW peer starts at
-        RELAY_TLS per R1 D2. The ladder is recomputed when the candidate
+        LAN_DIRECT when it has candidates, else its lowest available rung
+        (R10 D1 local-first). The ladder is recomputed when the candidate
         set changes shape: new candidates simply add rungs above the peer's
         current state (which the machine walks up on evidence), while the
         disappearance of the *aimed* or *state* rung forces a one-rung
         fallback so a peer can never aim at an endpoint that no longer
         exists.
+
+        Thread note (R10 path thread): the daemon may call ``tick`` from a
+        dedicated thread while this method runs on the main loop; iterate
+        over copies so a concurrent add/del can never raise mid-loop.
         """
         transitions = []
         seen = set()
@@ -640,6 +895,21 @@ class PathManager:
                                                self.cooldown0)
             else:
                 tr.ctx = ctx
+                # Refresh LAN candidate bookkeeping from the fresh payload;
+                # keep the rotation cursor in-bounds and preserve cooldowns
+                # for endpoints that are still in the (possibly shrunk) list.
+                lan = ctx.get(LAN_DIRECT)
+                new_eps = list(lan) if isinstance(lan, (list, tuple)) else []
+                if new_eps:
+                    keep = set(new_eps)
+                    tr.lan_cool = {k: v for k, v in tr.lan_cool.items()
+                                   if k in keep}
+                    cur = tr._lan_ep() if tr.lan_eps else None
+                    tr.lan_eps = new_eps
+                    tr.lan_idx = (new_eps.index(cur)
+                                  if cur in new_eps else 0)
+                else:
+                    tr.lan_eps, tr.lan_idx, tr.lan_cool = [], 0, {}
                 if ladder != tr.ladder:
                     transitions.extend(self._retier(tr, ladder))
         for key in list(self._tracks):
@@ -656,10 +926,25 @@ class PathManager:
             # no endpoint at all left: terminal, exactly like exhaustion
             tr.state = tr.aim = BLOCKED
             tr.was_upward = False
+            tr.blocked_reason = "no_path"
             if old_state != BLOCKED:
                 out.append(self._emit(tr, old_state, BLOCKED, "exhausted",
                                       tr.last_evidence))
             return out
+        if tr.state == BLOCKED:
+            # the ladder grew again (peer came back to the netmap with an
+            # endpoint): re-seat on the bring-up rung and re-derive
+            # honestly from evidence. The move OUT of BLOCKED is a real
+            # state change and must stay visible (report_path + refetch).
+            new_state, new_aim = _bringup(ladder)
+            tr.state, tr.aim = new_state, new_aim
+            tr.was_upward = False
+            tr.assumed = True
+            tr.fails = 0
+            tr.blocked_reason = None
+            if old_state != new_state:
+                out.append(self._emit(tr, old_state, new_state, "recover",
+                                      tr.last_evidence))
         if tr.aim not in ladder:
             worse = _rung_below(ladder, tr.aim)
             tr.aim = worse if worse else ladder[-1]
@@ -698,10 +983,133 @@ class PathManager:
         transfer = parse_transfer(self._wg("transfer"))
         endpoints = parse_endpoints(self._wg("endpoints"))
 
-        for _key, tr in self._tracks.items():
+        # R10 active handshake kick (D3, "kick THEN judge"): a settled
+        # direct rung whose handshake aged past the kick threshold gets
+        # ONE forcing packet, synchronously (the daemon's kicker is a
+        # blocking ``ping -c1 -W1``), and the freshness judgement below
+        # reads the POST-kick latest-handshakes. A live-but-idle session
+        # completes the handshake within the kick and stays healthy on
+        # THIS tick; a blackholed rung shows nothing and fails THIS tick.
+        # That is what holds the R0 bound: >2x interval to arm the kick,
+        # then LAN_DEMOTE_AFTER (2) same-or-next-tick fails — a mid-session
+        # LAN death is decided within 3 probe ticks of the drop.
+        kick_now = False
+        for tr in list(self._tracks.values()):
+            _hs = handshakes.get(tr.ctx.get("pubkey"))
+            _age = None if _hs is None else self.wall() - _hs
+            if self._kick_due(tr, now, _age):
+                kick_now = True
+        if kick_now:
+            handshakes = parse_latest_handshakes(
+                self._wg("latest-handshakes"))
+
+        # Copy: the daemon's main loop may sync() concurrently (R10 path
+        # thread), and dict mutation during iteration would raise.
+        for _key, tr in list(self._tracks.items()):
             transitions.extend(self._probe(tr, handshakes, transfer,
                                            endpoints, now))
         return transitions
+
+    # ------------------------------------------------------ per-rung timings
+    def _th(self, rung):
+        """(demote_after, handshake_max_age, promote_hold) for *rung*.
+
+        LAN_* runs the fast D3 table (2 probes / 90 s age / 0 s hold); WAN
+        and relay rungs keep the constructor-tuned values so acceptance
+        benches (``_HARNESS``) stay deterministic. A tuned-down bench can
+        only make LAN *more* aggressive (min), never more sluggish.
+        """
+        if rung == LAN_DIRECT:
+            return (min(self.demote_after, LAN_DEMOTE_AFTER),
+                    min(self.handshake_max_age, LAN_HANDSHAKE_MAX_AGE),
+                    min(self.promote_hold, LAN_PROMOTE_HOLD))
+        return (self.demote_after, self.handshake_max_age, self.promote_hold)
+
+    def _rotate_lan(self, tr, now):
+        """Candidate-then-cooldown: move the LAN aim to the next candidate
+        that is not per-candidate cooled. The failed candidate gets the
+        base cooldown before it may be re-aimed again (a stale candidate
+        costs its probe slot, not the rung, and never becomes a scan).
+        Returns the new endpoint, or None when nothing may rotate to."""
+        n = len(tr.lan_eps)
+        if n < 2:
+            return None
+        failed = tr._lan_ep()
+        if failed is not None:
+            tr.lan_cool[failed] = now + self.cooldown0
+        for _ in range(n):
+            tr.lan_idx = (tr.lan_idx + 1) % n
+            ep = tr.lan_eps[tr.lan_idx]
+            if ep == failed:
+                continue
+            if tr.lan_cool.get(ep, 0.0) <= now:
+                return ep
+        return None
+
+    def _lan_attempt_gap(self, tr, now):
+        """Cooldown until LAN_DIRECT may be attempted again, applying the
+        anti-flap floor (D3): once LAN_DEMOTES_FOR_FLOOR demotions off the
+        LAN rung happen inside LAN_COOLDOWN_FLOOR_WINDOW, attempts cannot
+        come back faster than LAN_COOLDOWN_FLOOR apart."""
+        tr.lan_demotes = [t for t in tr.lan_demotes
+                          if now - t <= LAN_COOLDOWN_FLOOR_WINDOW]
+        gap = tr.cooldown
+        if len(tr.lan_demotes) >= LAN_DEMOTES_FOR_FLOOR:
+            gap = max(gap, LAN_COOLDOWN_FLOOR)
+        return gap
+
+    def _kick_due(self, tr, now, age):
+        """Active-kick policy (R10 D3): settled direct rung, handshake
+        older than KICK_AGE_FACTOR * probe_interval (or never completed),
+        at most ONE kick per probe tick, backoff while a mobile-profile
+        pair is idle. Returns True when the kick fired."""
+        if not self.kicker or tr.state in RELAY_TIERS or \
+                tr.state == BLOCKED or tr.aim != tr.state:
+            return False
+        ip = tr.ctx.get("internal_ip")
+        if not ip:
+            return False
+        backoff = 1.0
+        if self.idle_backoff > 1.0 and tr.established_since is not None \
+                and tr.promote_clock is None:
+            backoff = self.idle_backoff      # mobile: idle on-wire probes 30s
+        # R0 timing note (this card, deliberate deviation inside D3's
+        # envelope): the decision words the kick threshold generically as
+        # age > 2x probe_interval, but with a 10 s probe tick the WORST
+        # phase alignment then demotes a blackholed LAN at drop+50 s —
+        # outside the same decision's row-R0 bound ("<== 40s, exactly one
+        # transition", release-defining). Factor 2 stays for WAN/relay
+        # (their ~30-50 s detection feeds the unchanged 3/270 s windows);
+        # the LAN rung kicks once its handshake misses ONE probe tick,
+        # putting worst-case LAN detection at drop+30 s (aligned+phase).
+        factor = 1.0 if tr.state == LAN_DIRECT else KICK_AGE_FACTOR
+        threshold = factor * self.probe_interval * backoff
+        if age is not None and age <= threshold:
+            return False
+        if tr.last_kick is not None and \
+                now - tr.last_kick < self.probe_interval * backoff:
+            return False   # <=1 kick per probe tick (mobile: per 3 x tick)
+        try:
+            resp = self.kicker(tr.ctx.get("name"), ip)
+        except Exception:
+            return False                     # kick is best-effort, never fatal
+        tr.last_kick = now
+        tr.kick_responded = bool(resp)       # daemon kicker: ping reply bool
+        tr.kick_last_reply = bool(resp)      # R10-DIAG: last kick outcome
+        # A ping reply is end-to-end proof the mesh leg delivered traffic;
+        # record it as carrying evidence so a later blackhole kick can
+        # condemn the rung even if no probe tick observed rx growth yet.
+        if tr.kick_responded:
+            tr.carrying = True
+        # This tick's freshness judgement tightens to the kick threshold:
+        # we JUST tried to force a handshake, so a rung that is still not
+        # freshly handshaked is DEAD for this probe — even if its age is
+        # below the rung's (much longer) max-age backstop. A live session
+        # shows age ~0 post-kick and passes; this is the rule that makes
+        # the ~2-3 tick mid-session detection real, and a kick can still
+        # never PROMOTE anything (AC4): it only ever denies health.
+        tr.kick_judge = threshold
+        return True
 
     def _probe(self, tr, handshakes, transfer, endpoints, now):
         out = []
@@ -714,28 +1122,75 @@ class PathManager:
         age = None if hs is None else self.wall() - hs
         xfer = transfer.get(pk)
         rx = xfer[0] if xfer else None
+        tx = xfer[1] if xfer else None
 
-        healthy = (hs is not None and age is not None
-                   and age <= self.handshake_max_age)
+        rx_grew = (rx is not None and tr.last_rx is not None
+                   and rx > tr.last_rx)
+        if rx_grew:
+            tr.carrying = True      # this rung's leg demonstrably delivered
+            tr.last_rx_growth = self.wall()   # R10-DIAG: transfer age
+        demote_after, max_age, _state_hold = self._th(tr.state)
+        _d2, _m2, aim_hold = self._th(tr.aim)   # promotion hold belongs to
+                                                # the rung being committed
+        healthy = (hs is not None and age is not None and age <= max_age)
+        # Health ledger (demotion) vs commitment evidence (promotion) are
+        # deliberately different predicates. latest-handshakes advances
+        # only at rekeys (~120 s kernel WG; pings/data NEVER complete a
+        # handshake — empirically verified in the netns lab), so an aged
+        # handshake must not condemn a leg that is demonstrably alive:
+        #   ALIVE = fresh handshake | (rx growth WITH a session) | ping
+        # reply. rx bytes are authenticated data: growth proves the leg
+        # only for a peer whose session exists (latest-handshakes set —
+        # session creation IS a handshake); rx growth with NO handshake at
+        # all is impossible kernel output and stays strictly judged.
+        # A blackholed path answers none of the three, so every demotion
+        # bound (R0) is unchanged. Promotion still requires the fresh
+        # handshake (healthy): rx without a completed handshake has never
+        # committed a rung (TestPromotionEvidenceInsufficient).
+        alive = healthy or (rx_grew and hs is not None)
+        # R10 kick judgement (synchronous, same tick): tick() kicked and
+        # re-read latest-handshakes BEFORE this probe. Post-kick liveness =
+        # fresh handshake OR rx growth OR kicker ping reply (real kernel WG
+        # does not re-handshake on pings — verified empirically). A rung
+        # that demonstrably carried traffic and now answers NONE of the
+        # three is a failed probe even below the rung's long max-age
+        # backstop; a never-carried rung stays on classic rules (a silent
+        # mesh peer is indistinguishable from a blackhole there).
+        if tr.kick_judge is not None:
+            aged = age is None or age > tr.kick_judge
+            if tr.kick_responded:
+                alive = True      # the mesh answered THIS tick: reachable
+            elif aged and tr.carrying and not rx_grew:
+                alive = False
+                healthy = False
+            tr.kick_responded = False
+            tr.kick_judge = None
         # R6.2c: an upward probe is confirmed only by traffic that
         # actually ARRIVED ON THE AIMED LEG. The kernel's endpoint for a
         # peer follows any authenticated packet (roaming), so a live lower
         # relay leg keeps latest-handshakes fresh and transfer climbing
-        # while a higher probe is in flight — handshake-freshness alone
-        # would false-confirm the rung over relay-forwarded packets. An
-        # unknown observed endpoint is evidence-free (old `wg` backends,
+        # while a higher probe is in flight — freshness/rx alone would
+        # false-confirm the rung over relay-forwarded packets. An unknown
+        # observed endpoint is evidence-free (old `wg` backends,
         # unit-test stubs): fall back to the classic rule.
-        if healthy and tr.aim != tr.state:
+        if alive and tr.aim != tr.state:
             _obs = endpoints.get(pk)
             _aim_ep = tr.endpoint()
             if _obs is not None and _aim_ep is not None and _obs != _aim_ep:
+                alive = False
                 healthy = False
         evidence = {"tier": tr.state, "assumed": tr.assumed,
                     "last_handshake_age": None if age is None else round(age, 1),
-                    "rx_bytes": rx, "endpoint": endpoints.get(pk),
+                    "rx_bytes": rx, "tx_bytes": tx,
+                    "endpoint": endpoints.get(pk),
                     "consecutive_failures": tr.fails}
+        tr.evidence_wall = self.wall()       # R10-DIAG: sample freshness
+        if tr.state == LAN_DIRECT or tr.aim == LAN_DIRECT:
+            evidence["sub_label"] = tr.sub_label(
+                tr.aim if tr.aim != tr.state else tr.state,
+                tr.endpoint())
 
-        if healthy:
+        if alive:
             tr.fails = 0
             tr.assumed = False     # evidence confirmed, not merely believed
             if tr.established_since is None:
@@ -758,27 +1213,54 @@ class PathManager:
         if tr.state == BLOCKED:
             # terminal until the aimed (lowest) rung is healthy again; a
             # completed handshake is strong evidence, so recovery is
-            # immediate. Silence while blocked: no rung<->blocked sawtooth.
-            if healthy:
+            # immediate (exit-BLOCKED hold 0 s, D3). Silence while
+            # blocked: no rung<->blocked sawtooth. The handshake must be
+            # NEWER than the BLOCKED entry: the dead rung's own stale
+            # latest-handshake still reads "below max age" for a while
+            # after the demote, and trusting it would resurrect the very
+            # path we just condemned (R0's exactly-one-transition).
+            if healthy and hs is not None and (
+                    tr.blocked_since is None or hs > tr.blocked_since):
                 frm = tr.state
                 tr.state = tr.aim
+                tr.blocked_reason = None
+                tr.blocked_since = None
                 out.append(self._emit(tr, frm, tr.state, "recover", evidence))
                 logger.info("path %s: %s -> %s (recovered: %s)",
                             tr.ctx.get("name"), frm, tr.state, evidence)
             return out
 
-        # demotion: DEMOTE_AFTER consecutive failed probes. An unconfirmed
-        # upward probe collapsing is NOT a state change: collapse back onto
-        # the settled rung, emit evidence-only ``retry_failed``, and double
-        # the cooldown — a forced path change stays one transition.
-        if tr.fails >= self.demote_after:
+        # demotion: DEMOTE_AFTER consecutive failed probes (2 on LAN_*).
+        # An unconfirmed upward probe collapsing is NOT a state change:
+        # collapse back onto the settled rung, emit evidence-only
+        # ``retry_failed``, and double the cooldown — a forced path change
+        # stays one transition.
+        if tr.fails >= demote_after:
             tr.fails = 0
             tr.promote_clock = None    # hold re-accumulates on the new aim
+            # R10 D1: a dead LAN CANDIDATE costs its probe slot, not the
+            # rung. Rotate to the next uncooled candidate before demoting
+            # off LAN (evidence-only event; the rung itself is unchanged).
+            if tr.aim == LAN_DIRECT and LAN_DIRECT in tr.ladder:
+                new_ep = self._rotate_lan(tr, now)
+                if new_ep is not None:
+                    tr.upward_since = None
+                    out.append(self._emit(tr, tr.state, tr.state,
+                                          "lan_rotation", evidence))
+                    logger.info("path %s: LAN candidate %s dead, rotating to "
+                                "%s (same rung, no transition)",
+                                tr.ctx.get("name"),
+                                evidence.get("endpoint"), new_ep)
+                    return out
             if tr.was_upward:
                 tr.was_upward = False
                 tr.cooldown = min(tr.cooldown * 2, self.cooldown_cap)
                 tr.aim = tr.state
-                tr.next_attempt = now + tr.cooldown
+                if tr.state == LAN_DIRECT:
+                    tr.lan_demotes.append(now)
+                    tr.next_attempt = now + self._lan_attempt_gap(tr, now)
+                else:
+                    tr.next_attempt = now + tr.cooldown
                 # D8b: the punch attempt collapsed — drop its aim override
                 # and let the NEXT promotion attempt re-spray fresh.
                 tr.punch_endpoint = None
@@ -789,18 +1271,29 @@ class PathManager:
             if worse:
                 frm = tr.state
                 tr.state = tr.aim = worse
-                tr.next_attempt = now + tr.cooldown
+                if frm == LAN_DIRECT:
+                    tr.lan_demotes.append(now)
+                    tr.lan_idx = 0     # next LAN attempt re-walks best-first
+                    tr.next_attempt = now + self._lan_attempt_gap(tr, now)
+                else:
+                    tr.next_attempt = now + tr.cooldown
                 tr.punch_endpoint = None
                 tr.spray_state = None
                 out.append(self._emit(tr, frm, worse, "demote", evidence))
                 logger.info("path %s: %s -> %s (%s)",
                             tr.ctx.get("name"), frm, worse, evidence)
             else:
-                # lowest rung dead: terminal BLOCKED, exactly once
+                # lowest rung dead: terminal BLOCKED, exactly once, with an
+                # honest reason (R10 D1 — never a silent fake-relay stop).
                 tr.aim = tr.ladder[-1] if tr.ladder else BLOCKED
                 frm = tr.state
                 tr.state = BLOCKED
-                tr.next_attempt = now + tr.cooldown
+                tr.blocked_reason = "all_rungs_dead"
+                if frm == LAN_DIRECT:
+                    tr.lan_demotes.append(now)
+                    tr.next_attempt = now + self._lan_attempt_gap(tr, now)
+                else:
+                    tr.next_attempt = now + tr.cooldown
                 tr.punch_endpoint = None
                 tr.spray_state = None
                 out.append(self._emit(tr, frm, BLOCKED, "exhausted", evidence))
@@ -809,8 +1302,9 @@ class PathManager:
             return out
 
         # an upward probe is in flight (aim is one rung above state): commit
-        # only with a confirmed handshake + PROMOTE_HOLD of increasing
-        # transfer measured on the *aimed* endpoint
+        # with a confirmed handshake on the aimed endpoint; the transfer
+        # hold applies per rung (LAN aims commit at hold 0 s = completed
+        # handshake + 1 healthy probe; WAN/relay keep PROMOTE_HOLD).
         if tr.aim != tr.state:
             # D8b1: the evidence must belong to the AIMED endpoint. While a
             # WAN aim is dead, the settled relay path can keep answering
@@ -833,7 +1327,10 @@ class PathManager:
                     tr.was_upward = False
                     tr.cooldown = min(tr.cooldown * 2, self.cooldown_cap)
                     tr.aim = tr.state
-                    tr.next_attempt = now + tr.cooldown
+                    if tr.state == LAN_DIRECT:
+                        tr.next_attempt = now + self._lan_attempt_gap(tr, now)
+                    else:
+                        tr.next_attempt = now + tr.cooldown
                     tr.punch_endpoint = None
                     tr.spray_state = None
                     tr.upward_since = None
@@ -843,16 +1340,18 @@ class PathManager:
                                 tr.ctx.get("name"), aim_ep, tr.state)
                 return out
             tr.upward_since = None
-            if healthy and tr.promote_clock is not None and \
-                    now - tr.promote_clock >= self.promote_hold:
+            hold_ok = (aim_hold <= 0.0
+                       or (tr.promote_clock is not None
+                           and now - tr.promote_clock >= aim_hold))
+            if healthy and hold_ok:
                 frm = tr.state
                 tr.state = tr.aim
                 tr.was_upward = False
                 tr.cooldown = self.cooldown0
                 out.append(self._emit(tr, frm, tr.state, "promote", evidence))
-                logger.info("path %s: %s -> %s after %ds increasing transfer (%s)",
+                logger.info("path %s: %s -> %s after %ds on-endpoint evidence (%s)",
                             tr.ctx.get("name"), frm, tr.state,
-                            int(now - tr.promote_clock), evidence)
+                            int(now - (tr.promote_clock or now)), evidence)
                 tr.promote_clock = None
             return out
 
@@ -860,19 +1359,26 @@ class PathManager:
         # 3-probe window and never before the cooldown has elapsed
         if healthy:
             above = _rung_above(tr.ladder, tr.state)
+            mobile_idle = (self.idle_backoff > 1.0
+                           and tr.promote_clock is None
+                           and tr.established_since is not None)
             if above and (tr.next_attempt is None or now >= tr.next_attempt):
                 tr.aim = above
                 tr.was_upward = True
                 tr.promote_clock = None    # hold accumulates only on new aim
-                tr.next_attempt = now + 3 * self.probe_interval
+                tr.next_attempt = now + 3 * self.probe_interval * (
+                    self.idle_backoff if mobile_idle else 1.0)
                 # D8b: the DIRECT_WAN attempt is exactly where a single
                 # aimed hole-punch misses under a varying mapping — mark it
                 # spray-due. The sender (client_punch.SprayRunner) claims
                 # the request, bounds its own budget, and reports back
                 # through punch_hit()/spray_finished(); the ladder only ever
-                # promotes on WireGuard handshake evidence.
+                # promotes on WireGuard handshake evidence. R10: a mobile
+                # profile never sprays while the pair is IDLE (battery) —
+                # bring-up (not yet established) still sprays.
                 if above == DIRECT_WAN and self.spray and \
-                        tr.ctx.get("observed_candidates"):
+                        tr.ctx.get("observed_candidates") and \
+                        (self.idle_spray or not mobile_idle):
                     tr.spray_state = "due"
                 logger.info("path %s: promotion attempt %s -> %s "
                             "(cooldown %ds)", tr.ctx.get("name"), tr.state,
@@ -1015,6 +1521,10 @@ class PathManager:
                 "state": tr.state,
                 "aim": tr.aim,
                 "aim_endpoint": tr.endpoint(),
+                "sub_label": tr.sub_label(tr.state, tr.endpoint())
+                             if tr.state == tr.aim else
+                             tr.sub_label(tr.aim, tr.endpoint()),
+                "blocked_reason": tr.blocked_reason,
                 "ladder": list(tr.ladder),
                 "relayed": tr.state in RELAY_TIERS,
                 "exit0": exit0_plan_for_tier(tr.state),
@@ -1022,6 +1532,22 @@ class PathManager:
                 "cooldown": tr.cooldown,
                 "evidence": dict(tr.last_evidence),
                 "last_transition": tr.last_transition,
+                "transitions": list(tr.recent),
+                "reason": _peer_why(tr),
+                "handshake_age_s": tr.last_evidence.get(
+                    "last_handshake_age"),
+                "rx_bytes": tr.last_evidence.get("rx_bytes"),
+                "tx_bytes": tr.last_evidence.get("tx_bytes"),
+                "transfer_age_s": (
+                    None if tr.last_rx_growth is None else
+                    round(max(0.0, self.wall() - tr.last_rx_growth), 1)),
+                "evidence_age_s": (
+                    None if tr.evidence_wall is None else
+                    round(max(0.0, self.wall() - tr.evidence_wall), 1)),
+                "kick": (None if tr.last_kick is None else {
+                    "last_kick_age_s": round(
+                        max(0.0, self.clock() - tr.last_kick), 1),
+                    "last_reply": tr.kick_last_reply}),
                 "netcheck": None,   # S4c fills (mapping_varies_by_dest, ...)
                 "spray": (None if self.spray is None else
                           {"state": tr.spray_state,
@@ -1042,7 +1568,7 @@ class PathManager:
         for key, tr in self._tracks.items():
             if tr.state in RELAY_TIERS:
                 out[key] = "relay"
-            elif tr.state in (LAN_DIRECT, OBSERVED_DIRECT):
+            elif tr.state in (LAN_DIRECT, OBSERVED_DIRECT, PUBLIC_DIRECT):
                 ep = tr.endpoint() or ""
                 host = ep.rsplit(":", 1)[0].strip("[]") if ep else ""
                 if host.count(":") >= 2:
@@ -1050,6 +1576,44 @@ class PathManager:
                 else:
                     out[key] = "direct_ipv4"
         return out
+
+    # ------------------------------------------------------------ R10 hooks
+    def sync_aims(self, apply_fn):
+        """Push each peer's CURRENT aim straight to the interface (fast
+        re-aim between netmap syncs — the transition must not wait for the
+        next peer fetch to reach wg0).
+
+        Calls ``apply_fn(pubkey, endpoint)`` only for peers whose
+        (rung, endpoint) changed since the previous call. BLOCKED peers
+        and endpoint-less aims are skipped (the kernel keeps the last
+        endpoint; the next full conf sync is authoritative and will drop
+        or re-aim the peer). Failures are the caller's problem — the
+        daemon logs and carries on; the ladder never blocks on an apply.
+        """
+        for tr in list(self._tracks.values()):
+            ep = tr.endpoint()
+            sig = (tr.aim, ep)
+            if tr._aim_sig == sig:
+                continue
+            tr._aim_sig = sig
+            if ep and tr.state != BLOCKED and tr.ctx.get("pubkey"):
+                apply_fn(tr.ctx["pubkey"], ep)
+
+    def link_change(self):
+        """Roaming / interface-change hook (R10 D3, audit M4).
+
+        New network = new evidence: per-peer attempt cooldowns are
+        exempted (next_attempt reset), the immediate re-probe is re-armed
+        (the next ``tick`` is not held back by the interval gate), and the
+        stale handshake age means the next tick also KICKS every settled
+        direct rung. Honest by construction: this re-probes; it promotes
+        nothing — a commit still requires a completed handshake.
+        """
+        now = self.clock()
+        for tr in self._tracks.values():
+            tr.next_attempt = now
+            tr.last_kick = None
+        self._last_tick = None
 
     def take_transitions(self):
         """Drain the event log, keeping only real state changes (report_path
@@ -1070,9 +1634,41 @@ class PathManager:
             "ts": self.wall(),
         }
         tr.transitions.append(t)
+        if frm != to:
+            # R10-DIAG: the local ring keeps compact entries only (no
+            # evidence blob) and is capped per peer.
+            tr.recent.append({"kind": kind, "from": frm, "to": to,
+                              "ts": t["ts"]})
+            del tr.recent[:-tr.recent_cap]
+        # Any emitted transition re-proves the leg: the new aim/candidate
+        # must grow rx on ITS OWN before the kick judgement tightens again.
+        tr.carrying = False
+        tr.kick_responded = False
+        if to == BLOCKED:
+            tr.blocked_since = t["ts"]
+        elif frm == BLOCKED:
+            tr.blocked_since = None
         tr.last_transition = {"kind": kind, "from": frm, "to": to,
                               "ts": t["ts"]}
         return t
+
+
+def _peer_why(tr):
+    """One-line "why is this pair here" for the current rung (diag).
+
+    Derived ONLY from ladder bookkeeping (transition ring, assumed flag,
+    blocked_reason) — it never invents a cause the state machine did not
+    record.
+    """
+    if tr.state == BLOCKED:
+        return "blocked: %s" % (tr.blocked_reason or "no_path")
+    if tr.recent:
+        lt = tr.recent[-1]
+        return "%s->%s via %s" % (lt["from"], lt["to"], lt["kind"])
+    if tr.assumed:
+        return ("born on %s (assumed; awaiting first handshake evidence)"
+                % tr.state)
+    return "settled on %s (confirmed handshake)" % tr.state
 
 
 # ---------------------------------------------------------------------------
@@ -1089,15 +1685,23 @@ def render_ladder(snapshot, thresholds=None):
     th = dict(HYSTERESIS)
     th.update(thresholds or {})
     lines = [
-        "connection ladder (tier per peer; bring-up starts at RELAY_TLS):",
-        "  thresholds: probe=%.0fs demote_after=%d promote_hold=%.0fs "
-        "cooldown=%.0fs cap=%.0fs handshake_max_age=%.0fs demote_window=%.0fs"
+        "connection ladder (tier per peer; bring-up is LOCAL-FIRST, R10):",
+        "  thresholds (WAN/relay): probe=%.0fs demote_after=%d "
+        "promote_hold=%.0fs cooldown=%.0fs cap=%.0fs handshake_max_age=%.0fs "
+        "demote_window=%.0fs"
         % (th["probe_interval"], th["demote_after"], th["promote_hold"],
            th["cooldown"], th["cooldown_cap"], th["handshake_max_age"],
            th["demote_window"]),
+        "  thresholds (LAN): demote_after=%d handshake_max_age=%.0fs "
+        "promote_hold=%.0fs cooldown_floor=%.0fs kick_age=%dx probe"
+        % (th.get("lan_demote_after", 2),
+           th.get("lan_handshake_max_age", 90.0),
+           th.get("lan_promote_hold", 0.0),
+           th.get("lan_cooldown_floor", 120.0),
+           th.get("kick_age_factor", 2)),
     ]
     if not snapshot:
-        lines.append("  no peers (nat_traversal off or no peers yet)")
+        lines.append("  no peers (path engine off or no peers yet)")
         return "\n".join(lines)
     for name in sorted(snapshot):
         p = snapshot[name]
@@ -1105,11 +1709,16 @@ def render_ladder(snapshot, thresholds=None):
         lt = p.get("last_transition")
         tier = p.get("state")
         relayed = p.get("relayed", tier in RELAY_TIERS)
-        lines.append("  %s: tier=%s aim=%s@%s fails=%d cooldown=%.0fs%s"
-                     % (name, tier, p.get("aim"),
+        sub = p.get("sub_label") or ev.get("sub_label")
+        lines.append("  %s: tier=%s%s aim=%s@%s fails=%d cooldown=%.0fs%s"
+                     % (name, tier,
+                        ("/" + sub) if sub else "",
+                        p.get("aim"),
                         p.get("aim_endpoint"), p.get("fails", 0),
                         float(p.get("cooldown", COOLDOWN)),
                         " [relayed]" if relayed else ""))
+        if tier == BLOCKED and p.get("blocked_reason"):
+            lines.append("    blocked_reason=%s" % p["blocked_reason"])
         lines.append("    ladder=%s" % ">".join(p.get("ladder") or [BLOCKED]))
         lines.append("    evidence: last_handshake_age=%s rx_bytes=%s "
                      "endpoint=%s consecutive_failures=%s assumed=%s"
@@ -1124,6 +1733,20 @@ def render_ladder(snapshot, thresholds=None):
             lines.append("    last_transition: %s %s->%s @%s"
                          % (lt.get("kind"), lt.get("from"), lt.get("to"),
                             lt.get("ts")))
+        why = p.get("reason")
+        if why:
+            lines.append("    why: %s" % why)
+        for h in (p.get("transitions") or [])[-3:]:
+            lines.append("    history: %s %s->%s @%s"
+                         % (h.get("kind"), h.get("from"), h.get("to"),
+                            h.get("ts")))
+        kick = p.get("kick")
+        if kick:
+            lines.append("    kick: last=%.0fs ago reply=%s"
+                         % (float(kick.get("last_kick_age_s") or 0.0),
+                            kick.get("last_reply")))
+    lines.append("  note: RELAY_TLS is reserved-empty — %s"
+                 % RUNG_NOTES[RELAY_TLS])
     return "\n".join(lines)
 
 
@@ -1171,17 +1794,37 @@ def _ns_argv(ns, argv):
     return ["ip", "netns", "exec", ns] + [str(a) for a in argv]
 
 
-def _ns_run(ns, argv):
-    p = subprocess.run(_ns_argv(ns, argv), capture_output=True, text=True)
+#: R10-AUDIT-CODE Q1/Q2 (t_0e29f46d): every lab subprocess probe is bounded.
+#: The py-spy wedge was exactly this call blocked forever inside
+#: `ip netns exec`, holding the pair thread so wait_state's own deadline
+#: never got a poll back. Values are generous for healthy commands
+#: (ping -W 1, arping, cat) and finite for broken ones.
+_NS_RUN_TIMEOUT = 30.0
+_QAH_LIST_TIMEOUT = 10.0
+
+
+def _ns_run(ns, argv, timeout=_NS_RUN_TIMEOUT):
+    """Bounded netns exec (R11-Q1 + R11-Q2). A wedged in-namespace command
+    returns (124, msg) instead of holding the caller's thread forever — the
+    exact wedge the R10 audit reproduced under py-spy (transport ping stuck
+    in an unbounded ``subprocess.run``, wait_state never released). Routes
+    through the shared tool facade so the R11-Q1 policy gate sees it."""
+    try:
+        p = shared.run_tool(_ns_argv(ns, argv), timeout=timeout,
+                            capture_output=True, text=True)
+    except shared.ToolTimeout as e:
+        logger.warning("netns exec timed out in %s: %s", ns, e)
+        return 124, str(e)
     return p.returncode, p.stdout + p.stderr
 
 
 def _qah_lab_ready():
     """True when the QA-H F1 testbed is currently built (fixture active)."""
     try:
-        p = subprocess.run(["ip", "netns", "list"],
-                           capture_output=True, text=True)
-    except OSError:
+        p = shared.run_tool(["ip", "netns", "list"],
+                            timeout=_QAH_LIST_TIMEOUT,
+                            capture_output=True, text=True)
+    except (OSError, shared.ToolTimeout):
         return False
     return _QAH[0] in p.stdout
 
@@ -1288,11 +1931,13 @@ class _LabTransport:
         self.pub = {}
         priv = {}
         for side in ("client", "srv"):
-            p = subprocess.run(["wg", "genkey"], capture_output=True,
-                               text=True, check=True)
+            p = shared.run_tool(["wg", "genkey"],
+                                timeout=shared.TOOL_TIMEOUT_QUICK,
+                                capture_output=True, text=True, check=True)
             priv[side] = p.stdout.strip()
-            p = subprocess.run(["wg", "pubkey"], input=priv[side].encode(),
-                               capture_output=True, check=True)
+            p = shared.run_tool(["wg", "pubkey"], input=priv[side].encode(),
+                                timeout=shared.TOOL_TIMEOUT_QUICK,
+                                capture_output=True, check=True)
             self.pub[side] = p.stdout.decode().strip()
         for side, mesh in (("client", _QAH_MESH[0]), ("srv", _QAH_MESH[1])):
             ns = _QAH[0] if side == "client" else _QAH[2]
@@ -1332,6 +1977,12 @@ class _LabTransport:
         # kill wrapper and payload together. sys.executable (not the host
         # /usr/bin/env python3) so the payload starts warm and identical to
         # the L2 harnesses.
+        # subprocess-timeout-policy ALLOWLIST: this is NOT a one-shot tool
+        # call — it is the lab splice relay, long-lived BY DESIGN for the
+        # whole lab lifetime, with explicit teardown (terminate/kill in
+        # close(), killpg sweep by _SPLICE_MARKER in conftest). run_tool()
+        # (subprocess.run) cannot host a surviving child, so it stays a
+        # Popen; see tests/test_subprocess_timeout_policy.py ALLOWLIST.
         self.relay = subprocess.Popen(
             _ns_argv(_QAH[1], [sys.executable, "-c", self._SPLICE]),
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -1348,10 +1999,13 @@ class _LabTransport:
         demote window, so a fresh pair 'exhausts' to BLOCKED before the
         relay tier physically exists (the NAT-04 event trace)."""
         deadline = time.monotonic() + timeout
+        proc = self.relay
+        if proc is None:  # R11-Q5: total narrowing for the loop below
+            raise RuntimeError("lab splice not started")
         while time.monotonic() < deadline:
-            if self.relay.poll() is not None:
+            if proc.poll() is not None:
                 raise RuntimeError("lab splice exited at startup (rc=%s)"
-                                   % self.relay.returncode)
+                                   % proc.returncode)
             rc, out = _ns_run(_QAH[1], ["ss", "-uln"])
             if rc == 0 and ":51821" in out:
                 return

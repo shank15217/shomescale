@@ -1471,10 +1471,10 @@ def _verify_client_url(url):
     def verify(peer_id, source_ip):
         body = json.dumps({"node_public": peer_id, "source": source_ip,
                            "source_ip": source_ip}).encode()
-        req = urllib.request.Request(url, data=body,
+        req = urllib.request.Request(url, data=body,  # noqa: S310 reason="verify URL from deployment config; fail closed (admits nobody) on error"
                                      headers={"Content-Type": "application/json"})
         try:
-            with urllib.request.urlopen(req, timeout=5) as resp:
+            with urllib.request.urlopen(req, timeout=5) as resp:  # noqa: S310 reason="verify URL from deployment config; timeout 5s; fail closed on any error"
                 data = json.loads(resp.read() or b"{}")
         except Exception:
             return False  # fail closed: an unreachable control plane admits nobody

@@ -62,11 +62,15 @@ from client_path import (BLOCKED, RELAY_TLS, LAN_DIRECT, OBSERVED_DIRECT,
                          PEER_RELAY, RELAY_UDP, PathManager, _kill_proc_group,
                          _SPLICE_MARKER)
 
-pytestmark = pytest.mark.skipif(
+pytestmark = [
+    pytest.mark.netns,
+    pytest.mark.skipif(
     not (os.geteuid() == 0
          and os.environ.get("SHOMESCALE_NETNS_TESTS") == "1"
          and shutil.which("ip") and shutil.which("nft") and shutil.which("wg")),
-    reason="needs root + ip/nft/wg + SHOMESCALE_NETNS_TESTS=1")
+    reason="needs root + ip/nft/wg + SHOMESCALE_NETNS_TESTS=1"
+    )
+]
 
 REPO = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 A, B, R = "s62_a", "s62_b", "s62_r"
@@ -102,30 +106,38 @@ SPLICE = (
      UNDERLAY[B], UNDERLAY[B], WG_PORT,
      UNDERLAY[A], UNDERLAY[B], UNDERLAY[B], UNDERLAY[A])
 
-# s62_r: the relay + control-plane pair from shomescale_relayb_cp, plus
-# the lab control-connection broker. The broker enforces the three-way
-# lab identity (source IP -> registered pubkey -> per-node token) and
-# then serves RelayBControlPlane.challenge() — the server.py RPC body —
-# verbatim. Provisioning (the get_peers projection stand-in): mark both
-# nodes capable and allocate the pair's vni, published to a file the
-# harness reads as "the directory".
+# s62_r: the relay + control-plane pair via the PACKAGED startup path
+# (R10-IMPL-RELAY R11 row: server.start_relay_b — the same helper
+# shomescaled runs under --relay-b — NOT the bare colocated() test
+# shortcut), plus the lab control-connection broker. The broker enforces
+# the three-way lab identity (source IP -> registered pubkey -> per-node
+# token) and then serves RelayBControlPlane.challenge() — the server.py
+# RPC body — verbatim through the globally-installed control plane.
+# Provisioning (the get_peers projection stand-in): mark both nodes
+# capable and allocate the pair's vni, published to a file the harness
+# reads as "the directory" (the advertise field it publishes is exactly
+# what a real netmap would carry as relay_b.endpoint).
 CONTROL = """
 import json, socket, sys, threading, time
 sys.path.insert(0, sys.argv[1])
-import shomescale_relayb_cp as cpmod
+import server
 cfg = json.load(open(sys.argv[2]))
-relay, cp = cpmod.colocated(host="0.0.0.0", port=cfg["relay_port"])
-relay.start()
+relay, cp = server.start_relay_b(
+    "0.0.0.0", cfg["relay_port"],
+    advertise="%s:%d" % (cfg["relay_ip"], cfg["relay_port"]))
+assert server.get_relayb_control_plane() is cp, "global CP not installed"
+advertise = server._RELAY_B_ADVERTISE
 by_ip = {}
 for n in cfg["nodes"]:
     cp.mark_capable(n["pub"])
     by_ip[n["ip"]] = (n["pub"], n["token"])
 vni = cp.ensure_allocation(cfg["nodes"][0]["pub"], cfg["nodes"][1]["pub"])
-json.dump({"vni": vni, "relay": [relay.host, relay.port]},
+json.dump({"vni": vni, "relay": [relay.host, relay.port],
+           "advertise": advertise},
           open(sys.argv[3], "w"))
 acc = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
 acc.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-acc.bind(("0.0.0.0", %d))
+acc.bind(("0.0.0.0", __BROKER_PORT__))
 acc.listen(8)
 print("READY", file=sys.stderr, flush=True)
 def serve(c, addr):
@@ -149,7 +161,7 @@ def serve(c, addr):
 while True:
     c, addr = acc.accept()
     threading.Thread(target=serve, args=(c, addr), daemon=True).start()
-""" % BROKER_PORT
+""".replace("__BROKER_PORT__", str(BROKER_PORT))
 
 # node-side runner inside the netns: real ShimB + the lab control
 # connection. Always writes its outcome file, even on refusal — the
@@ -452,6 +464,7 @@ def topo():
         # relay + control plane + broker in s62_r
         t.tokens = {A: "tok-a-%d" % os.getpid(), B: "tok-b-%d" % os.getpid()}
         cfg = {"relay_port": RELAYB_PORT,
+               "relay_ip": UNDERLAY[R],
                "nodes": [{"ip": UNDERLAY[A], "pub": t.pub[A],
                           "token": t.tokens[A]},
                          {"ip": UNDERLAY[B], "pub": t.pub[B],

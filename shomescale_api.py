@@ -49,7 +49,10 @@ import urllib.request
 from urllib.parse import parse_qs, urlsplit
 from typing import Callable, Dict, List, Optional, Tuple
 
+import shared
+
 import shomescale_audit
+from shared import atomic_write_json
 from shomescale_identity import (SERVER_IDENTITY_FILE, ServerSigningKey,
                                  canonical_bytes)
 from shomescale_policy import (PolicyRejected, compile_policy,
@@ -65,8 +68,8 @@ WEBHOOKS_FILE = "webhooks.json"
 DNSDOC_FILE = "dns.json"
 
 API_KEY_PREFIX = "ssk_"
-API_TOKEN_PREFIX = "sat1."
-TOKEN_SIGNATURE_TYPE = "apitoken"
+API_TOKEN_PREFIX = "sat1."  # noqa: S105 reason="public token format prefix, not a secret value"
+TOKEN_SIGNATURE_TYPE = "apitoken"  # noqa: S105 reason="algorithm identifier in the token format, not a secret value"
 OAUTH_TOKEN_TTL = 3600          # 1 h (card-fixed)
 API_KEY_MIN_DAYS, API_KEY_MAX_DAYS = 1, 90
 
@@ -168,19 +171,12 @@ class _JsonStore:
                 logger.exception("credential store unreadable: %s", self.path)
 
     def _save_unlocked(self):
-        tmp = self.path + ".tmp"
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                json.dump(self.data, f, indent=2, sort_keys=True)
-            os.replace(tmp, self.path)
-            os.chmod(self.path, 0o600)
-        except OSError:
-            try:
-                os.unlink(tmp)
-            except OSError:
-                pass
-            raise
+        # R11-Q4: single shared atomic writer. This used to be the worst of
+        # the four implementations (O_TRUNC on a predictable ".tmp", no
+        # fsync at all, chmod AFTER the rename) on the one file where an
+        # empty result is worst: admin credentials.
+        atomic_write_json(self.path, self.data, mode=0o600, fsync_dir=True,
+                          indent=2, sort_keys=True)
 
     def _find_unlocked(self, item_id: str) -> Optional[dict]:
         for it in self.data["items"]:
@@ -605,7 +601,7 @@ class WebhookDispatcher:
                 TIMESTAMP_HEADER: ts,
             })
         try:
-            with urllib.request.urlopen(req, timeout=5) as resp:
+            with urllib.request.urlopen(req, timeout=5) as resp:  # noqa: S310 reason="webhook URL from operator config; timeout 5s; fail closed on any error"
                 return 200 <= resp.status < 300
         except Exception:
             return False
@@ -866,7 +862,11 @@ class ApiContext:
         self.version = API_VERSION
 
 
-API_VERSION = "0.6.0-dev"
+# R10-V1 (audit t_1122cfc9 §4): the wire API version TRACKS the release
+# version — one source of truth (shared.VERSION), enforced by
+# tests/test_release_versioning.py. A future deliberate fork must replace
+# BOTH this line and that test with a documented compatibility matrix.
+API_VERSION = shared.VERSION
 
 
 def authenticate(req: Request, ctx: ApiContext) -> dict:
@@ -1752,14 +1752,10 @@ class PolicyVersions:
             return []
 
     def _save_unlocked(self):
-        tmp = self.index_path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(self._index, f, indent=2)
-        os.replace(tmp, self.index_path)
-        try:
-            os.chmod(self.index_path, 0o600)
-        except OSError:
-            pass
+        # R11-Q4: single shared atomic writer (was plain open("w") on a
+        # predictable ".tmp", no fsync, chmod after rename).
+        atomic_write_json(self.index_path, self._index, mode=0o600,
+                          fsync_dir=True, indent=2)
 
     def snapshot_bytes(self, data: bytes, principal: dict,
                        cause: str) -> dict:
@@ -2081,8 +2077,10 @@ def handle_api_connection(conn: socket.socket, ctx: ApiContext,
         try:
             send_response(conn, 500, {"error": "internal_error",
                                       "msg": "unhandled API failure"})
-        except Exception:
-            pass
+        except Exception:  # noqa: S110 reason="best-effort 500; original handler failure already logged via logger.exception"
+            # R11-Q6: the client otherwise just sees a dropped
+            # connection — make the lost response correlatable in logs.
+            logger.debug("could not send API 500 to %s", addr)
     finally:
         try:
             conn.close()

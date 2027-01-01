@@ -64,6 +64,145 @@ def get_relayb_control_plane():
     return _RELAYB_CP
 
 
+# ---------------------------------------------------------------------------
+# R10 (v1.1.0) — relay-B advertised endpoint: netmap pass-through (pure data)
+# ---------------------------------------------------------------------------
+# The co-located relay's dial address (``--relay-b-advertise`` is wired by
+# R10-IMPL-RELAY via this setter; bind != advertise is the operator's
+# call, e.g. public FQDN behind NAT). This card lands the SCHEMA: the
+# get_peers response carries the value verbatim under ``relay_b`` so the
+# RELAY card's client consumes it from the netmap instead of hand-edited
+# config.json, and a cached last-known-good survives directory outages.
+# None = not advertised => field absent (older/relay-less deployments keep
+# byte-identical payloads). No ACL meaning: reachability hint only, the
+# relay itself still gates every allocation through grant_lookup.
+_RELAY_B_ADVERTISE = None
+
+
+def set_relay_b_advertise(endpoint):
+    """Install the operator-configured relay-B dial address (or None)."""
+    global _RELAY_B_ADVERTISE
+    if endpoint is not None:
+        ep = str(endpoint).strip()
+        # Netmap-borne string: refuse whitespace/control characters
+        # (wg-quick injection class) and absurd lengths; host:port shape
+        # validation is the client's problem (FQDNs are legitimate).
+        if not ep or len(ep) > 253 or any(c.isspace() or c < "\x20"
+                                          for c in ep):
+            raise ValueError("relay_b advertise endpoint must be a "
+                             "whitespace-free host:port string")
+        endpoint = ep
+    _RELAY_B_ADVERTISE = endpoint
+    logger.info("relay-B advertised endpoint: %s",
+                endpoint or "(not advertised)")
+
+
+# ---------------------------------------------------------------------------
+# R10-IMPL-RELAY — co-located relay-B startup (the packaged wiring path)
+# ---------------------------------------------------------------------------
+# Decision t_3c1ed27c D4: v1.1.0 ships the Option-B relay CO-LOCATED in
+# shomescaled only. The standalone ``shomescale_relayb`` CLI builds a
+# RelayBServer with no grant_lookup and can NEVER be granted
+# (_on_bind -> ERR_NO_GRANT); it stays a dev tool, unsupported in v1.1.0.
+# This helper is the single production path: colocated pair -> control
+# plane installed globally -> relay socket live -> advertise installed ->
+# GC reaper. Tests (R11 rows) drive this same function, not the bare
+# colocated() shortcut.
+
+_RELAY_B_GC_INTERVAL = 3600.0   # hourly reconciliation pass (D4 GC)
+_WILDCARD_HOSTS = ("", "0.0.0.0", "::")
+
+
+def start_relay_b(bind_host: str, port: int,
+                  state_path=None, advertise=None,
+                  gc_interval: float = _RELAY_B_GC_INTERVAL):
+    """Build + start the co-located option-B relay and its control plane.
+
+    Returns ``(relay, cp)``. Raises ValueError when ``advertise`` is
+    missing for a wildcard bind (clients could not learn a dialable
+    address — fail LOUD at startup, exactly like ``--pg`` without
+    ``--dsn``) or when it is not a whitespace-free host:port string
+    (``set_relay_b_advertise`` is the single validation point).
+    """
+    if advertise is None and bind_host in _WILDCARD_HOSTS:
+        raise ValueError(
+            "--relay-b with a wildcard bind needs --relay-b-advertise "
+            "host:port (the client-facing dial address; e.g. the public "
+            "FQDN of this host on the relay port)")
+    if advertise is not None:
+        # Validate (and install) BEFORE binding: a malformed advertise
+        # must never leave a half-started tier behind.
+        set_relay_b_advertise(advertise)
+    relay, cp = relayb_cp.colocated(
+        state_path=state_path, host=bind_host, port=port,
+        cp_state_path=(state_path + ".cp" if state_path else None))
+    try:
+        relay.start()      # fail loud on EADDRINUSE, before any globals
+    except OSError:
+        set_relay_b_advertise(None)
+        raise
+    set_relayb_control_plane(cp)
+    if advertise is None:
+        set_relay_b_advertise("%s:%d" % (bind_host, relay.port))
+    logger.warning("RELAY_UDP tier ENABLED: option-B relay on %s:%d "
+                   "(advertise %s, state %s). Firewall: this UDP port must "
+                   "be inbound-open on this host. Standalone relayb CLI is "
+                   "unsupported in v1.1.0.",
+                   bind_host, relay.port, _RELAY_B_ADVERTISE,
+                   state_path or "(none: grants do not survive restart)")
+    return relay, cp
+
+
+def relay_b_active_peers(store):
+    """Hex node pubkeys the directory still considers live, for the GC
+    prune; None when the enumeration is not trustworthy (pass skipped —
+    a store error must never mass-revoke grants).
+
+    all_peers=True is the trusted admin enumeration (skips ACL/self
+    viewer filtering, not the lease/expiry rules); entries that still
+    carry a revoked/expired marker are excluded defensively even though
+    the instant paths (revoke dispatch) already dropped their grants.
+    """
+    if store is None:
+        return None
+    try:
+        peers = store.get_peers(all_peers=True)
+    except Exception as e:
+        logger.warning("relay-B GC pass skipped (store enumeration "
+                       "failed): %s", e)
+        return None
+    active = set()
+    for p in peers or []:
+        if p.get("revoked") or p.get("expired"):
+            continue
+        hx = _pub_b64_to_hex(p.get("pubkey") or "")
+        if hx:
+            active.add(hx)
+    return active
+
+
+def run_relay_b_gc(cp, store_getter,
+                   interval: float = _RELAY_B_GC_INTERVAL) -> None:
+    """Reaper body: hourly prune of allocations/marks for departed nodes.
+
+    ``store_getter()`` is re-evaluated per pass (HA promotes the store
+    later than startup on a replica). Skips (never prunes) on any
+    enumeration problem — fail-safe per RelayBControlPlane.prune().
+    """
+    while True:
+        time.sleep(interval)
+        try:
+            active = relay_b_active_peers(store_getter())
+            if active is None:
+                continue
+            dropped = cp.prune(active)
+            if dropped:
+                logger.info("relay-B GC pruned %d stale allocation(s)",
+                            dropped)
+        except Exception:
+            logger.exception("relay-B GC pass failed (will retry)")
+
+
 def _pub_b64_to_hex(value):
     """Directory pubkeys are base64; the relay wire works in hex."""
     try:
@@ -111,7 +250,7 @@ CONFIG = "config"
 READ = "read"
 TELEMETRY = "telemetry"
 
-ROUTE_TABLE = {
+ROUTE_TABLE: "dict[str, dict]" = {  # R11-Q5: heterogeneous literal inferred as object values
     # bootstrap (enrollment token gate; the new device has no identity yet)
     "register": {"class": CONFIG, "audit": "device_enrolled",
                  "actor": "bootstrap"},
@@ -1038,7 +1177,7 @@ def handle_client(conn, addr, api_or_store, admins=None, limiter=None,
                 # files and drives a client-side rotate to re-auth.
                 resp["key_expired"] = True
             send_json(conn, resp)
-        except Exception:
+        except Exception:  # noqa: S110 reason="best-effort reply to a peer that may already be gone"
             pass
     except PoolExhaustedError as e:
         # Explicit pool-exhaustion contract (T10), not a generic error.
@@ -1046,7 +1185,7 @@ def handle_client(conn, addr, api_or_store, admins=None, limiter=None,
         try:
             send_json(conn, {"status": "error", "code": 409,
                              "reason": "pool_exhausted", "msg": str(e)})
-        except Exception:
+        except Exception:  # noqa: S110 reason="best-effort 409 reply; original PoolExhaustedError already logged"
             pass
     except StoreUnavailable as e:
         logger.error("Store unavailable handling %s from %s: %s",
@@ -1055,13 +1194,13 @@ def handle_client(conn, addr, api_or_store, admins=None, limiter=None,
         try:
             send_json(conn, {"status": "error", "code": 503,
                              "msg": "store_unavailable"})
-        except Exception:
+        except Exception:  # noqa: S110 reason="best-effort 503 reply; original StoreUnavailable already logged"
             pass
     except KeyError as e:
         logger.warning("Missing key in request from %s: %s", addr, e)
         try:
             send_json(conn, {"status": "error", "msg": f"Missing field: {e}"})
-        except Exception:
+        except Exception:  # noqa: S110 reason="best-effort 400 reply; original KeyError already logged"
             pass
     except ReadTimeoutError as e:
         # Stalled mid-protocol peer (slowloris-style): reclaim quietly.
@@ -1075,8 +1214,10 @@ def handle_client(conn, addr, api_or_store, admins=None, limiter=None,
             # Error contract §5.3: do not leak internal exception text.
             send_json(conn, {"status": "error", "code": 500,
                              "msg": "internal_error"})
-        except Exception:
-            pass
+        except Exception:  # noqa: S110 reason="best-effort 500; original failure logged via logger.exception above"
+            # R11-Q6: annotate the lost error response (R11 audit: silent
+            # 500-send failure is invisible to operators chasing hangs).
+            logger.debug("could not send 500 response to %s", addr)
     finally:
         conn.close()
 
@@ -1420,6 +1561,8 @@ def _decorate_relayb_vnis(peers, ident):
     that is relay-B capable, from the pair-allocation table. Silent
     no-op when the requesting node itself never announced capability
     (no shim => the field would only confuse client_relayb)."""
+    if _RELAYB_CP is None:  # R11-Q5: control plane not initialised
+        return                # -> same silent no-op as no capability
     my = _node_pub_hex(ident)
     if my is None or not _RELAYB_CP.is_capable(my):
         return
@@ -1464,11 +1607,36 @@ def _dispatch_peer(action, req, ident, addr, store, audit=None):
         local_endpoint = req.get("local_endpoint")
         if local_endpoint is not None:
             local_endpoint = auth.require_ipv4_endpoint(local_endpoint)
+        # R10: additive multi-address advertisement. FAIL-SOFT by design
+        # (contrast local_endpoint above, which is strict): an invalid
+        # entry is dropped, logged and counted — a stale or hostile extra
+        # address must never cut a node off the mesh, and RFC1918-only
+        # filtering here keeps a compromised peer from turning every other
+        # node into an LAN scanner (path selection is never an
+        # authorization channel). Key present but wholly invalid clears
+        # the list; key absent leaves the stored list untouched.
+        local_endpoints = req.get("local_endpoints")
+        if local_endpoints is not None:
+            local_endpoints, dropped = shared.sanitize_local_endpoints(
+                local_endpoints)
+            if dropped:
+                logger.warning(
+                    "hello %s: dropped %d invalid local_endpoints "
+                    "entr%s (RFC1918 IPv4:port only; hello survives)",
+                    uid, dropped, "y" if dropped == 1 else "ies")
+                try:
+                    import shomescale_metrics
+                    shomescale_metrics.get_default_registry().inc(
+                        "shomescaled_local_endpoint_entries_dropped_total",
+                        value=dropped)
+                except Exception:  # noqa: S110 — telemetry never gates
+                    pass  # telemetry never gates the dataplane
         ok, response = store.hello(uid, f"{addr[0]}:{port}",
                                    local_endpoint=local_endpoint,
                                    nat_type=req.get("nat_type"),
                                    observed_udp_endpoint=req.get(
-                                       "observed_udp_endpoint"))
+                                       "observed_udp_endpoint"),
+                                   local_endpoints=local_endpoints)
         # S4c (R1 D6): RECORD the netcheck self-report for diagnosis
         # ("why is this pair relayed?"). It MUST NOT drive path
         # selection — path evidence is the WireGuard handshake, and the
@@ -1598,6 +1766,12 @@ def _dispatch_peer(action, req, ident, addr, store, audit=None):
         # the RELAY_UDP candidate off it).
         if _RELAYB_CP is not None:
             _decorate_relayb_vnis(peers, ident)
+        # R10: relay-B dial address rides the netmap (pure data, set by
+        # the RELAY card's startup flag via set_relay_b_advertise; absent
+        # when not advertised). Client-side last-known-good caching and
+        # RELAY_UDP consumption belong to R10-IMPL-RELAY.
+        if _RELAY_B_ADVERTISE:
+            resp["relay_b"] = {"endpoint": _RELAY_B_ADVERTISE}
         # P2: the DNS policy document rides the netmap (design decision:
         # DNS is state delivered in the peer payload; the client renders
         # and materialises it locally, so a later directory outage cannot
@@ -1659,7 +1833,11 @@ def _dispatch_peer(action, req, ident, addr, store, audit=None):
         if not hasattr(store, "record_path"):
             return {"status": "ok", "msg": "path telemetry not stored "
                     "by this backend"}
-        if store.record_path(uid, req.get("paths") or {}):
+        # R10-DIAG: the client is UNTRUSTED input (same rule as
+        # record_netcheck): re-sanitize the report to bounded metadata
+        # before it can touch the store, whatever the client sent.
+        if store.record_path(uid, shared.sanitize_path_report(
+                req.get("paths") or {})):
             return {"status": "ok"}
         return {"status": "error", "msg": "Unknown node"}
     if action == "relayb_challenge":
@@ -2547,7 +2725,9 @@ def start_server(host, port, bg, log_file, pid_file, peers_file, web_port, dns_p
                  server_name=None, audit_retention_days=None,
                  allow_directory_server_exit=False,
                  dns_bind="127.0.0.1", dns_allow="",
-                 metrics_port=0, metrics_bind="127.0.0.1"):
+                 metrics_port=0, metrics_bind="127.0.0.1",
+                 relay_b=False, relay_b_port=42042, relay_b_state=None,
+                 relay_b_advertise=None):
     if backend == "pg":
         if not dsn:
             print("--pg requires --dsn")
@@ -2776,6 +2956,27 @@ def start_server(host, port, bg, log_file, pid_file, peers_file, web_port, dns_p
         threading.Thread(target=run_stun_responder, args=(stun_port,),
                          daemon=True).start()
 
+    # R10-IMPL-RELAY: co-located option-B UDP relay (decision D4). Loud
+    # either way — a deployment without the tier must say so, and an
+    # enabled tier prints its firewall port for the operator gate.
+    relay_b_server = None
+    if relay_b:
+        try:
+            relay_b_server, _rb_cp = start_relay_b(
+                host, relay_b_port, state_path=relay_b_state,
+                advertise=relay_b_advertise)
+            threading.Thread(
+                target=run_relay_b_gc,
+                args=(_rb_cp, lambda: api.get_store()),
+                name="relayb-gc", daemon=True).start()
+        except ValueError as e:
+            print(e)
+            sys.exit(2)
+    else:
+        logger.warning("RELAY_UDP tier DISABLED: this directory runs no "
+                       "option-B relay (--relay-b). Peers that cannot "
+                       "hole-punch settle on lower rungs or BLOCKED.")
+
     try:
         # P1-5 wiring: the ONLY accept path is the bounded loop — capped
         # concurrent handler threads (ConnLimiter), the read deadline set
@@ -2791,6 +2992,10 @@ def start_server(host, port, bg, log_file, pid_file, peers_file, web_port, dns_p
     except KeyboardInterrupt:
         logger.info("Shutting down")
     finally:
+        if relay_b_server is not None:
+            relay_b_server.stop()
+            set_relayb_control_plane(None)
+            set_relay_b_advertise(None)
         api_ctx.dispatcher.stop()
         server.close()
         if pid_file and os.path.exists(pid_file):
@@ -2879,6 +3084,23 @@ def build_server_parser() -> argparse.ArgumentParser:
                     help="Shared token for out-of-process relays posting report_observed")
     sp.add_argument("--stun-port", type=int, default=0,
                     help="STUN binding responder for NAT classification (0=disabled)")
+    # R10-IMPL-RELAY: co-located option-B UDP relay (RELAY_UDP tier).
+    sp.add_argument("--relay-b", action="store_true",
+                    help="Run the co-located option-B UDP relay "
+                         "(RELAY_UDP fallback tier) in this process")
+    sp.add_argument("--relay-b-port", type=int, default=42042,
+                    help="UDP port the option-B relay listens on "
+                         "(operator: open inbound UDP 42042 to this host)")
+    sp.add_argument("--relay-b-state", default=None,
+                    help="JSON state file for relay grants/bindings; the "
+                         "directory allocation table persists alongside "
+                         "at <state>.cp (without it grants do not survive "
+                         "a restart)")
+    sp.add_argument("--relay-b-advertise", default=None,
+                    metavar="HOST:PORT",
+                    help="Client-facing dial address distributed in the "
+                         "netmap (public FQDN when bind != advertise; "
+                         "REQUIRED with a wildcard bind)")
     sp.add_argument("--pg", action="store_true",
                     help="Use the Postgres HA store (requires --dsn)")
     sp.add_argument("--dsn", default=None,
@@ -3345,6 +3567,10 @@ def main():
             dns_allow=getattr(args, "dns_allow", ""),
             metrics_port=getattr(args, "metrics_port", 0),
             metrics_bind=getattr(args, "metrics_bind", "127.0.0.1"),
+            relay_b=getattr(args, "relay_b", False),
+            relay_b_port=getattr(args, "relay_b_port", 42042),
+            relay_b_state=getattr(args, "relay_b_state", None),
+            relay_b_advertise=getattr(args, "relay_b_advertise", None),
         )
     elif args.command == "cert":
         cert_path = args.cert or os.path.join(
@@ -3380,7 +3606,7 @@ def main():
             action = {"create": "api_token_create",
                       "list": "api_token_list",
                       "revoke": "api_token_revoke"}[cmd]
-            req = {"action": action}
+            req: "dict" = {"action": action}  # R11-Q5 mixed CLI payload
             if cmd == "create":
                 req.update(name=args.name, scopes=scopes, days=args.days)
             elif cmd == "revoke":

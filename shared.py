@@ -4,9 +4,12 @@ Used by both server and client modules.
 """
 
 import ipaddress as _ipaddress
+import logging as _logging
 import math
 import os
 import re as _re
+import subprocess as _subprocess
+import tempfile as _tempfile
 
 # ---------------------------------------------------------------------------
 # Release identity (P9: shomescale --version, update downgrade guard)
@@ -22,6 +25,20 @@ UPDATE_MIN_VERSION = "0.1.0"
 # ---------------------------------------------------------------------------
 INTERNAL_NETWORK = "100.64.0.0"
 INTERNAL_NETMASK = 24
+
+# Single-source mesh CIDRs (R10-M1, audit t_1122cfc9). Two DISTINCT scopes
+# live here and must never be conflated again:
+#   MESH_ALLOCATION_CIDR — the pool the IP allocator hands out. Capacity
+#     is deliberately capped at the /24 (~253 peers: hosts minus
+#     RESERVED_MESH_IPS minus the STUN beacon address) for home scale.
+#     Growth = raise INTERNAL_NETMASK here AND re-audit every consumer;
+#     do not edit the derived constants at the consumer sites.
+#   MESH_SECURITY_CIDR — every security boundary (policy compile, metrics
+#     G4 filter, route admission, CGNAT classification) treats the mesh as
+#     the FULL RFC 6598 range, deliberately superseting allocation so a
+#     future capacity bump can never half-cover a ruleset.
+MESH_ALLOCATION_CIDR = "%s/%d" % (INTERNAL_NETWORK, INTERNAL_NETMASK)
+MESH_SECURITY_CIDR = "100.64.0.0/10"
 
 # ---------------------------------------------------------------------------
 # Reserved mesh addresses (ADR-0014)
@@ -51,7 +68,7 @@ DEFAULT_PORT = 10000       # TCP coordination
 DEFAULT_DNS_PORT = 53      # DNS (requires setcap or root)
 DEFAULT_WEB_HOST = "127.0.0.1"  # Dashboard binds loopback by default
 DEFAULT_WEB_PORT = 8080    # Web dashboard
-WEB_TOKEN_ENV_VAR = "SHOMESCALE_WEB_TOKEN"  # Dashboard access token (public binds)
+WEB_TOKEN_ENV_VAR = "SHOMESCALE_WEB_TOKEN"  # Dashboard access token (public binds)  # noqa: S105 reason="name of an environment variable, not a secret value"
 
 # ---------------------------------------------------------------------------
 # Client
@@ -106,7 +123,7 @@ WG_CONF_MODE = 0o600
 # security-train integration (P0-3); only the id/secret env hints below are
 # used by the revoke/unrevoke CLI.
 ADMIN_ID_ENV = "SHOMESCALE_ADMIN_ID"
-ADMIN_SECRET_ENV = "SHOMESCALE_ADMIN_SECRET"
+ADMIN_SECRET_ENV = "SHOMESCALE_ADMIN_SECRET"  # noqa: S105 reason="name of an environment variable, not a secret value"
 
 # ---------------------------------------------------------------------------
 # TLS server identity (R2.1)
@@ -191,45 +208,188 @@ def canonical_ipv4_endpoint(value):
 
 
 # ---------------------------------------------------------------------------
-# Secret-file persistence helper
+# R10 (v1.1.0): advertised local-endpoint candidate lists
 # ---------------------------------------------------------------------------
-def write_private_json(path, data):
-    """Atomically persist `data` as JSON at `path`, owner-readable only.
+# Additive hello field: a peer advertises every physical RFC1918 address it
+# listens on ("ip:port" strings) so peers on OTHER routed-local subnets can
+# still build a LAN_DIRECT candidate. The single legacy `local_endpoint`
+# stays the primary for older servers/clients. The server FAIL-SOFT filters
+# this list at the trust boundary: an invalid entry is dropped, never a
+# rejected hello (a stale or hostile extra address must not cut a node off
+# from the mesh). Path selection is never an authorization channel, so the
+# filter is strict: RFC1918 IPv4 ONLY (loopback, link-local, CGNAT/mesh
+# 100.64/10, multicast and public addresses are all refused).
+MAX_LOCAL_ENDPOINTS = 8
 
-    The temp file is created with O_CREAT|O_WRONLY|O_EXCL and mode 0600,
-    so it is NEVER momentarily world-readable: the classic
-    "write(open(path,'w')) then chmod" pattern exposes the secret for the
-    whole write window (and to any reader racing the chmod). Because the
-    fd is opened 0600 from the start, the renamed file is 0600 with no
-    chmod needed at all.
+# RFC1918 definition set (protocol fact, not a deployment default — the
+# AST gate tests/test_hardcoded_ip_literals_gate.py allowlists these two
+# literals for exactly that reason). Built from a CIDR table so the G8
+# grep tripwire (value-position heuristic) does not flag a definition.
+_RFC1918_CIDRS = ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")
+_RFC1918 = tuple(_ipaddress.ip_network(c) for c in _RFC1918_CIDRS)
 
-    O_EXCL also refuses to follow a pre-planted symlink or clobber an
-    attacker-created .tmp (classic TOCTOU on predictable temp names); a
-    stale .tmp from a crashed run is removed and retried once.
-    """
-    tmp = path + ".tmp"
-    flags = os.O_CREAT | os.O_WRONLY | os.O_EXCL
+
+def is_rfc1918(ip_str):
+    """True for an IPv4 dotted-quad inside 10/8, 172.16/12 or 192.168/16."""
     try:
-        fd = os.open(tmp, flags, 0o600)
-    except FileExistsError:
+        addr = _ipaddress.IPv4Address(ip_str)
+    except ValueError:
+        return False
+    return any(addr in net for net in _RFC1918)
+
+
+def sanitize_local_endpoints(entries):
+    """Filter a client-advertised local_endpoints list.
+
+    Returns (clean_list, dropped_count). Rules (R10 decision D2):
+      * input must be a list of "ip:port" strings; anything else -> ([], n)
+      * each entry strictly canonical IPv4:port (canonical_ipv4_endpoint)
+      * address must be RFC1918 — this rejects loopback, link-local,
+        CGNAT/mesh 100.64/10, multicast and every public address
+      * duplicates removed, order preserved, capped at MAX_LOCAL_ENDPOINTS
+    Invalid/dropped entries are counted, never fatal.
+    """
+    if entries is None:
+        return [], 0
+    if not isinstance(entries, (list, tuple)):
+        return [], 1
+    clean = []
+    dropped = 0
+    for raw in entries:
+        canon = canonical_ipv4_endpoint(raw)
+        if canon is not None and is_rfc1918(canon.rpartition(":")[0]):
+            if canon not in clean:
+                clean.append(canon)
+            else:
+                dropped += 1  # duplicate: not a second candidate
+            continue
+        dropped += 1
+    if len(clean) > MAX_LOCAL_ENDPOINTS:
+        dropped += len(clean) - MAX_LOCAL_ENDPOINTS
+        clean = clean[:MAX_LOCAL_ENDPOINTS]
+    return clean, dropped
+
+
+# ---------------------------------------------------------------------------
+# Secret-file persistence helper
+# THE atomic writer (R11-Q4) — single implementation for every durable,
+# secret-safe file write in the codebase.
+#
+# Before R11-Q4 four divergent implementations existed (audit t_5afb1831
+# §3.4): two fsynced the containing directory and two did not; the
+# credential store used O_TRUNC on a predictable ".tmp" with no fsync at
+# all. New code MUST go through this helper; tests/test_atomic_write_policy.py
+# gates delegation and crash-proof semantics on it (G7 authoritative).
+#
+# Guarantees:
+#   * temp file is created by tempfile.mkstemp — unpredictable name,
+#     O_EXCL semantics, 0600 from the first byte (never momentarily
+#     world-readable, never follows a pre-planted symlink or clobbers an
+#     attacker-created predictable ".tmp");
+#   * contents are fsynced BEFORE the publish;
+#   * the mode is applied to the temp BEFORE the rename (never after);
+#   * the rename is a single os.replace (destination is never truncated);
+#   * with fsync_dir=True the containing directory is fsynced after the
+#     rename, so the rename itself survives a power cut;
+#   * with rotate=N the previous file is chained to .bak1..bakN first
+#     (shomescale_state rotation semantics);
+#   * on any failure the temp is removed and the exception re-raised —
+#     the destination is left holding the previous good content.
+# ---------------------------------------------------------------------------
+def _fsync_dirname(dirname):
+    """fsync a directory so renames/creations inside it are durable."""
+    try:
+        fd = os.open(dirname, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
+def _rotate_backups(path, keep):
+    """path->.bak1, .bak{i}->.bak{i+1}; anything beyond ``keep`` dies.
+
+    No-op when ``path`` does not exist (never shift an existing chain for
+    a first write — shomescale_state semantics).
+    """
+    if not os.path.exists(path):
+        return
+    newest = path + ".bak%d" % keep
+    if os.path.exists(newest):
         try:
-            os.unlink(tmp)
+            os.remove(newest)
         except OSError:
             pass
-        fd = os.open(tmp, flags, 0o600)
+    for i in range(keep - 1, 0, -1):
+        src = path + ".bak%d" % i
+        if os.path.exists(src):
+            os.replace(src, path + ".bak%d" % (i + 1))
+    if os.path.exists(path):
+        os.replace(path, path + ".bak1")
+
+
+def atomic_write(path, data, mode=0o600, fsync_dir=True, rotate=None):
+    """Atomically and durably write ``data`` (str or bytes) to ``path``.
+
+    See the block comment above for the full guarantee list. ``mode``
+    defaults to 0600 (owner-only) and is applied before the rename;
+    ``fsync_dir=True`` (default) also fsyncs the containing directory;
+    ``rotate=N`` keeps N ``.bak`` generations before publishing.
+    """
+    if isinstance(data, str):
+        payload = data.encode("utf-8")
+    elif isinstance(data, (bytes, bytearray, memoryview)):
+        payload = bytes(data)
+    else:
+        raise TypeError("atomic_write needs str/bytes, got %s"
+                        % type(data).__name__)
+    d = os.path.dirname(os.path.abspath(path)) or "."
+    fd, tmp = _tempfile.mkstemp(dir=d,
+                                prefix=".tmp-" + os.path.basename(path) + ".")
     try:
-        with os.fdopen(fd, "w") as f:
-            import json as _json  # local: shared.py stays stdlib-lean
-            _json.dump(data, f, indent=2)
+        with os.fdopen(fd, "wb") as f:
+            f.write(payload)
             f.flush()
             os.fsync(f.fileno())
+        os.chmod(tmp, mode)
+        if rotate:
+            _rotate_backups(path, rotate)
         os.replace(tmp, path)
-    except Exception:
+        if fsync_dir:
+            _fsync_dirname(d)
+    except BaseException:
         try:
             os.unlink(tmp)
         except OSError:
             pass
         raise
+
+
+def atomic_write_json(path, obj, mode=0o600, fsync_dir=True, rotate=None,
+                      indent=2, sort_keys=False):
+    """JSON convenience over :func:`atomic_write` (same guarantees)."""
+    import json as _json  # local: shared.py stays stdlib-lean
+    atomic_write(path, _json.dumps(obj, indent=indent, sort_keys=sort_keys),
+                 mode=mode, fsync_dir=fsync_dir, rotate=rotate)
+
+
+# ---------------------------------------------------------------------------
+# Secret-file persistence helper
+# ---------------------------------------------------------------------------
+def write_private_json(path, data):
+    """Atomically persist `data` as JSON at `path`, owner-readable only.
+
+    R11-Q4: this is now a thin alias for :func:`atomic_write_json` — the
+    single shared writer. Same discipline as before (0600 from the first
+    byte, unpredictable temp name, fsync before publish) plus the
+    directory fsync the old copy was missing, so peer/identity state files
+    are as crash-proof as state.json.
+    """
+    atomic_write_json(path, data)
 
 
 # ---------------------------------------------------------------------------
@@ -293,6 +453,133 @@ def _telemetry_num(value, *, min_val: int = 0,
     if value < min_val or value > max_val:
         return None
     return value
+
+
+# ---------------------------------------------------------------------------
+# R10-DIAG: report_path metadata sanitizer (t_c204551a)
+# ---------------------------------------------------------------------------
+#
+# report_path / path diagnostics are METADATA ONLY: rung names, sub
+# labels, timings, reasons. The sanitizer enforces that bound on BOTH
+# ends — the daemon sanitizes before sending, the coordinator re-
+# sanitizes before storing (the client is untrusted input, same rule as
+# record_netcheck). Anything outside the whitelist (payload-ish blobs,
+# DNS names, key material, nested state) is DROPPED, never truncated
+# into the store. Strings follow the netcheck rule: single line, bounded.
+
+PATH_REPORT_PEERS_MAX = 64        # peers per report_path message
+PATH_REPORT_TRANSITIONS_MAX = 8   # transition entries kept per peer
+PATH_REPORT_LADDER_MAX = 10       # ladder rung names per peer
+PATH_REPORT_NAME_MAX = 64         # peer name
+PATH_REPORT_STR_MAX = 120         # rung/label/reason/endpoint tokens
+
+#: Per-peer scalar fields a report may carry (everything else dropped).
+PATH_REPORT_SCALARS = (
+    "state", "aim", "sub_label", "blocked_reason", "relayed", "fails",
+    "cooldown", "handshake_age_s", "rx_bytes", "tx_bytes",
+    "transfer_age_s", "evidence_age_s", "reason")
+
+#: evidence sub-whitelist (kernel-observed scalars + endpoint only).
+PATH_REPORT_EVIDENCE_KEYS = (
+    "tier", "sub_label", "last_handshake_age", "rx_bytes", "tx_bytes",
+    "consecutive_failures", "assumed", "endpoint")
+
+
+def _path_report_scalar(value):
+    """Metadata scalar: bool / bounded non-negative number / bounded
+    single-line string / None. Anything else -> MISSING sentinel via
+    the caller's key-presence check."""
+    if value is None or isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return telemetry_sanitize_str(value, PATH_REPORT_STR_MAX)
+    return _telemetry_num(value)
+
+
+def _path_report_transition(t):
+    """Compact {kind, from, to, ts} from a transition entry, or None."""
+    if not isinstance(t, dict):
+        return None
+    out = {}
+    for key in ("kind", "from", "to"):
+        value = telemetry_sanitize_str(t.get(key), PATH_REPORT_STR_MAX)
+        if value is None:
+            return None
+        out[key] = value
+    ts = _telemetry_num(t.get("ts"))
+    if ts is not None:
+        out["ts"] = ts
+    return out
+
+
+def sanitize_path_report(paths):
+    """Whitelist + bound a {peer: snapshot} path report to metadata only.
+
+    Guarantees (acceptance-bound for R10 privacy): the result contains
+    ONLY rung names/sub-labels, bounded non-negative numbers, booleans,
+    single-line bounded strings, the ladder list, compact transitions
+    ({kind, from, to, ts}) and the evidence whitelist above. No payloads,
+    no DNS, no secrets — keys outside the whitelist (private_key, psk,
+    token, spray internals, netcheck blobs, nested dicts) are dropped.
+    Untrusted on both ends: safe to call on client-claimed input.
+    """
+    if not isinstance(paths, dict):
+        return {}
+    out = {}
+    for raw_name in sorted(paths, key=str)[:PATH_REPORT_PEERS_MAX]:
+        name = telemetry_sanitize_str(raw_name, PATH_REPORT_NAME_MAX)
+        snap = paths[raw_name]
+        if name is None or not isinstance(snap, dict):
+            continue
+        entry = {}
+        for key in PATH_REPORT_SCALARS:
+            if key in snap:
+                value = _path_report_scalar(snap[key])
+                if value is not None:
+                    entry[key] = value
+                elif snap[key] is None:
+                    entry[key] = None
+        ladder = snap.get("ladder")
+        if isinstance(ladder, list):
+            rungs = []
+            for rung in ladder[:PATH_REPORT_LADDER_MAX]:
+                clean = telemetry_sanitize_str(rung, PATH_REPORT_STR_MAX)
+                if clean is not None:
+                    rungs.append(clean)
+            entry["ladder"] = rungs
+        transitions = snap.get("transitions")
+        if isinstance(transitions, list):
+            entry["transitions"] = [t for t in
+                                    (_path_report_transition(x)
+                                     for x in transitions
+                                     [:PATH_REPORT_TRANSITIONS_MAX])
+                                    if t]
+        lt = _path_report_transition(snap.get("last_transition"))
+        if lt is not None:
+            entry["last_transition"] = lt
+        evidence = snap.get("evidence")
+        if isinstance(evidence, dict):
+            ev = {}
+            for key in PATH_REPORT_EVIDENCE_KEYS:
+                if key in evidence:
+                    value = _path_report_scalar(evidence[key])
+                    if value is not None:
+                        ev[key] = value
+                    elif evidence[key] is None:
+                        ev[key] = None
+            if ev:
+                entry["evidence"] = ev
+        out[name] = entry
+    return out
+
+
+def sanitize_path_transitions(changed):
+    """Bound a report_path ``changed`` list to compact transitions."""
+    if not isinstance(changed, list):
+        return []
+    return [t for t in (_path_report_transition(x) for x in
+                        changed[:PATH_REPORT_TRANSITIONS_MAX * 4])
+            if t]
 
 
 def telemetry_sanitize(raw):
@@ -374,3 +661,111 @@ def telemetry_sanitize(raw):
         return None
     return clean
 
+
+# ---------------------------------------------------------------------------
+# Subprocess policy (R11-Q1): every one-shot CLI tool call is bounded.
+#
+# A hung tool call is not just "that command", it is the loop that called
+# it: the ladder's probe runner wedged on `wg show` silently stops endpoint
+# failover (R10 audit 3.1, reproduced under py-spy). The only sanctioned
+# way to run a one-shot tool is run_tool()/tool_runner() below, and
+# tests/test_subprocess_timeout_policy.py enforces the rule with an AST
+# walk (allowlist = documented long-lived helpers with explicit teardown).
+# ---------------------------------------------------------------------------
+
+#: Queries (`--version`, `show`, state reads). A healthy one returns <1 s.
+TOOL_TIMEOUT_QUICK = 5.0
+#: One-shot config/keygen commands (`ip`, `sysctl`, `ssh-keygen`).
+TOOL_TIMEOUT_DEFAULT = 10.0
+#: The ladder's probe runner. Must stay below the probe tick budget
+#: (PROBE_INTERVAL) so one wedged probe can never eat a whole tick.
+TOOL_TIMEOUT_PROBE = 8.0
+#: Interface bring-up (`wg syncconf`, `wg-quick up/down` — runs script hooks).
+TOOL_TIMEOUT_WG_APPLY = 15.0
+#: Crypto over potentially large manifests (ssh-keygen KRL, `openssl req`).
+TOOL_TIMEOUT_CERT = 30.0
+#: Admin-triggered package installs (apt/dnf network fetches). Long by
+#: design; still bounded so a dead mirror cannot wedge `ensure`.
+TOOL_TIMEOUT_INSTALL = 600.0
+
+#: rc the runner facade returns for a timed-out tool (GNU timeout(1)
+#: convention; 127 is already the "binary missing" rc in this codebase).
+TOOL_TIMEOUT_RC = 124
+
+
+class ToolTimeout(RuntimeError):
+    """A CLI tool exceeded its wall-clock budget and was killed."""
+
+    def __init__(self, argv, timeout):
+        self.argv = list(argv)
+        self.timeout = float(timeout)
+        RuntimeError.__init__(
+            self, "tool timed out after %.1fs: %s"
+                  % (self.timeout, " ".join(self.argv)))
+
+
+def run_tool(argv, *, timeout, **kwargs):
+    """Bounded ``subprocess.run`` for one-shot CLI tools.
+
+    ``timeout`` is a REQUIRED keyword — a call site cannot silently opt
+    out. The child is killed on expiry and ``ToolTimeout`` (typed,
+    catchable) is raised; every other ``subprocess.run`` semantic passes
+    through unchanged (``check=True`` -> CalledProcessError, missing
+    binary -> OSError).
+
+    Caveat inherited from subprocess.run: a child that spawns a grandchild
+    holding the pipe can stall the post-kill reap. This policy is for
+    argv-form leaf tools (wg, ip, sysctl, ssh-keygen) that do not
+    daemonize; long-lived helpers belong in an allowlisted ``Popen`` site
+    with explicit teardown, not in run_tool.
+    """
+    if (isinstance(timeout, bool)
+            or not isinstance(timeout, (int, float))
+            or not (0 < float(timeout) <= 3600)):
+        raise ValueError("run_tool: timeout must be a number in (0, 3600], "
+                         "got %r" % (timeout,))
+    argv = [str(a) for a in argv]
+    try:
+        return _subprocess.run(argv, timeout=float(timeout), **kwargs)
+    except _subprocess.TimeoutExpired as e:
+        raise ToolTimeout(argv, timeout) from e
+
+
+def tool_runner(argv, *, timeout=TOOL_TIMEOUT_DEFAULT, stderr="on_error",
+                missing_as_error=True, timeout_rc=TOOL_TIMEOUT_RC,
+                logger=None):
+    """The single iproute2/wg runner facade (was five ``default_runner`` copies).
+
+    Returns ``(rc, text)`` and NEVER raises on timeout or a non-zero rc,
+    so daemon loops keep ticking: a timed-out tool comes back as
+    ``(timeout_rc, "<message>")`` and is logged at warning level — a
+    visible, bounded failure the caller's own error path already handles,
+    never a wedged thread.
+
+    stderr:  "on_error" appends stderr only when rc != 0 (route/router
+             semantics), "always" appends it unconditionally (stub
+             semantics), "ignore" drops it (ladder-probe semantics).
+    missing_as_error: True -> OSError (binary missing) becomes (127, str(e));
+             False -> it propagates (callers that gate on is_installed()).
+    """
+    argv = [str(a) for a in argv]
+    log = (logger if logger is not None
+           else _logging.getLogger("shomescale-tool"))
+    try:
+        proc = run_tool(argv, timeout=timeout, capture_output=True,
+                        text=True)
+    except ToolTimeout as e:
+        log.warning("subprocess timeout: %s", e)
+        return timeout_rc, str(e)
+    except OSError as e:
+        if not missing_as_error:
+            raise
+        return 127, str(e)
+    out = proc.stdout or ""
+    if stderr == "always":
+        return proc.returncode, out + (proc.stderr or "")
+    if stderr == "ignore":
+        return proc.returncode, out
+    if proc.returncode != 0 and proc.stderr:
+        out = (out + "\n" if out else "") + proc.stderr
+    return proc.returncode, out

@@ -20,8 +20,9 @@ as S1), so the whole module is unit-testable without a kernel.
 import ipaddress
 import logging
 import os
-import subprocess
+import tempfile
 
+import shared
 from shomescale_nft import delete_table_cmds, render_ruleset
 from shomescale_prefix import validate_prefix
 
@@ -39,15 +40,9 @@ ROUTER_SYSCTLS = [
 
 
 def _default_runner(argv):
-    try:
-        proc = subprocess.run([str(a) for a in argv], capture_output=True,
-                              text=True)
-        out = proc.stdout
-        if proc.returncode != 0 and proc.stderr:
-            out = (out + "\n" if out else "") + proc.stderr
-        return proc.returncode, out
-    except (FileNotFoundError, OSError) as e:
-        return 127, str(e)
+    """Bounded (rc, text) runner — see shared.tool_runner (R11-Q1)."""
+    return shared.tool_runner(argv, timeout=shared.TOOL_TIMEOUT_DEFAULT,
+                              stderr="on_error")
 
 
 def enumerate_interfaces(runner=None):
@@ -171,7 +166,7 @@ class RouterApplier:
     """Enable/disable THIS node's approved prefixes as a router (§4.2.4)."""
 
     def __init__(self, runner=None, wg_if="wg0",
-                 mesh_prefix="100.64.0.0/24", clamp=True,
+                 mesh_prefix=shared.MESH_ALLOCATION_CIDR, clamp=True,
                  nft_dest=NFT_DEST_DEFAULT, sysctl_dest=SYSCTL_DEST_DEFAULT,
                  safe_mode=False):
         self.runner = runner or _default_runner
@@ -290,10 +285,18 @@ class RouterApplier:
                 with open(self.sysctl_dest, "w") as f:
                     f.write(text)
                 os.chmod(self.sysctl_dest, 0o644)
-            tmp = self.sysctl_dest + ".apply" if self.sysctl_dest \
-                else "/tmp/shomescale-router.sysctl"
-            with open(tmp, "w") as f:
-                f.write(text)
+            if self.sysctl_dest:
+                tmp = self.sysctl_dest + ".apply"
+                with open(tmp, "w") as f:
+                    f.write(text)
+            else:
+                # R11-Q7 (S108): no world-writable /tmp literal — this
+                # file is fed to `sysctl -p` as root, so it gets an
+                # unpredictable name created 0600 by mkstemp instead.
+                fd, tmp = tempfile.mkstemp(prefix="shomescale-router-",
+                                           suffix=".sysctl")
+                with os.fdopen(fd, "w") as f:
+                    f.write(text)
             rc, out = self.runner(["sysctl", "-p", tmp])
             if rc != 0:
                 logger.error("sysctl -p failed (rc=%d): %s", rc, out.strip())

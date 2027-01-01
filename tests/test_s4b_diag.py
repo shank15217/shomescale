@@ -112,6 +112,8 @@ class TestDiagLadder:
         cfg.write_text("{}")
         client_daemon._write_path_state(pm, str(cfg), force=True)
         payload = json.loads((tmp_path / "path_state.json").read_text())
-        assert payload["peers"]["b"]["state"] == RELAY_TLS
+        # R10 D1: a bare directory endpoint is the PUBLIC_DIRECT rung
+        # (it was mislabelled RELAY_TLS pre-R10)
+        assert payload["peers"]["b"]["state"] == "PUBLIC_DIRECT"
         assert payload["peers"]["b"]["aim_endpoint"] == REL_EP
         assert os.path.exists(tmp_path / "path_state.json")

@@ -56,11 +56,15 @@ from client_path import (BLOCKED, RELAY_TLS, LAN_DIRECT, OBSERVED_DIRECT,
                          PEER_RELAY, PathManager, _kill_proc_group,
                          _SPLICE_MARKER)
 
-pytestmark = pytest.mark.skipif(
+pytestmark = [
+    pytest.mark.netns,
+    pytest.mark.skipif(
     not (os.geteuid() == 0
          and os.environ.get("SHOMESCALE_NETNS_TESTS") == "1"
          and shutil.which("ip") and shutil.which("nft") and shutil.which("wg")),
-    reason="needs root + ip/nft/wg + SHOMESCALE_NETNS_TESTS=1")
+    reason="needs root + ip/nft/wg + SHOMESCALE_NETNS_TESTS=1"
+    )
+]
 
 A, B, R = "s4b_a", "s4b_b", "s4b_r"
 UNDERLAY = {A: "172.16.99.1", B: "172.16.99.2", R: "172.16.99.3"}

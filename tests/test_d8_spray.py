@@ -319,6 +319,8 @@ def test_peer_contexts_observed_candidates_from_control_plane():
     assert pm.observed_candidates() == {"peer-b": cands}
     # a candidate SET never becomes a second ladder rung on its own:
     # the ladder still has exactly the one DIRECT_WAN endpoint (D8b wires
-    # the spray; AC4: no false-direct rung here).
+    # the spray; AC4: no false-direct rung here). R10: the second rung is
+    # the honest PUBLIC_DIRECT (the directory endpoint), not a fake relay.
     snap = pm.state_snapshot()["peer-b"]
-    assert snap["ladder"] == [client_path.DIRECT_WAN, client_path.DERP_RELAY]
+    assert snap["ladder"] == [client_path.DIRECT_WAN,
+                              client_path.PUBLIC_DIRECT]

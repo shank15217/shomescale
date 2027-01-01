@@ -45,7 +45,7 @@ import shared
 
 logger = logging.getLogger("shomescale-keys")
 
-SECRET_PREFIX = "skey"
+SECRET_PREFIX = "skey"  # noqa: S105 reason="public secret-format prefix, not a secret value"
 # Server-state file names (live next to peers.json).
 KEYS_FILE = "keys.json"
 SETTINGS_FILE = "settings.json"

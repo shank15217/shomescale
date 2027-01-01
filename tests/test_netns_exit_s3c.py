@@ -67,14 +67,18 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 import client_exit  # noqa: E402
 from shomescale_exit import render_exit_dataplane  # noqa: E402
 
-pytestmark = pytest.mark.skipif(
+pytestmark = [
+    pytest.mark.netns,
+    pytest.mark.skipif(
     not (os.geteuid() == 0
          and os.environ.get("SHOMESCALE_NETNS_TESTS") == "1"
          and shutil.which("ip") and shutil.which("nft")
          and shutil.which("wg") and shutil.which("wg-quick")
          and shutil.which("curl") and shutil.which("systemd-run")),
     reason="needs root + ip/nft/wg/wg-quick/curl/systemd-run + "
-           "SHOMESCALE_NETNS_TESTS=1")
+           "SHOMESCALE_NETNS_TESTS=1"
+    )
+]
 
 CLI, NET, INT = "s3c_cli", "s3c_net", "s3c_int"
 # S3-F1b row: real wg0 MESH (hub on the exit net + two peers) and a

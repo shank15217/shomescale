@@ -43,6 +43,8 @@ import os
 import re
 import threading
 import time
+
+import shared
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Callable, Dict, Optional, Tuple
 
@@ -65,7 +67,13 @@ DIAG_COUNTERS = ("route_apply_failures", "dns_apply_failures",
                  "control_request_failures", "peer_fetch_failures",
                  "path_failures", "relay_fallbacks", "reconnect_count")
 
-CGNAT_RESERVED = ipaddress.ip_network("100.64.0.0/10")
+# R10-DIAG: blocked_reason codes (closed set). The producer whitelist
+# lives in client_path.BLOCKED_REASONS; a unit test pins the two tuples
+# equal so neither side can drift silently.
+BLOCKED_REASONS = ("no_path", "all_rungs_dead")
+
+# R10-M1: single source shared.MESH_SECURITY_CIDR (full RFC 6598 space).
+CGNAT_RESERVED = ipaddress.ip_network(shared.MESH_SECURITY_CIDR)
 
 METRICS_PATH = "/metrics"
 TEXT_FORMAT = "text/plain; version=0.0.4; charset=utf-8"
@@ -95,6 +103,28 @@ FAMILIES: Dict[str, Tuple[str, str, Tuple[str, ...]]] = {
     "shomescaled_diag_counter": (
         "gauge", "Client diagnostic counters since daemon start, by name.",
         ("name",)),
+    "shomescaled_local_endpoint_entries_dropped_total": (
+        "counter",
+        "Invalid entries dropped fail-soft from advertised hello "
+        "local_endpoints lists at the trust boundary (R10; the hello "
+        "itself survives).", ()),
+    # R10-DIAG: per-peer connection-ladder gauges. Labelled by PEER NAME
+    # (bounded by tailnet size, node-local metrics file). The rung gauge is
+    # numeric (client_path.RUNG_RANK: 6=LAN_DIRECT .. 1=RELAY_TLS(reserved)
+    # 0=BLOCKED) so a transition UPDATES one series instead of stranding
+    # stale per-rung label series; the full ladder text lives in
+    # path_state.json / status JSON. The daemon rebuilds all three families
+    # from the complete snapshot every observability tick (registry.reset).
+    "shomescaled_peer_path_rung": (
+        "gauge", "Active path rung per peer "
+        "(6=LAN_DIRECT 5=OBSERVED_DIRECT 4=PUBLIC_DIRECT 3=PEER_RELAY "
+        "2=RELAY_UDP 1=RELAY_TLS(reserved) 0=BLOCKED).", ("peer",)),
+    "shomescaled_peer_path_blocked": (
+        "gauge", "Blocked peers by reason code (1 = currently blocked).",
+        ("peer", "blocked_reason")),
+    "shomescaled_peer_handshake_age_seconds": (
+        "gauge", "Seconds since last WireGuard handshake per peer "
+        "(ladder evidence sample).", ("peer",)),
 }
 
 # label name -> closed value set (None = documented but open)
@@ -103,6 +133,7 @@ _CLOSED_LABEL_VALUES = {
     "reason": DROP_REASONS,
     "state": PEER_STATES,
     "name": DIAG_COUNTERS,
+    "blocked_reason": BLOCKED_REASONS,
 }
 
 
@@ -164,6 +195,19 @@ class MetricsRegistry:
         key = self._validate(name, labels or {})
         with self._lock:
             self._gauges.setdefault(name, {})[key] = float(value)
+
+    def reset(self, name: str) -> None:
+        """Drop every series of a gauge family (R10-DIAG rebuild pattern).
+
+        Peer-labelled gauges are re-set from the COMPLETE snapshot every
+        tick; resetting first removes series for peers that disappeared
+        instead of serving them stale forever. Counters are monotonic and
+        cannot be reset.
+        """
+        if name not in FAMILIES or FAMILIES[name][0] != "gauge":
+            raise MetricError(f"{name} is not a gauge")
+        with self._lock:
+            self._gauges.pop(name, None)
 
     # -- packet observation (data-plane hook) --------------------------------
 

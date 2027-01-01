@@ -553,8 +553,11 @@ def parse_response(data):
 # ---------------------------------------------------------------------------
 
 _REBIND_NETS = tuple(ipaddress.ip_network(n) for n in (
+    # NOTE (R10-M1): the CGNAT entry here is the FULL RFC 6598 range by
+    # design — DNS rebinding must be blocked for the whole reserved space,
+    # a superset of shared.MESH_SECURITY_CIDR semantics. # net-literal-ok
     "127.0.0.0/8", "0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10",
-    "169.254.0.0/16", "172.16.0.0/12", "192.168.0.0/16", "::1/128",
+    "169.254.0.0/16", "172.16.0.0/12", "192.168.0.0/16", "::1/128",  # net-literal-ok
     "fc00::/7", "fe80::/10"))
 
 

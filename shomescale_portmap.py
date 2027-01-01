@@ -725,7 +725,10 @@ class PortMapper:
                 state = self.state
                 if state == "mapped":
                     now = time.monotonic()
-                    due = min(self._renew_at, self._epoch_poll_at)
+                    # R11-Q5: Optional floats — a missing deadline means
+                    # "act now" (0.0), never a TypeError in the loop thread.
+                    due = min(self._renew_at or 0.0,
+                              self._epoch_poll_at or 0.0)
                 elif state == "probing" and self._remap_pending:
                     due = time.monotonic()      # re-MAP right now
                 elif state == "unsupported":
@@ -753,7 +756,7 @@ class PortMapper:
                 continue
             # state == "mapped": renew and/or epoch poll by due-ness
             if protocol == "pcp":
-                if time.monotonic() >= self._renew_at - 0.001:
+                if time.monotonic() >= (self._renew_at or 0.0) - 0.001:
                     self._pcp_renew(desired)
                     continue
                 self._probe_epoch_now()
@@ -761,7 +764,7 @@ class PortMapper:
                     self._epoch_poll_at = \
                         time.monotonic() + self.announce_poll_s
             elif protocol == "natpmp":
-                if time.monotonic() >= self._renew_at - 0.001:
+                if time.monotonic() >= (self._renew_at or 0.0) - 0.001:
                     self._natpmp_renew(desired)
                     continue
                 self._probe_epoch_now()
