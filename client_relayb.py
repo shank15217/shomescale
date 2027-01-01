@@ -259,20 +259,6 @@ class RelayBBridge:
     def stats(self) -> Dict[str, int]:
         return self.shim.stats()
 
-    def set_quiesce(self, pub: str, on: bool) -> None:
-        """Map a DIRECTORY pubkey onto the ShimB quiesce flag (R11
-        DEFECT-1). Silent no-op for peers with no shim entry (never
-        provisioned with a B rung). Peers are refreshed by the ladder
-        every open tick, so a mid-window shim rebuild re-arms the flag."""
-        with self._lock:
-            if pub not in self._vnis:
-                return
-            raw = self._raw(pub)
-        try:
-            self.shim.set_quiesce(raw, on)
-        except (KeyError, binascii.Error, ValueError):
-            return
-
     def close(self) -> None:
         self.shim.close()
 
@@ -482,17 +468,6 @@ class RelayBService:
         with self._lock:
             bridge = self.bridge
         return bridge.stats() if bridge is not None else {}
-
-    def set_quiesce(self, pubkey: str, on: bool) -> None:
-        """R11 DEFECT-1: pause/resume the shim's relay->WG injection for
-        one peer while the ladder probes upward from RELAY_UDP (see
-        client_path.PathManager._reconcile_quiesce). The bridge may be
-        rebuilt mid-window (endpoint change), which is why the engine
-        refreshes this every open tick rather than once at window-open."""
-        with self._lock:
-            bridge = self.bridge
-        if bridge is not None:
-            bridge.set_quiesce(pubkey, on)
 
     def close(self) -> None:
         with self._lock:
