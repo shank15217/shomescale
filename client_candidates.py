@@ -220,6 +220,10 @@ def advertise_local_endpoints(port, primary_ip=None, table=None):
 _GW_CACHE = (None, 0.0)
 
 
+# Overridable for tests (netns/unit inject a synthetic route table).
+_PROC_ROUTE = "/proc/net/route"
+
+
 def default_gateway_ip(now=None):
     """IPv4 of the default-route gateway (from /proc/net/route), or None
     (island LAN / no default route -> simply no gateway to exclude).
@@ -231,7 +235,7 @@ def default_gateway_ip(now=None):
         return gw_cached
     gw = None
     try:
-        with open("/proc/net/route") as f:
+        with open(_PROC_ROUTE) as f:
             for line in f:
                 fields = line.split()
                 if len(fields) >= 3 and fields[1] == "00000000":
