@@ -657,7 +657,6 @@ def cmd_flows(args, paths):
 
 def cmd_diag(paths):
     """Read-only dataplane snapshot (§7.5): features, route diff, sysctl, wg."""
-    import subprocess
     from client_features import load_features, effective_feature_set
     from client_routes import route_diff
 
@@ -723,9 +722,11 @@ def cmd_diag(paths):
                 "net.ipv4.conf.wg0.rp_filter",
                 "net.ipv4.conf.all.src_valid_mark"):
         try:
-            value = subprocess.run(["sysctl", "-n", key], capture_output=True,
-                                   text=True).stdout.strip() or "?"
-        except OSError:
+            value = shared.run_tool(["sysctl", "-n", key],
+                                    timeout=shared.TOOL_TIMEOUT_QUICK,
+                                    capture_output=True,
+                                    text=True).stdout.strip() or "?"
+        except (OSError, shared.ToolTimeout):
             value = "?"
         print("sysctl %s = %s" % (key, value))
 
@@ -748,10 +749,12 @@ def cmd_diag(paths):
         print("connection ladder: path state unreadable (%s)" % e)
 
     try:
-        dump = subprocess.run(["wg", "show", "wg0"], capture_output=True,
-                              text=True)
+        dump = shared.run_tool(["wg", "show", "wg0"],
+                               timeout=shared.TOOL_TIMEOUT_QUICK,
+                               capture_output=True,
+                               text=True)
         print("wg show wg0:\n%s" % (dump.stdout.strip() or dump.stderr.strip()))
-    except OSError as e:
+    except (OSError, shared.ToolTimeout) as e:
         print("wg show wg0: unavailable (%s)" % e)
 
 
@@ -893,9 +896,10 @@ def _ensure_ssh_identity(ssh_dir, name):
     os.makedirs(ssh_dir, mode=0o700, exist_ok=True)
     key = os.path.join(ssh_dir, "id_ed25519")
     if not os.path.exists(key):
-        proc = subprocess.run(
+        proc = shared.run_tool(
             ["ssh-keygen", "-q", "-t", "ed25519", "-N", "",
              "-C", "shomescale@%s" % name, "-f", key],
+            timeout=shared.TOOL_TIMEOUT_DEFAULT,
             stdin=subprocess.DEVNULL, capture_output=True, text=True)
         if proc.returncode != 0:
             raise RuntimeError("ssh-keygen failed: %s" % proc.stderr.strip())
@@ -951,7 +955,6 @@ def cmd_ssh(args, paths):
     key — so the cert can never be offered to another host by agent or
     auto-pickup. Any args after `--` are passed through to ssh."""
     import getpass
-    import subprocess
     import time
     from shomescale_auth import authed_request
     import shomescale_identity as ident
@@ -1013,8 +1016,9 @@ def cmd_ssh(args, paths):
                 resp.get("audit_id"))
 
     if args.print_cert:
-        proc = subprocess.run(["ssh-keygen", "-Lf", cert_path],
-                              capture_output=True, text=True)
+        proc = shared.run_tool(["ssh-keygen", "-Lf", cert_path],
+                               timeout=shared.TOOL_TIMEOUT_QUICK,
+                               capture_output=True, text=True)
         print(proc.stdout.strip() or proc.stderr.strip())
         return proc.returncode
     if args.request_only:

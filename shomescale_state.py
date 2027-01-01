@@ -28,6 +28,8 @@ import subprocess
 import tempfile
 from typing import Any
 
+import shared
+
 MAX_BACKUPS = 5
 
 #: Production state directory (systemd ``StateDirectory=shomescale``).
@@ -193,7 +195,11 @@ def assert_encrypt_state_allowed(enable: bool) -> None:
 
 
 def _run(cmd: list[str], **kw) -> subprocess.CompletedProcess:
-    return subprocess.run(cmd, check=True, capture_output=True, **kw)
+    # R11-Q1: bounded via the shared policy (TPM/openssl calls are one-shot
+    # leaf tools). Callers may still pass a longer timeout= for a known-slow
+    # operation; the default kills a wedged tpm2-tools/openssl hang.
+    kw.setdefault("timeout", shared.TOOL_TIMEOUT_CERT)
+    return shared.run_tool(cmd, check=True, capture_output=True, **kw)
 
 
 def seal_state_bytes(plaintext: bytes) -> dict:

@@ -20,8 +20,8 @@ as S1), so the whole module is unit-testable without a kernel.
 import ipaddress
 import logging
 import os
-import subprocess
 
+import shared
 from shomescale_nft import delete_table_cmds, render_ruleset
 from shomescale_prefix import validate_prefix
 
@@ -39,15 +39,9 @@ ROUTER_SYSCTLS = [
 
 
 def _default_runner(argv):
-    try:
-        proc = subprocess.run([str(a) for a in argv], capture_output=True,
-                              text=True)
-        out = proc.stdout
-        if proc.returncode != 0 and proc.stderr:
-            out = (out + "\n" if out else "") + proc.stderr
-        return proc.returncode, out
-    except (FileNotFoundError, OSError) as e:
-        return 127, str(e)
+    """Bounded (rc, text) runner — see shared.tool_runner (R11-Q1)."""
+    return shared.tool_runner(argv, timeout=shared.TOOL_TIMEOUT_DEFAULT,
+                              stderr="on_error")
 
 
 def enumerate_interfaces(runner=None):

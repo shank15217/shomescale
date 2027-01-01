@@ -41,6 +41,7 @@ import time
 from collections import deque
 from typing import Any, Deque, Dict, List, Optional, Tuple
 
+import shared
 import shomescale_audit as audit_mod
 import shomescale_identity as ident
 import shomescale_policy as policy
@@ -159,9 +160,10 @@ class KrlManager:
                              "ssh-init` before publishing a KRL")
         version = max(self._read_version(), 0) + 1
         tmp_krl = self.krl_path + ".tmp"
-        proc = subprocess.run(
+        proc = shared.run_tool(
             ["ssh-keygen", "-k", "-f", tmp_krl,
              "-s", self.ca.active_key + ".pub", self.manifest_path],
+            timeout=shared.TOOL_TIMEOUT_CERT,
             stdin=subprocess.DEVNULL, capture_output=True, text=True)
         if proc.returncode != 0:
             try:

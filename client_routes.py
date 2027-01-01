@@ -82,15 +82,11 @@ def default_runner(argv):
 
     On failure stderr is appended so callers get the actual kernel/tool
     message instead of a bare rc (learned the hard way on a live restore).
+    Bounded via the shared runner facade (R11-Q1): a wedged ``ip``/
+    ``sysctl`` returns (124, msg) and is logged, never hangs the loop.
     """
-    try:
-        proc = subprocess.run(argv, capture_output=True, text=True)
-        out = proc.stdout
-        if proc.returncode != 0 and proc.stderr:
-            out = (out + "\n" if out else "") + proc.stderr
-        return proc.returncode, out
-    except (FileNotFoundError, OSError) as e:
-        return 127, str(e)
+    return shared.tool_runner(argv, timeout=shared.TOOL_TIMEOUT_DEFAULT,
+                              stderr="on_error")
 
 
 def normalize_cidr(text):
@@ -665,10 +661,11 @@ class _Fabric:
             raise RigError("router default via %s.1: %s" % (subnet, out))
         _sh(["sysctl", "-qw", "net.ipv4.conf.%s.rp_filter=0" % m_if],
             ns=self.mid_ns)
-        subprocess.run(["ip", "netns", "exec", ns, "sysctl", "-qw",
-                        "net.ipv4.ip_forward=1",
-                        "net.ipv4.conf.all.rp_filter=0",
-                        "net.ipv4.conf.default.rp_filter=0"], check=False)
+        shared.run_tool(["ip", "netns", "exec", ns, "sysctl", "-qw",
+                         "net.ipv4.ip_forward=1",
+                         "net.ipv4.conf.all.rp_filter=0",
+                         "net.ipv4.conf.default.rp_filter=0"],
+                        timeout=shared.TOOL_TIMEOUT_DEFAULT, check=False)
         # client needs a return path into the router's underlay /24
         _sh(["route", "replace", "%s.0/24" % subnet, "via", self.client_gw],
             ns=self.client_ns)
