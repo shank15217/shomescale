@@ -50,6 +50,7 @@ from urllib.parse import parse_qs, urlsplit
 from typing import Callable, Dict, List, Optional, Tuple
 
 import shomescale_audit
+from shared import atomic_write_json
 from shomescale_identity import (SERVER_IDENTITY_FILE, ServerSigningKey,
                                  canonical_bytes)
 from shomescale_policy import (PolicyRejected, compile_policy,
@@ -168,19 +169,12 @@ class _JsonStore:
                 logger.exception("credential store unreadable: %s", self.path)
 
     def _save_unlocked(self):
-        tmp = self.path + ".tmp"
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                json.dump(self.data, f, indent=2, sort_keys=True)
-            os.replace(tmp, self.path)
-            os.chmod(self.path, 0o600)
-        except OSError:
-            try:
-                os.unlink(tmp)
-            except OSError:
-                pass
-            raise
+        # R11-Q4: single shared atomic writer. This used to be the worst of
+        # the four implementations (O_TRUNC on a predictable ".tmp", no
+        # fsync at all, chmod AFTER the rename) on the one file where an
+        # empty result is worst: admin credentials.
+        atomic_write_json(self.path, self.data, mode=0o600, fsync_dir=True,
+                          indent=2, sort_keys=True)
 
     def _find_unlocked(self, item_id: str) -> Optional[dict]:
         for it in self.data["items"]:
@@ -1752,14 +1746,10 @@ class PolicyVersions:
             return []
 
     def _save_unlocked(self):
-        tmp = self.index_path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(self._index, f, indent=2)
-        os.replace(tmp, self.index_path)
-        try:
-            os.chmod(self.index_path, 0o600)
-        except OSError:
-            pass
+        # R11-Q4: single shared atomic writer (was plain open("w") on a
+        # predictable ".tmp", no fsync, chmod after rename).
+        atomic_write_json(self.index_path, self._index, mode=0o600,
+                          fsync_dir=True, indent=2)
 
     def snapshot_bytes(self, data: bytes, principal: dict,
                        cause: str) -> dict:

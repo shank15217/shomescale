@@ -9,6 +9,7 @@ import math
 import os
 import re as _re
 import subprocess as _subprocess
+import tempfile as _tempfile
 
 # ---------------------------------------------------------------------------
 # Release identity (P9: shomescale --version, update downgrade guard)
@@ -239,44 +240,124 @@ def sanitize_local_endpoints(entries):
 
 # ---------------------------------------------------------------------------
 # Secret-file persistence helper
+# THE atomic writer (R11-Q4) — single implementation for every durable,
+# secret-safe file write in the codebase.
+#
+# Before R11-Q4 four divergent implementations existed (audit t_5afb1831
+# §3.4): two fsynced the containing directory and two did not; the
+# credential store used O_TRUNC on a predictable ".tmp" with no fsync at
+# all. New code MUST go through this helper; tests/test_atomic_write_policy.py
+# gates delegation and crash-proof semantics on it (G7 authoritative).
+#
+# Guarantees:
+#   * temp file is created by tempfile.mkstemp — unpredictable name,
+#     O_EXCL semantics, 0600 from the first byte (never momentarily
+#     world-readable, never follows a pre-planted symlink or clobbers an
+#     attacker-created predictable ".tmp");
+#   * contents are fsynced BEFORE the publish;
+#   * the mode is applied to the temp BEFORE the rename (never after);
+#   * the rename is a single os.replace (destination is never truncated);
+#   * with fsync_dir=True the containing directory is fsynced after the
+#     rename, so the rename itself survives a power cut;
+#   * with rotate=N the previous file is chained to .bak1..bakN first
+#     (shomescale_state rotation semantics);
+#   * on any failure the temp is removed and the exception re-raised —
+#     the destination is left holding the previous good content.
 # ---------------------------------------------------------------------------
-def write_private_json(path, data):
-    """Atomically persist `data` as JSON at `path`, owner-readable only.
-
-    The temp file is created with O_CREAT|O_WRONLY|O_EXCL and mode 0600,
-    so it is NEVER momentarily world-readable: the classic
-    "write(open(path,'w')) then chmod" pattern exposes the secret for the
-    whole write window (and to any reader racing the chmod). Because the
-    fd is opened 0600 from the start, the renamed file is 0600 with no
-    chmod needed at all.
-
-    O_EXCL also refuses to follow a pre-planted symlink or clobber an
-    attacker-created .tmp (classic TOCTOU on predictable temp names); a
-    stale .tmp from a crashed run is removed and retried once.
-    """
-    tmp = path + ".tmp"
-    flags = os.O_CREAT | os.O_WRONLY | os.O_EXCL
+def _fsync_dirname(dirname):
+    """fsync a directory so renames/creations inside it are durable."""
     try:
-        fd = os.open(tmp, flags, 0o600)
-    except FileExistsError:
+        fd = os.open(dirname, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
+def _rotate_backups(path, keep):
+    """path->.bak1, .bak{i}->.bak{i+1}; anything beyond ``keep`` dies.
+
+    No-op when ``path`` does not exist (never shift an existing chain for
+    a first write — shomescale_state semantics).
+    """
+    if not os.path.exists(path):
+        return
+    newest = path + ".bak%d" % keep
+    if os.path.exists(newest):
         try:
-            os.unlink(tmp)
+            os.remove(newest)
         except OSError:
             pass
-        fd = os.open(tmp, flags, 0o600)
+    for i in range(keep - 1, 0, -1):
+        src = path + ".bak%d" % i
+        if os.path.exists(src):
+            os.replace(src, path + ".bak%d" % (i + 1))
+    if os.path.exists(path):
+        os.replace(path, path + ".bak1")
+
+
+def atomic_write(path, data, mode=0o600, fsync_dir=True, rotate=None):
+    """Atomically and durably write ``data`` (str or bytes) to ``path``.
+
+    See the block comment above for the full guarantee list. ``mode``
+    defaults to 0600 (owner-only) and is applied before the rename;
+    ``fsync_dir=True`` (default) also fsyncs the containing directory;
+    ``rotate=N`` keeps N ``.bak`` generations before publishing.
+    """
+    if isinstance(data, str):
+        payload = data.encode("utf-8")
+    elif isinstance(data, (bytes, bytearray, memoryview)):
+        payload = bytes(data)
+    else:
+        raise TypeError("atomic_write needs str/bytes, got %s"
+                        % type(data).__name__)
+    d = os.path.dirname(os.path.abspath(path)) or "."
+    fd, tmp = _tempfile.mkstemp(dir=d,
+                                prefix=".tmp-" + os.path.basename(path) + ".")
     try:
-        with os.fdopen(fd, "w") as f:
-            import json as _json  # local: shared.py stays stdlib-lean
-            _json.dump(data, f, indent=2)
+        with os.fdopen(fd, "wb") as f:
+            f.write(payload)
             f.flush()
             os.fsync(f.fileno())
+        os.chmod(tmp, mode)
+        if rotate:
+            _rotate_backups(path, rotate)
         os.replace(tmp, path)
-    except Exception:
+        if fsync_dir:
+            _fsync_dirname(d)
+    except BaseException:
         try:
             os.unlink(tmp)
         except OSError:
             pass
         raise
+
+
+def atomic_write_json(path, obj, mode=0o600, fsync_dir=True, rotate=None,
+                      indent=2, sort_keys=False):
+    """JSON convenience over :func:`atomic_write` (same guarantees)."""
+    import json as _json  # local: shared.py stays stdlib-lean
+    atomic_write(path, _json.dumps(obj, indent=indent, sort_keys=sort_keys),
+                 mode=mode, fsync_dir=fsync_dir, rotate=rotate)
+
+
+# ---------------------------------------------------------------------------
+# Secret-file persistence helper
+# ---------------------------------------------------------------------------
+def write_private_json(path, data):
+    """Atomically persist `data` as JSON at `path`, owner-readable only.
+
+    R11-Q4: this is now a thin alias for :func:`atomic_write_json` — the
+    single shared writer. Same discipline as before (0600 from the first
+    byte, unpredictable temp name, fsync before publish) plus the
+    directory fsync the old copy was missing, so peer/identity state files
+    are as crash-proof as state.json.
+    """
+    atomic_write_json(path, data)
 
 
 # ---------------------------------------------------------------------------
