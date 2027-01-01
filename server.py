@@ -64,6 +64,39 @@ def get_relayb_control_plane():
     return _RELAYB_CP
 
 
+# ---------------------------------------------------------------------------
+# R10 (v1.1.0) — relay-B advertised endpoint: netmap pass-through (pure data)
+# ---------------------------------------------------------------------------
+# The co-located relay's dial address (``--relay-b-advertise`` is wired by
+# R10-IMPL-RELAY via this setter; bind != advertise is the operator's
+# call, e.g. public FQDN behind NAT). This card lands the SCHEMA: the
+# get_peers response carries the value verbatim under ``relay_b`` so the
+# RELAY card's client consumes it from the netmap instead of hand-edited
+# config.json, and a cached last-known-good survives directory outages.
+# None = not advertised => field absent (older/relay-less deployments keep
+# byte-identical payloads). No ACL meaning: reachability hint only, the
+# relay itself still gates every allocation through grant_lookup.
+_RELAY_B_ADVERTISE = None
+
+
+def set_relay_b_advertise(endpoint):
+    """Install the operator-configured relay-B dial address (or None)."""
+    global _RELAY_B_ADVERTISE
+    if endpoint is not None:
+        ep = str(endpoint).strip()
+        # Netmap-borne string: refuse whitespace/control characters
+        # (wg-quick injection class) and absurd lengths; host:port shape
+        # validation is the client's problem (FQDNs are legitimate).
+        if not ep or len(ep) > 253 or any(c.isspace() or c < "\x20"
+                                          for c in ep):
+            raise ValueError("relay_b advertise endpoint must be a "
+                             "whitespace-free host:port string")
+        endpoint = ep
+    _RELAY_B_ADVERTISE = endpoint
+    logger.info("relay-B advertised endpoint: %s",
+                endpoint or "(not advertised)")
+
+
 def _pub_b64_to_hex(value):
     """Directory pubkeys are base64; the relay wire works in hex."""
     try:
@@ -1446,11 +1479,36 @@ def _dispatch_peer(action, req, ident, addr, store, audit=None):
         local_endpoint = req.get("local_endpoint")
         if local_endpoint is not None:
             local_endpoint = auth.require_ipv4_endpoint(local_endpoint)
+        # R10: additive multi-address advertisement. FAIL-SOFT by design
+        # (contrast local_endpoint above, which is strict): an invalid
+        # entry is dropped, logged and counted — a stale or hostile extra
+        # address must never cut a node off the mesh, and RFC1918-only
+        # filtering here keeps a compromised peer from turning every other
+        # node into an LAN scanner (path selection is never an
+        # authorization channel). Key present but wholly invalid clears
+        # the list; key absent leaves the stored list untouched.
+        local_endpoints = req.get("local_endpoints")
+        if local_endpoints is not None:
+            local_endpoints, dropped = shared.sanitize_local_endpoints(
+                local_endpoints)
+            if dropped:
+                logger.warning(
+                    "hello %s: dropped %d invalid local_endpoints "
+                    "entr%s (RFC1918 IPv4:port only; hello survives)",
+                    uid, dropped, "y" if dropped == 1 else "ies")
+                try:
+                    import shomescale_metrics
+                    shomescale_metrics.get_default_registry().inc(
+                        "shomescaled_local_endpoint_entries_dropped_total",
+                        value=dropped)
+                except Exception:
+                    pass  # telemetry never gates the dataplane
         ok, response = store.hello(uid, f"{addr[0]}:{port}",
                                    local_endpoint=local_endpoint,
                                    nat_type=req.get("nat_type"),
                                    observed_udp_endpoint=req.get(
-                                       "observed_udp_endpoint"))
+                                       "observed_udp_endpoint"),
+                                   local_endpoints=local_endpoints)
         # S4c (R1 D6): RECORD the netcheck self-report for diagnosis
         # ("why is this pair relayed?"). It MUST NOT drive path
         # selection — path evidence is the WireGuard handshake, and the
@@ -1580,6 +1638,12 @@ def _dispatch_peer(action, req, ident, addr, store, audit=None):
         # the RELAY_UDP candidate off it).
         if _RELAYB_CP is not None:
             _decorate_relayb_vnis(peers, ident)
+        # R10: relay-B dial address rides the netmap (pure data, set by
+        # the RELAY card's startup flag via set_relay_b_advertise; absent
+        # when not advertised). Client-side last-known-good caching and
+        # RELAY_UDP consumption belong to R10-IMPL-RELAY.
+        if _RELAY_B_ADVERTISE:
+            resp["relay_b"] = {"endpoint": _RELAY_B_ADVERTISE}
         # P2: the DNS policy document rides the netmap (design decision:
         # DNS is state delivered in the peer payload; the client renders
         # and materialises it locally, so a later directory outage cannot

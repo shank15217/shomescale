@@ -95,6 +95,11 @@ FAMILIES: Dict[str, Tuple[str, str, Tuple[str, ...]]] = {
     "shomescaled_diag_counter": (
         "gauge", "Client diagnostic counters since daemon start, by name.",
         ("name",)),
+    "shomescaled_local_endpoint_entries_dropped_total": (
+        "counter",
+        "Invalid entries dropped fail-soft from advertised hello "
+        "local_endpoints lists at the trust boundary (R10; the hello "
+        "itself survives).", ()),
 }
 
 # label name -> closed value set (None = documented but open)
