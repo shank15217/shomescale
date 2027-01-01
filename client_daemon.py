@@ -25,6 +25,7 @@ from client_routes import RouteManager
 from client_router import RouterApplier, enumerate_interfaces, \
     candidate_routes, filter_local_overlaps
 from client_path import HYSTERESIS, PathManager, spray_config
+import client_candidates
 import client_nat
 import client_telemetry
 import shomescale_lock as lockmod
@@ -719,11 +720,13 @@ def _run_daemon(config, config_file, server_host=None, server_port=None):
     else:
         logger.warning("Local mesh: could not detect LAN IP")
 
-    # Derive subnet from local IP (assume /24 for now)
-    local_subnet = None
-    if local_ip:
-        parts = local_ip.split(".")
-        local_subnet = f"{parts[0]}.{parts[1]}.{parts[2]}.0/24"
+    # R10: derive the REAL interface prefix for the LAN path. The old
+    # "assume /24 for now" guess broke every non-/24 site (a /22 peer on
+    # the same VLAN was demoted to lan_routed at best); the /24 form
+    # survives only as the documented fallback when the netmask cannot be
+    # read (shared with the flap re-derive below via ONE function, so a
+    # DHCP renewal on a /22 can never resurrect the /24 guess).
+    local_subnet = client_candidates.derive_local_subnet(local_ip)
 
     # --- HA state -------------------------------------------------------
     state_dir = os.path.dirname(config_file) or "."
@@ -1251,9 +1254,11 @@ def _run_daemon(config, config_file, server_host=None, server_port=None):
                         "hello and netcheck will follow", local_ip, cur_ip)
             local_ip = cur_ip
             config["local_ip"] = cur_ip
-            octets = cur_ip.split(".")
-            if len(octets) == 4:
-                local_subnet = "%s.%s.%s.0/24" % tuple(octets[:3])
+            # R10: re-derive the REAL prefix from the NEW interface table
+            # (this is the flap path the audit flagged: the old /24 guess
+            # here silently regressed a /22 site on every DHCP renewal —
+            # same single function as startup, so both sites move together).
+            local_subnet = client_candidates.derive_local_subnet(cur_ip)
             endpoint_changed = True
         try:
             req = {"action": "hello", "uuid": node_id,
@@ -1268,6 +1273,22 @@ def _run_daemon(config, config_file, server_host=None, server_port=None):
             # Include local endpoint for LAN-direct mesh
             if local_ip:
                 req["local_endpoint"] = f"{local_ip}:{config['listen_port']}"
+            # R10: additive multi-address advertisement. Every PHYSICAL
+            # RFC1918 interface address (not the 8.8.8.8 probe pick alone)
+            # so a peer on a routed-local subnet still gets a LAN_DIRECT
+            # candidate. Enumerated, not probed: an island LAN with no
+            # default route advertises too. The single local_endpoint
+            # above stays the primary for older servers/clients; the
+            # server fail-soft filters this list (invalid entry dropped,
+            # hello never sunk). Detection must never sink a heartbeat.
+            try:
+                local_eps = client_candidates.advertise_local_endpoints(
+                    config["listen_port"], primary_ip=local_ip)
+            except Exception as e:
+                logger.debug("local_endpoints enumeration failed: %s", e)
+                local_eps = []
+            if local_eps:
+                req["local_endpoints"] = local_eps
             # S2: advertise LAN prefixes as REQUESTS (T3: approval gates them).
             if router_applier is not None:
                 prefixes = [c["cidr"] for c in

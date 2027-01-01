@@ -176,6 +176,66 @@ def canonical_ipv4_endpoint(value):
 
 
 # ---------------------------------------------------------------------------
+# R10 (v1.1.0): advertised local-endpoint candidate lists
+# ---------------------------------------------------------------------------
+# Additive hello field: a peer advertises every physical RFC1918 address it
+# listens on ("ip:port" strings) so peers on OTHER routed-local subnets can
+# still build a LAN_DIRECT candidate. The single legacy `local_endpoint`
+# stays the primary for older servers/clients. The server FAIL-SOFT filters
+# this list at the trust boundary: an invalid entry is dropped, never a
+# rejected hello (a stale or hostile extra address must not cut a node off
+# from the mesh). Path selection is never an authorization channel, so the
+# filter is strict: RFC1918 IPv4 ONLY (loopback, link-local, CGNAT/mesh
+# 100.64/10, multicast and public addresses are all refused).
+MAX_LOCAL_ENDPOINTS = 8
+
+_RFC1918 = (_ipaddress.ip_network("10.0.0.0/8"),
+            _ipaddress.ip_network("172.16.0.0/12"),
+            _ipaddress.ip_network("192.168.0.0/16"))
+
+
+def is_rfc1918(ip_str):
+    """True for an IPv4 dotted-quad inside 10/8, 172.16/12 or 192.168/16."""
+    try:
+        addr = _ipaddress.IPv4Address(ip_str)
+    except ValueError:
+        return False
+    return any(addr in net for net in _RFC1918)
+
+
+def sanitize_local_endpoints(entries):
+    """Filter a client-advertised local_endpoints list.
+
+    Returns (clean_list, dropped_count). Rules (R10 decision D2):
+      * input must be a list of "ip:port" strings; anything else -> ([], n)
+      * each entry strictly canonical IPv4:port (canonical_ipv4_endpoint)
+      * address must be RFC1918 — this rejects loopback, link-local,
+        CGNAT/mesh 100.64/10, multicast and every public address
+      * duplicates removed, order preserved, capped at MAX_LOCAL_ENDPOINTS
+    Invalid/dropped entries are counted, never fatal.
+    """
+    if entries is None:
+        return [], 0
+    if not isinstance(entries, (list, tuple)):
+        return [], 1
+    clean = []
+    dropped = 0
+    for raw in entries:
+        canon = canonical_ipv4_endpoint(raw)
+        if canon is not None and is_rfc1918(canon.rpartition(":")[0]):
+            if canon not in clean:
+                clean.append(canon)
+            else:
+                dropped += 1  # duplicate: not a second candidate
+            continue
+        dropped += 1
+    if len(clean) > MAX_LOCAL_ENDPOINTS:
+        dropped += len(clean) - MAX_LOCAL_ENDPOINTS
+        clean = clean[:MAX_LOCAL_ENDPOINTS]
+    return clean, dropped
+
+
+# ---------------------------------------------------------------------------
 # Secret-file persistence helper
 # ---------------------------------------------------------------------------
 def write_private_json(path, data):

@@ -1500,7 +1500,8 @@ class PeersStore(RoutesStoreMixin, ExitStoreMixin, DnsPolicyStoreMixin):
         return rotated
 
     def hello(self, name_or_uuid, endpoint, local_endpoint=None,
-              nat_type=None, observed_udp_endpoint=None):
+              nat_type=None, observed_udp_endpoint=None,
+              local_endpoints=None):
         """Update heartbeat. Accepts name or uuid.
 
         Revoked peers are rejected with ``revoked: True`` so their daemon
@@ -1531,6 +1532,13 @@ class PeersStore(RoutesStoreMixin, ExitStoreMixin, DnsPolicyStoreMixin):
             if local_endpoint is None:
                 return False, {"status": "error",
                                "msg": "local_endpoint must be IPv4:port"}
+        if local_endpoints is not None:
+            # R10: re-sanitize at the store layer too (defense-in-depth,
+            # same RFC1918-only rules as the server's trust-boundary
+            # filter) so no dispatch path that forgets the gate can ever
+            # persist unvalidated client aim data.
+            local_endpoints, _ = shared.sanitize_local_endpoints(
+                local_endpoints)
         ref = self._require_writer("hello")
         if ref:
             return ref
@@ -1573,6 +1581,14 @@ class PeersStore(RoutesStoreMixin, ExitStoreMixin, DnsPolicyStoreMixin):
                 netmap_changed = netmap_changed or \
                     info.get("local_endpoint") != local_endpoint
                 info["local_endpoint"] = local_endpoint
+            if local_endpoints is not None:
+                # R10: a changed candidate list is netmap-visible (it is
+                # the LAN aiming data every peer builds rungs from):
+                # seq bumps, policy epoch stays. Absent key = untouched.
+                netmap_changed = netmap_changed or \
+                    list(info.get("local_endpoints") or []) != \
+                    list(local_endpoints)
+                info["local_endpoints"] = local_endpoints
             if nat_type is not None:
                 if nat_type in client_nat.NAT_TYPES:
                     info["nat_type"] = nat_type
@@ -1901,6 +1917,12 @@ class PeersStore(RoutesStoreMixin, ExitStoreMixin, DnsPolicyStoreMixin):
                         > client_nat.OBSERVED_TTL:
                     observed = None  # stale beacon: do not aim at a dead mapping
                 entry["observed_endpoint"] = observed
+                # R10: additive multi-address LAN candidates (server has
+                # already fail-soft validated RFC1918-only). ABSENT, not
+                # null, when the peer advertises none: older consumers'
+                # payloads stay byte-identical (R6).
+                if info.get("local_endpoints"):
+                    entry["local_endpoints"] = list(info["local_endpoints"])
                 candidates.append(entry)
 
             # Apply ACL filtering against the canonical name

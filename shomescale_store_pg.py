@@ -957,7 +957,8 @@ class PgStore:
         ) from last_exc
 
     def hello(self, name_or_uuid, endpoint, local_endpoint=None,
-              nat_type=None, observed_udp_endpoint=None):
+              nat_type=None, observed_udp_endpoint=None,
+              local_endpoints=None):
         """Heartbeat. S6b (D9): an endpoint ROAM is netmap-visible but
         NOT a policy mutation — it bumps ``netmap_seq`` (so
         watch_netmap pushes the new endpoint at an unchanged epoch) and
@@ -968,12 +969,20 @@ class PgStore:
         for wire compatibility but NOT persisted: NAT observation tables
         are JSON-backend surface only (see HA-OPERATIONS.md).
 
+        R10 ``local_endpoints`` IS persisted (peers.meta JSONB, no schema
+        migration): it is addressing data every peer builds LAN rungs
+        from, needed on the HA backend too. Store-layer re-sanitize
+        (RFC1918-only) mirrors the JSON backend's defense-in-depth.
+
         R2.5 parity: every heartbeat first runs the expiry sweep (the
         JSON backend's _enforce_expiry_unlocked rides the hello path),
         and an EXPIRED peer is refused with code key_expired /
         key_expired:True — NOT a revocation: the daemon keeps its key
         files and must drive a proven rotate to re-authenticate."""
         self._require_writer("hello")
+        if local_endpoints is not None:
+            local_endpoints, _ = shared.sanitize_local_endpoints(
+                local_endpoints)
         self.enforce_expiry()
         now = self.clock()
         with self.lock:
@@ -981,7 +990,8 @@ class PgStore:
             try:
                 cur = conn.cursor()
                 cur.execute(
-                    "SELECT peer_uuid, endpoint, online FROM peers "
+                    "SELECT peer_uuid, endpoint, online,"
+                    " meta->'local_endpoints' FROM peers "
                     "WHERE peer_uuid::text = %s OR name = %s",
                     (name_or_uuid, name_or_uuid))
                 row = cur.fetchone()
@@ -1006,8 +1016,24 @@ class PgStore:
                     " local_endpoint=COALESCE(%s, local_endpoint) "
                     "WHERE peer_uuid=%s",
                     (endpoint, now, local_endpoint, uid))
-                if row[1] != endpoint or not row[2]:
-                    # Roam / reconnect: seq advances, policy_epoch stays.
+                le_changed = False
+                if local_endpoints is not None:
+                    # R10: candidate list change is netmap-visible (JSON
+                    # backend parity). Compare PARSED jsonb (psycopg
+                    # delivers it as a list) so re-advertising the same
+                    # addresses never re-bumps the seq.
+                    old_le = row[3] if isinstance(row[3], list) else []
+                    le_changed = list(old_le) != list(local_endpoints)
+                    if le_changed:
+                        cur.execute(
+                            "UPDATE peers SET meta ="
+                            " COALESCE(meta, '{}'::jsonb) ||"
+                            " jsonb_build_object('local_endpoints',"
+                            " %s::jsonb) WHERE peer_uuid=%s",
+                            (json.dumps(local_endpoints), uid))
+                if row[1] != endpoint or not row[2] or le_changed:
+                    # Roam / reconnect / candidates change: seq advances,
+                    # policy_epoch stays.
                     self.next_seq(cur)
                 cur.close()
                 conn.commit()
@@ -1467,7 +1493,7 @@ class PgStore:
                 uid = str(uid)
                 if not include_self and uid == viewer_uuid:
                     continue
-                candidates.append({
+                entry = {
                     "name": name,
                     "uuid": uid,
                     "pubkey": kpub or pubkey,
@@ -1476,7 +1502,14 @@ class PgStore:
                     "internal_ip": ip,
                     "allowed_ips": (ip + "/32") if ip else None,
                     "key_generation": int(kgen) if kgen else 0,
-                })
+                }
+                # R10: additive multi-address LAN candidates (JSON
+                # backend parity). ABSENT, not null, when the peer
+                # advertises none -> older consumers unchanged (R6).
+                le = (_meta or {}).get("local_endpoints")
+                if le:
+                    entry["local_endpoints"] = list(le)
+                candidates.append(entry)
             # ACL rules match peer NAMES: filter against the resolved
             # canonical name, never the raw identifier (F-1).
             return self.acls.filter_peers(viewer_name, candidates)
