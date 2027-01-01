@@ -9,6 +9,10 @@ jobs:
   test:
     name: pytest (py${{ matrix.python-version }})
     runs-on: ubuntu-latest
+    # R10-AUDIT-CODE Q2 (t_0e29f46d): bounded job. The filtered default suite
+    # needs ~2-4 min per interpreter; 30 min is a generous ceiling that still
+    # fails fast instead of burning GitHub's 360-minute default.
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -27,16 +31,37 @@ jobs:
         # the wg binary to exist on PATH.
         run: sudo apt-get update -qq && sudo apt-get install -y -qq wireguard-tools
       - name: Run test suite
-        # Tests bind ephemeral ports only (port=0); no wireguard kernel module
-        # or root required. NOTE: the L2 netns rows (tests/test_netns_*.py)
-        # require root + SHOMESCALE_NETNS_TESTS=1 on the lab host and
-        # silently SKIP here — see docs/R62-MERGE-RUNBOOK.md; they are a
-        # mandatory merge leg, CI green alone is not enough.
-        run: uv run pytest tests/ -q
+        # Tests bind ephemeral ports only (port=0); no wireguard kernel
+        # module or root required.
+        #
+        # Time budget (R10-AUDIT-CODE Q2): pytest-timeout enforces 120 s per
+        # test (pyproject [tool.pytest.ini_options]); netns-tier rows are
+        # boosted to 900 s by tests/time_budget.py — deselected here anyway.
+        #
+        # Filter: the documented CI default from
+        # tests/acceptance/conftest.py is now actually applied. `-m "not
+        # netns and not container"` deselects the L2 netns rows (every
+        # tests/test_netns_*.py carries pytest.mark.netns now) and the F7
+        # container rows. On GitHub's unprivileged runners those rows could
+        # only ever "skip loudly" (no root/CAP_NET_ADMIN, no container
+        # runtime), so deselecting is the SAME effective coverage with fewer
+        # outcomes to misread. No intended CI coverage is dropped.
+        #
+        # The netns tier stays a MANDATORY merge leg on the root lab host,
+        # never a GitHub job (docs/R62-MERGE-RUNBOOK.md §2). Lab leg, now
+        # bounded the same way (120 s default / 900 s per netns row):
+        #
+        #   SHOMESCALE_NETNS_TESTS=1 env -u PYTHONPATH \
+        #     .venv/bin/python -m pytest tests/ -q -m netns
+        #
+        # A green CI alone does not prove the netns legs: the run above must
+        # show every netns row PASSED (never SKIPPED) on the lab host.
+        run: uv run pytest tests/ -q -m "not netns and not container"
 
   lint:
     name: ruff + mypy baseline
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6

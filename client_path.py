@@ -1171,8 +1171,23 @@ def _ns_argv(ns, argv):
     return ["ip", "netns", "exec", ns] + [str(a) for a in argv]
 
 
-def _ns_run(ns, argv):
-    p = subprocess.run(_ns_argv(ns, argv), capture_output=True, text=True)
+#: R10-AUDIT-CODE Q1/Q2 (t_0e29f46d): every lab subprocess probe is bounded.
+#: The py-spy wedge was exactly this call blocked forever inside
+#: `ip netns exec`, holding the pair thread so wait_state's own deadline
+#: never got a poll back. Values are generous for healthy commands
+#: (ping -W 1, arping, cat) and finite for broken ones.
+_NS_RUN_TIMEOUT = 30.0
+_QAH_LIST_TIMEOUT = 10.0
+
+
+def _ns_run(ns, argv, timeout=_NS_RUN_TIMEOUT):
+    try:
+        p = subprocess.run(_ns_argv(ns, argv), capture_output=True,
+                           text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        logger.warning("_ns_run %s %s: timed out after %.0fs", ns, argv[0],
+                       timeout)
+        return 124, "<_ns_run %s timed out after %.0fs>" % (argv[0], timeout)
     return p.returncode, p.stdout + p.stderr
 
 
@@ -1180,8 +1195,9 @@ def _qah_lab_ready():
     """True when the QA-H F1 testbed is currently built (fixture active)."""
     try:
         p = subprocess.run(["ip", "netns", "list"],
-                           capture_output=True, text=True)
-    except OSError:
+                           capture_output=True, text=True,
+                           timeout=_QAH_LIST_TIMEOUT)
+    except (OSError, subprocess.TimeoutExpired):
         return False
     return _QAH[0] in p.stdout
 

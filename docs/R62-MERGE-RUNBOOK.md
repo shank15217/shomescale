@@ -11,8 +11,15 @@ turn the suite green.
 ## 1. Full suite (lab host, root)
 
 ```sh
-env -u PYTHONPATH .venv/bin/python -m pytest tests/ -q
+env -u PYTHONPATH .venv/bin/python -m pytest tests/ -q -m "not netns and not container"
 ```
+
+Time budget (R10-AUDIT-CODE Q2, t_0e29f46d): `pytest-timeout` caps every
+test at 120 s (thread method) and netns-tier rows at 900 s
+(`tests/time_budget.py`), so a broken row fails the run instead of
+wedging it. On a root lab host the netns tier would otherwise RUN during
+an unfiltered full-suite pass — keep the `-m` filter above for the
+default pass and run the netns legs explicitly (§2).
 
 The TLS tests require the AKI-bearing CA (main >= `3b3dfd5`,
 Authority Key Identifier on issued certs) or they fail under
@@ -36,6 +43,21 @@ Gate (see the module docstring): root + `ip`/`nft`/`wg` present +
 can NEVER run these rows — a green CI alone does not prove the netns
 legs. A merge is only valid when the run above shows every netns row
 PASSED (never `SKIPPED`) on the lab host.
+
+Marker note (t_0e29f46d): every `tests/test_netns_*.py` file now also
+carries `pytest.mark.netns`, which is what CI's
+`-m "not netns and not container"` filter deselects on and what boosts
+the row to the 900 s timeout. The acceptance-tier netns rows
+(`tests/acceptance/test_nat_relay_matrix.py` et al.) are capability-gated
+(root + netns probe), NOT env-gated — on a root lab host they run unless
+deselected; include them in the lab leg with:
+
+```sh
+SHOMESCALE_NETNS_TESTS=1 env -u PYTHONPATH .venv/bin/python -m pytest tests/ -q -m netns
+```
+
+Each netns row is bounded at 900 s; a wedged `ip netns exec` now aborts
+that row instead of the run.
 
 ## 3. Static gates
 

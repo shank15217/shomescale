@@ -40,12 +40,16 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 import shared
 import client_stub
 
-pytestmark = pytest.mark.skipif(
+pytestmark = [
+    pytest.mark.netns,
+    pytest.mark.skipif(
     not (os.geteuid() == 0
          and os.environ.get("SHOMESCALE_NETNS_TESTS") == "1"
          and shutil.which("ip") and shutil.which("nft")
          and shutil.which("wg")),
-    reason="needs root + ip/nft/wg + SHOMESCALE_NETNS_TESTS=1")
+    reason="needs root + ip/nft/wg + SHOMESCALE_NETNS_TESTS=1"
+    )
+]
 
 A, B = "q100a", "q100b"
 STUB = shared.STUB_ADDRESS          # 100.64.0.100

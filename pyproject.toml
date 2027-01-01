@@ -18,6 +18,7 @@ dependencies = []
 [project.optional-dependencies]
 dev = [
     "pytest>=7.0",
+    "pytest-timeout>=2.1",
     "dnspython>=2.0",
     "ruff>=0.6",
     "mypy>=1.8",
@@ -109,6 +110,15 @@ py-modules = [
 minversion = "7.0"
 testpaths = ["tests"]
 addopts = "-ra"
+# R10-AUDIT-CODE Q2 (t_0e29f46d): the suite must never hang. Every test gets
+# a hard 120 s budget; netns-tier rows are boosted to 900 s by the shared
+# hook in tests/time_budget.py (NAT-04 legitimately waits up to 900 s).
+# timeout_method=thread because the reproduced wedge (client_path._ns_run ->
+# subprocess.run with no timeout) sits in a non-main thread where SIGALRM
+# cannot land; the thread method aborts the whole run with the offending
+# test named — fail-fast, no silent 360-minute job.
+timeout = 120
+timeout_method = "thread"
 
 # ---------------------------------------------------------------------------
 # Lint / type-check baseline

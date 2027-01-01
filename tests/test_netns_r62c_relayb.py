@@ -62,11 +62,15 @@ from client_path import (BLOCKED, RELAY_TLS, LAN_DIRECT, OBSERVED_DIRECT,
                          PEER_RELAY, RELAY_UDP, PathManager, _kill_proc_group,
                          _SPLICE_MARKER)
 
-pytestmark = pytest.mark.skipif(
+pytestmark = [
+    pytest.mark.netns,
+    pytest.mark.skipif(
     not (os.geteuid() == 0
          and os.environ.get("SHOMESCALE_NETNS_TESTS") == "1"
          and shutil.which("ip") and shutil.which("nft") and shutil.which("wg")),
-    reason="needs root + ip/nft/wg + SHOMESCALE_NETNS_TESTS=1")
+    reason="needs root + ip/nft/wg + SHOMESCALE_NETNS_TESTS=1"
+    )
+]
 
 REPO = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 A, B, R = "s62_a", "s62_b", "s62_r"

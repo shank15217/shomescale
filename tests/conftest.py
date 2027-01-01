@@ -185,3 +185,13 @@ def pytest_configure(config):
         "chaos: F6 fault-injection tests; every loop is bounded < 60 s in CI",
     ):
         config.addinivalue_line("markers", line)
+
+
+def pytest_collection_modifyitems(config, items):
+    """R10-AUDIT-CODE Q2 (t_0e29f46d): netns-tier rows get the 900 s budget.
+
+    The ini default (120 s) bounds everything else; see tests/time_budget.py
+    for the policy and its guard test (tests/test_ci_time_budget.py).
+    """
+    from tests.time_budget import boost_netns_timeouts
+    boost_netns_timeouts(items)
