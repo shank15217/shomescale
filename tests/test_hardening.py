@@ -105,9 +105,11 @@ def live_server(tmp_path):
 
 class TestBoundedAcceptLoop:
     def test_idle_connection_is_dropped_on_timeout(self, live_server, monkeypatch):
-        """A stalled client holds a worker only until SOCKET_TIMEOUT, not forever."""
+        """A stalled client holds a worker only until the read deadline
+        (shared.SOCKET_READ_TIMEOUT_SECONDS, applied in accept_loop), not
+        forever."""
         addr, store, limiter = live_server
-        monkeypatch.setattr(shared, "SOCKET_TIMEOUT", 0.4)
+        monkeypatch.setattr(shared, "SOCKET_READ_TIMEOUT_SECONDS", 0.4)
         conn = socket.create_connection(addr, timeout=5)
         try:
             conn.settimeout(5)

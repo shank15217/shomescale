@@ -25,7 +25,7 @@ from typing import Tuple
 
 import shared
 import shomescale_audit as audit_mod
-from shomescale_protocol import send_json, recv_json
+from shomescale_protocol import send_json, recv_json, ReadTimeoutError
 from shomescale_store import PeersStore
 from shomescale_ha import StoreUnavailable
 from shomescale_store_pg import PgStore, PoolExhaustedError
@@ -763,13 +763,25 @@ class ApiFront:
 def handle_client(conn, addr, api_or_store, admins=None, limiter=None,
                   observer_token=None, plaintext=False, api_ctx=None,
                   audit=None):
+    """Handle one coordination request on an accepted connection.
+
+    Read-path contract (t_7ff6ab5e): the socket carries a per-recv
+    deadline (shared.SOCKET_READ_TIMEOUT_SECONDS, applied at accept and
+    re-asserted here for direct callers). A stalled or partial-frame
+    client can therefore pin this handler for at most one recv timeout,
+    never indefinitely; timeouts mid-protocol (auth challenge 2nd
+    message) surface as ReadTimeoutError and end the handler via the
+    shared error path. This is deliberately NOT an idle-session kill:
+    progress resets the deadline, so established authenticated peers —
+    including the send-only watch_netmap stream — are unaffected.
+    """
     # Back-compat: callers (and older tests) may pass a raw store object.
     api = (api_or_store if isinstance(api_or_store, ApiFront)
            else ApiFront(store=api_or_store))
     limiter = limiter or _AUTH_LIMITER
     try:
         # Read/write deadline so stalled clients cannot hold a worker forever.
-        conn.settimeout(shared.SOCKET_TIMEOUT)
+        conn.settimeout(shared.SOCKET_READ_TIMEOUT_SECONDS)
     except OSError:
         pass
     try:
@@ -1051,6 +1063,12 @@ def handle_client(conn, addr, api_or_store, admins=None, limiter=None,
             send_json(conn, {"status": "error", "msg": f"Missing field: {e}"})
         except Exception:
             pass
+    except ReadTimeoutError as e:
+        # Stalled mid-protocol peer (slowloris-style): reclaim quietly.
+        # A traceback here would let every stalled probe spam the log, and
+        # a response send would just burn another timeout — the finally
+        # closes the socket and the thread returns to the pool.
+        logger.debug("Read timeout from %s: %s", addr, e)
     except Exception:
         logger.exception("Error handling client %s", addr)
         try:
@@ -2263,6 +2281,17 @@ def accept_loop(server, api_or_store, limiter, admins=None,
             conn, addr = server.accept()
         except OSError:
             break
+        # Slowloris bound (t_7ff6ab5e): the accepted socket gets its read
+        # deadline the moment it exists, BEFORE any handler, TLS wrap, or
+        # API route-group code can read from it. Every later read path is
+        # therefore bounded even if a future dispatch branch forgets to
+        # set its own timeout. See shared.SOCKET_READ_TIMEOUT_SECONDS for
+        # the per-recv (not idle-kill) semantics.
+        try:
+            conn.settimeout(shared.SOCKET_READ_TIMEOUT_SECONDS)
+        except OSError:
+            conn.close()
+            continue
         if not limiter.try_acquire():
             logger.warning(
                 "Connection limit (%d) reached; rejecting %s:%s",
@@ -2749,9 +2778,11 @@ def start_server(host, port, bg, log_file, pid_file, peers_file, web_port, dns_p
 
     try:
         # P1-5 wiring: the ONLY accept path is the bounded loop — capped
-        # concurrent handler threads (ConnLimiter) plus the per-connection
-        # SOCKET_TIMEOUT applied inside handle_client. Inline
-        # `accept(); Thread(...)` here would silently orphan the limiter.
+        # concurrent handler threads (ConnLimiter), the read deadline set
+        # on every accepted socket (shared.SOCKET_READ_TIMEOUT_SECONDS,
+        # applied in accept_loop), and the per-connection re-assert inside
+        # handle_client. Inline `accept(); Thread(...)` here would silently
+        # orphan the limiter.
         accept_loop(server, api,
                     ConnLimiter(shared.MAX_CONCURRENT_CLIENTS),
                     admins=admins, observer_token=observer_token,

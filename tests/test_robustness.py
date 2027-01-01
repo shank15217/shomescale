@@ -470,20 +470,34 @@ class TestProtocolFraming:
 
 
 # --------------------------------------------------------------------------
-# Known-defect regression pins (strict xfail: product must not wedge or die)
+# Slowloris / stalled-client regression pins (t_7ff6ab5e)
+#
+# History: these were one strict-xfail DEFECT pin — accepted TCP
+# connections carried no socket timeout and a client that sent the 4-byte
+# length prefix (or nothing) pinned the handler thread in recv_json
+# forever. accept()/handle_client now apply
+# shared.SOCKET_READ_TIMEOUT_SECONDS and recv_json converts a stalled
+# recv into ReadTimeoutError, so per the pin's own instructions the
+# marker was removed and the guard kept as a permanent regression.
 # --------------------------------------------------------------------------
 
-@pytest.mark.xfail(strict=True, reason=(
-    "DEFECT: accepted TCP connections have no socket timeout; a client that "
-    "sends the 4-byte length prefix (or nothing) pins the handler thread in "
-    "recv_json forever (slowloris thread-exhaustion DoS). server.py accept() "
-    "should set conn.settimeout(...) and recv_json should bound the read."))
-def test_slow_client_cannot_pin_handler_thread():
+def _stalled_client_reclaim_seconds():
+    """Test-local read deadline: small enough for a snappy suite, and the
+    handler must honour whatever shared.SOCKET_READ_TIMEOUT_SECONDS says at
+    call time (it reads the attribute per connection, never a frozen copy).
+    """
+    return 1.0
+
+
+def test_slow_client_cannot_pin_handler_thread(monkeypatch):
     """Client sends ONLY the 4-byte header promising 10 MB, then stalls.
 
     The socketpair stays OPEN: nothing but a product-side read timeout can
-    free the handler. Asserted requirement: thread must be gone after 2 s.
+    free the handler. Requirement (DEFECT fixed in t_7ff6ab5e): the thread
+    must be gone within the timeout window.
     """
+    monkeypatch.setattr(server_mod.shared, "SOCKET_READ_TIMEOUT_SECONDS",
+                        _stalled_client_reclaim_seconds())
     a, b = socket.socketpair()
     t = threading.Thread(
         target=lambda: server_mod.handle_client(
@@ -491,10 +505,109 @@ def test_slow_client_cannot_pin_handler_thread():
         daemon=True)
     t.start()
     a.sendall((10 * 1024 * 1024).to_bytes(4, "big"))
-    time.sleep(2.0)
+    t.join(2.0)
     wedged = t.is_alive()
     a.close()
     assert not wedged, "handler thread pinned by stalled client"
+
+
+def test_partial_body_stall_cannot_pin_handler_thread(monkeypatch):
+    """Header + PARTIAL body, then stall: the second recv loop must be
+    bounded too (the original defect covers both loops of recv_json)."""
+    monkeypatch.setattr(server_mod.shared, "SOCKET_READ_TIMEOUT_SECONDS",
+                        _stalled_client_reclaim_seconds())
+    a, b = socket.socketpair()
+    t = threading.Thread(
+        target=lambda: server_mod.handle_client(
+            b, ("203.0.113.7", 41235), MockStore()),
+        daemon=True)
+    t.start()
+    a.sendall((10 * 1024 * 1024).to_bytes(4, "big") + b'{"partial": tr')
+    t.join(2.0)
+    wedged = t.is_alive()
+    a.close()
+    assert not wedged, "handler thread pinned by partial-frame client"
+
+
+def test_client_that_never_sends_cannot_pin_handler_thread(monkeypatch):
+    """Zero bytes ever: bounded by the same per-recv deadline on the
+    header loop."""
+    monkeypatch.setattr(server_mod.shared, "SOCKET_READ_TIMEOUT_SECONDS",
+                        _stalled_client_reclaim_seconds())
+    a, b = socket.socketpair()
+    t = threading.Thread(
+        target=lambda: server_mod.handle_client(
+            b, ("203.0.113.7", 41236), MockStore()),
+        daemon=True)
+    t.start()
+    t.join(2.0)
+    wedged = t.is_alive()
+    a.close()
+    assert not wedged, "handler thread pinned by silent client"
+
+
+def test_accept_loop_bounds_and_reclaims_stalled_client(monkeypatch):
+    """End-to-end at the accept-loop level (the exact slowloris posture of
+    the defect): a real listening socket, a stalled partial-frame client,
+    and proof that (a) the handler thread spawned for it is reclaimed
+    within the timeout window (limiter released, thread joined) and (b)
+    the listener keeps serving well-formed connections afterwards.
+    """
+    monkeypatch.setattr(server_mod.shared, "SOCKET_READ_TIMEOUT_SECONDS",
+                        _stalled_client_reclaim_seconds())
+    listener = socket.socket()
+    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(4)
+    limiter = server_mod.ConnLimiter(4)
+    before = set(threading.enumerate())
+    acceptor = threading.Thread(
+        target=server_mod.accept_loop,
+        args=(listener, MockStore(), limiter), daemon=True)
+    acceptor.start()
+    try:
+        victim = socket.create_connection(listener.getsockname(), timeout=5)
+        victim.sendall((10 * 1024 * 1024).to_bytes(4, "big"))  # header only
+
+        # Identify the handler thread by set-difference (robust against
+        # unrelated daemon threads coming and going in a full-suite run).
+        # ident is None until start(), so a thread caught mid-construction
+        # inside accept_loop is skipped until it has actually started.
+        handlers = []
+        deadline = time.time() + 2.0
+        while not handlers and time.time() < deadline:
+            handlers = [t for t in threading.enumerate()
+                        if t not in before and t is not acceptor
+                        and t.ident is not None]
+            if not handlers:
+                time.sleep(0.05)
+        assert handlers, "accept_loop never spawned a handler"
+
+        # The stalled client's handler must be reclaimed: join within the
+        # read deadline plus generous slack (one timeout is the SLA; 3 s
+        # wall here only catches regressions, it is not the bound itself).
+        for h in handlers:
+            h.join(3.0)
+            assert not h.is_alive(), \
+                "stalled client pinned a handler thread past the read deadline"
+
+        # Limiter slot was released (handler returned via the finally).
+        assert limiter.try_acquire(), "connection limiter slot leaked"
+        limiter.release()
+
+        # Listener still healthy: a well-formed request gets a framed reply
+        # (unknown action -> clean error response per protocol).
+        good = socket.create_connection(listener.getsockname(), timeout=5)
+        body = b'{"action":"bogus"}'
+        good.sendall(len(body).to_bytes(4, "big") + body)
+        good.settimeout(5)
+        resp = recv_json(good)
+        assert resp["status"] == "error" and "Unknown action" in resp["msg"]
+        good.close()
+        victim.close()
+    finally:
+        listener.close()
+        acceptor.join(3.0)
 
 
 def test_timeout_checker_thread_survives():
