@@ -1072,25 +1072,27 @@ def _run_daemon(config, config_file, server_host=None, server_port=None):
                         spray_cfg["budget"], spray_cfg["rate"],
                         spray_cfg["max_peers"])
 
-    # R6.2b: option-B relay -> ladder bridge (RELAY_UDP candidates).
-    # Built ONLY when the node config carries relay_b = {"endpoint":
-    # "host:port"}; behaviour is otherwise identical to before. Bind
-    # challenges are fetched over the same authenticated peer-envelope
-    # RPC as every other node call; until the server side of
-    # `relayb_challenge` lands the fetcher returns None => binds are
-    # refused => the ladder never grows the rung (fail-closed, see
-    # client_relayb's module docstring).
+    # R6.2b/R10-IMPL-RELAY: option-B relay -> ladder bridge (RELAY_UDP
+    # candidates). R10 moved the endpoint source from "hand-edited
+    # config.json at startup" to the RelayBService precedence chain:
+    # netmap-distributed relay_b.endpoint (wins) > config.relay_b.endpoint
+    # (operator override) > cached last-known-good (directory outage must
+    # not kill the tier). The service is built unconditionally and stays
+    # inert until an endpoint exists; capability announcement and the
+    # ladder call sites keep their old shape. PATH-card note
+    # (t_622988db): ticking this OUTSIDE the nat_mgr gate (adaptive_path
+    # de-nesting, audit §4.4) is yours — the service itself is gate-free.
     relay_b_bridge = None
-    if nat_mgr and config.get("relay_b"):
-        try:
-            import client_relayb
-            relay_b_bridge = client_relayb.RelayBBridge.from_config(
-                config,
-                lambda vni, my, peer: client_relayb.control_channel_challenge(
-                    send_request, active_host, active_port, peer_auth,
-                    vni, my, peer))
-        except ValueError as e:
-            logger.error("relay_b configured but unusable: %s", e)
+    try:
+        import client_relayb
+        relay_b_bridge = client_relayb.RelayBService(
+            config,
+            os.path.join(state_dir, client_relayb.RELAYB_CACHE_FILE),
+            lambda vni, my, peer: client_relayb.control_channel_challenge(
+                send_request, active_host, active_port, peer_auth,
+                vni, my, peer))
+    except Exception as e:
+        logger.error("relay_b service unusable: %s", e)
 
     # --- R2.6 tailnet lock ------------------------------------------------
     # The TLK is ALWAYS load-or-create (LockEngine ctor does it even when
@@ -1268,7 +1270,10 @@ def _run_daemon(config, config_file, server_host=None, server_port=None):
             # then projects pair allocations (relay_b_vni) into the
             # netmap; nodes without the field never see a RELAY_UDP
             # candidate (client_relayb keys the rung off that field).
-            if relay_b_bridge is not None:
+            # R10: the service only turns CAPABLE once it actually has a
+            # shim (endpoint from netmap/config/cache) — announcing a
+            # capability the node cannot serve would mint dead grants.
+            if relay_b_bridge is not None and relay_b_bridge.active:
                 req["relay_b"] = True
             # Include local endpoint for LAN-direct mesh
             if local_ip:
@@ -1649,6 +1654,16 @@ def _run_daemon(config, config_file, server_host=None, server_port=None):
                             route_mgr.set_own_prefixes(own)
                             route_mgr.set_blackholes(
                                 route_ha.get("blackholes") or [])
+
+                        # R10-IMPL-RELAY: consume the response-level
+                        # relay_b endpoint BEFORE the tick that may bind
+                        # peers (netmap wins over config/cache; see
+                        # client_relayb.RelayBService). Outside the
+                        # nat_mgr gate on purpose: learning the endpoint
+                        # must not depend on nat_traversal.
+                        if relay_b_bridge is not None:
+                            relay_b_bridge.observe_netmap(
+                                peers_resp.get("relay_b"))
 
                         nat = None
                         if nat_mgr:

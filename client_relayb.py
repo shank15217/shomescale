@@ -38,7 +38,10 @@ the wire copy.
 
 import base64
 import binascii
+import json
 import logging
+import os
+import tempfile
 import threading
 import time
 from typing import Callable, Dict, Optional, Tuple
@@ -136,12 +139,16 @@ class RelayBBridge:
 
     @classmethod
     def from_config(cls, config: dict,
-                    challenge_fetcher) -> "RelayBBridge":
+                    challenge_fetcher, endpoint: Optional[str] = None
+                    ) -> "RelayBBridge":
         """Build from client config: ``relay_b = {"endpoint": "host:port"}``.
 
-        Optional ``relay_b.bind_host`` overrides the underlay source bind
-        address (default ``0.0.0.0`` — the only value that works against
-        a non-loopback relay on Linux, see UNDERLAY_BIND_DEFAULT).
+        ``endpoint`` (R10-IMPL-RELAY) overrides the configured address —
+        the netmap-distributed / cached endpoint the RelayBService
+        resolved. Optional ``relay_b.bind_host`` overrides the underlay
+        source bind address (default ``0.0.0.0`` — the only value that
+        works against a non-loopback relay on Linux, see
+        UNDERLAY_BIND_DEFAULT).
 
         Raises ValueError on a config that cannot carry a shim (missing
         endpoint/pubkey/listen-port, bad base64) — the daemon logs and
@@ -149,7 +156,7 @@ class RelayBBridge:
         the tier).
         """
         cfg = dict(config.get("relay_b") or {})
-        endpoint = cfg.get("endpoint")
+        endpoint = endpoint or cfg.get("endpoint")
         if not endpoint or ":" not in str(endpoint):
             raise ValueError("relay_b.endpoint missing or not host:port")
         try:
@@ -254,3 +261,219 @@ class RelayBBridge:
 
     def close(self) -> None:
         self.shim.close()
+
+
+# ---------------------------------------------------------------------------
+# R10-IMPL-RELAY — netmap-driven lifecycle (decision D4)
+# ---------------------------------------------------------------------------
+# The relay address is DIRECTORY data, not operator data: the co-located
+# server advertises ``relay_b: {"endpoint": host:port}`` in every
+# get_peers response (server.set_relay_b_advertise), and the node builds
+# its shim from that. Precedence (per the card comment, "netmap endpoint
+# wins"):
+#
+#   netmap endpoint  >  config.relay_b.endpoint (operator override, used
+#                       when the directory ships no endpoint: self-hosted
+#                       relay != directory, or pre-relay server)
+#                 >     last-known-good cache (directory outage must not
+#                       kill an existing relay path — DERP offline
+#                       semantics; a cold start with a cache still grows
+#                       the rung).
+#
+# The cache lives next to the node config (same dir as peers_cache.json)
+# and is written on every ACCEPTED change, atomically (G7). An endpoint
+# CHANGE rebuilds the bridge (old shim closed, binds re-established on
+# the next sync tick); the field merely DISAPPEARING never tears a live
+# bridge down. Garbage in the field (non host:port, control chars) is
+# refused and logged — never dials, never clears (the netmap is a data
+# channel, wg-quick-injection class hardened like the server's setter).
+#
+# PATH-card coordination (t_622988db): this service owns endpoint
+# resolution + shim lifecycle ONLY. The daemon's ladder call site keeps
+# its shape (sync_peers / ladder_endpoints / truthy capability); where
+# and when it is ticked (nat_mgr de-nesting under adaptive_path) is the
+# PATH card's block.
+
+#: filename for the last-known-good relay endpoint, under state_dir
+RELAYB_CACHE_FILE = "relayb_endpoint.json"
+
+
+def valid_relay_endpoint(value) -> Optional[str]:
+    """Canonical ``host:port`` or None (fail-closed; same refusal class
+    as the server-side ``set_relay_b_advertise`` validator)."""
+    if not isinstance(value, str):
+        return None
+    ep = value.strip()
+    if not ep or len(ep) > 253 or any(c.isspace() or c < "\x20" for c in ep):
+        return None
+    host, sep, port = ep.rpartition(":")
+    if not sep or not host:
+        return None
+    try:
+        p = int(port)
+    except ValueError:
+        return None
+    if not 1 <= p <= 65535:
+        return None
+    return ep
+
+
+def load_cached_endpoint(cache_path: str) -> Optional[str]:
+    try:
+        with open(cache_path) as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return None
+    ep = valid_relay_endpoint(
+        data.get("endpoint") if isinstance(data, dict) else None)
+    if ep is None and data != {}:
+        logger.warning("relay_b cache entry unusable, ignored: %r",
+                       cache_path)
+    return ep
+
+
+def save_cached_endpoint(cache_path: str, endpoint: str) -> None:
+    """Atomic (mkstemp + os.replace + chmod 0600, G7) last-known-good."""
+    tmp = None
+    try:
+        d = os.path.dirname(cache_path) or "."
+        fd, tmp = tempfile.mkstemp(dir=d, prefix=".relayb_ep.", suffix=".tmp")
+        with os.fdopen(fd, "w") as fh:
+            json.dump({"version": 1, "endpoint": endpoint}, fh)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, cache_path)
+        tmp = None
+    except OSError as e:
+        logger.warning("relay_b cache write failed (%s): %s", cache_path, e)
+    finally:
+        if tmp is not None:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+
+
+class RelayBService:
+    """Daemon-facing owner of the option-B shim lifecycle.
+
+    Replaces the old "build once from config at startup" block: the
+    endpoint may arrive from ANY of the three sources (netmap / config /
+    cache) at any time; the service builds the bridge the first moment a
+    usable endpoint + usable identity exist, rebuilds it when the
+    authoritative endpoint changes, and survives a directory outage from
+    the persisted cache. Inert (never raises) when nothing is available
+    yet — every node constructs it unconditionally.
+    """
+
+    def __init__(self, config: dict, cache_path: Optional[str],
+                 challenge_fetcher: Callable,
+                 bridge_factory: Optional[Callable] = None):
+        self._config = config
+        self._cache_path = cache_path
+        self._fetcher = challenge_fetcher
+        self._factory = bridge_factory or RelayBBridge.from_config
+        self._lock = threading.RLock()
+        self.bridge: Optional[RelayBBridge] = None
+        self._endpoint: Optional[str] = None
+        self._netmap: Optional[str] = None
+        self._config_ep = valid_relay_endpoint(
+            (config.get("relay_b") or {}).get("endpoint")
+            if isinstance(config.get("relay_b"), dict) else None)
+        if (config.get("relay_b") and self._config_ep is None):
+            logger.error("relay_b config endpoint %r is not host:port; "
+                         "operator override ignored",
+                         (config.get("relay_b") or {}).get("endpoint"))
+        self._cached = (load_cached_endpoint(cache_path)
+                        if cache_path else None)
+        self._refresh()
+
+    # -- endpoint resolution ------------------------------------------------
+    def _resolve(self) -> Optional[str]:
+        if self._netmap:
+            return self._netmap
+        if self._config_ep:
+            return self._config_ep
+        return self._cached
+
+    def _refresh(self) -> None:
+        """Re-resolve and reconcile the bridge with the resolved endpoint."""
+        with self._lock:
+            want = self._resolve()
+            if want == self._endpoint and self.bridge is not None:
+                return
+            if want is None:
+                return                       # nothing to build from yet
+            try:
+                nb = self._factory(self._config, self._fetcher, want)
+            except ValueError as e:
+                logger.error("relay_b endpoint %s unusable: %s", want, e)
+                return
+            old, self.bridge, self._endpoint = self.bridge, nb, want
+            if old is not None:
+                logger.warning("relay_b endpoint changed %s -> %s: shim "
+                               "rebuilt, binds re-establish next tick",
+                               old.relay_endpoint, want)
+                try:
+                    old.close()
+                except Exception:
+                    pass
+            else:
+                logger.info("relay_b shim active toward %s", want)
+
+    def observe_netmap(self, field) -> None:
+        """Feed the get_peers response-level ``relay_b`` field (dict with
+        ``endpoint``, or absent/None). Netmap wins; invalid garbage is
+        refused WITHOUT disturbing a live bridge; a missing field after
+        one was seen simply falls back through the precedence chain —
+        which for a live bridge with the same resolved endpoint is a
+        no-op (directory outage = keep running from last-known-good)."""
+        ep = valid_relay_endpoint(
+            (field or {}).get("endpoint") if isinstance(field, dict)
+            else None)
+        if isinstance(field, dict) and field.get("endpoint") and ep is None:
+            logger.warning("relay_b netmap endpoint %r refused "
+                           "(not host:port)", field.get("endpoint"))
+            return
+        with self._lock:
+            if ep == self._netmap:
+                return                       # unchanged: no churn
+            self._netmap = ep
+        if ep and self._cache_path:
+            save_cached_endpoint(self._cache_path, ep)
+        self._refresh()
+
+    # -- daemon surface (shape-compatible with the old RelayBBridge site) ----
+    @property
+    def active(self) -> bool:
+        with self._lock:
+            return self.bridge is not None
+
+    @property
+    def endpoint(self) -> Optional[str]:
+        with self._lock:
+            return self._endpoint
+
+    def sync_peers(self, peers) -> None:
+        with self._lock:
+            bridge = self.bridge
+        if bridge is not None:
+            bridge.sync_peers(peers)
+
+    def ladder_endpoints(self) -> Dict[str, str]:
+        with self._lock:
+            bridge = self.bridge
+        return bridge.ladder_endpoints() if bridge is not None else {}
+
+    def stats(self) -> Dict[str, int]:
+        with self._lock:
+            bridge = self.bridge
+        return bridge.stats() if bridge is not None else {}
+
+    def close(self) -> None:
+        with self._lock:
+            bridge, self.bridge, self._endpoint = self.bridge, None, None
+        if bridge is not None:
+            try:
+                bridge.close()
+            except Exception:
+                pass

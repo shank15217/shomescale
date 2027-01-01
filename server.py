@@ -97,6 +97,112 @@ def set_relay_b_advertise(endpoint):
                 endpoint or "(not advertised)")
 
 
+# ---------------------------------------------------------------------------
+# R10-IMPL-RELAY — co-located relay-B startup (the packaged wiring path)
+# ---------------------------------------------------------------------------
+# Decision t_3c1ed27c D4: v1.1.0 ships the Option-B relay CO-LOCATED in
+# shomescaled only. The standalone ``shomescale_relayb`` CLI builds a
+# RelayBServer with no grant_lookup and can NEVER be granted
+# (_on_bind -> ERR_NO_GRANT); it stays a dev tool, unsupported in v1.1.0.
+# This helper is the single production path: colocated pair -> control
+# plane installed globally -> relay socket live -> advertise installed ->
+# GC reaper. Tests (R11 rows) drive this same function, not the bare
+# colocated() shortcut.
+
+_RELAY_B_GC_INTERVAL = 3600.0   # hourly reconciliation pass (D4 GC)
+_WILDCARD_HOSTS = ("", "0.0.0.0", "::")
+
+
+def start_relay_b(bind_host: str, port: int,
+                  state_path=None, advertise=None,
+                  gc_interval: float = _RELAY_B_GC_INTERVAL):
+    """Build + start the co-located option-B relay and its control plane.
+
+    Returns ``(relay, cp)``. Raises ValueError when ``advertise`` is
+    missing for a wildcard bind (clients could not learn a dialable
+    address — fail LOUD at startup, exactly like ``--pg`` without
+    ``--dsn``) or when it is not a whitespace-free host:port string
+    (``set_relay_b_advertise`` is the single validation point).
+    """
+    if advertise is None and bind_host in _WILDCARD_HOSTS:
+        raise ValueError(
+            "--relay-b with a wildcard bind needs --relay-b-advertise "
+            "host:port (the client-facing dial address; e.g. the public "
+            "FQDN of this host on the relay port)")
+    if advertise is not None:
+        # Validate (and install) BEFORE binding: a malformed advertise
+        # must never leave a half-started tier behind.
+        set_relay_b_advertise(advertise)
+    relay, cp = relayb_cp.colocated(
+        state_path=state_path, host=bind_host, port=port,
+        cp_state_path=(state_path + ".cp" if state_path else None))
+    try:
+        relay.start()      # fail loud on EADDRINUSE, before any globals
+    except OSError:
+        set_relay_b_advertise(None)
+        raise
+    set_relayb_control_plane(cp)
+    if advertise is None:
+        set_relay_b_advertise("%s:%d" % (bind_host, relay.port))
+    logger.warning("RELAY_UDP tier ENABLED: option-B relay on %s:%d "
+                   "(advertise %s, state %s). Firewall: this UDP port must "
+                   "be inbound-open on this host. Standalone relayb CLI is "
+                   "unsupported in v1.1.0.",
+                   bind_host, relay.port, _RELAY_B_ADVERTISE,
+                   state_path or "(none: grants do not survive restart)")
+    return relay, cp
+
+
+def relay_b_active_peers(store):
+    """Hex node pubkeys the directory still considers live, for the GC
+    prune; None when the enumeration is not trustworthy (pass skipped —
+    a store error must never mass-revoke grants).
+
+    all_peers=True is the trusted admin enumeration (skips ACL/self
+    viewer filtering, not the lease/expiry rules); entries that still
+    carry a revoked/expired marker are excluded defensively even though
+    the instant paths (revoke dispatch) already dropped their grants.
+    """
+    if store is None:
+        return None
+    try:
+        peers = store.get_peers(all_peers=True)
+    except Exception as e:
+        logger.warning("relay-B GC pass skipped (store enumeration "
+                       "failed): %s", e)
+        return None
+    active = set()
+    for p in peers or []:
+        if p.get("revoked") or p.get("expired"):
+            continue
+        hx = _pub_b64_to_hex(p.get("pubkey") or "")
+        if hx:
+            active.add(hx)
+    return active
+
+
+def run_relay_b_gc(cp, store_getter,
+                   interval: float = _RELAY_B_GC_INTERVAL) -> None:
+    """Reaper body: hourly prune of allocations/marks for departed nodes.
+
+    ``store_getter()`` is re-evaluated per pass (HA promotes the store
+    later than startup on a replica). Skips (never prunes) on any
+    enumeration problem — fail-safe per RelayBControlPlane.prune().
+    """
+    while True:
+        time.sleep(interval)
+        try:
+            active = relay_b_active_peers(store_getter())
+            if active is None:
+                continue
+            dropped = cp.prune(active)
+            if dropped:
+                logger.info("relay-B GC pruned %d stale allocation(s)",
+                            dropped)
+        except Exception:
+            logger.exception("relay-B GC pass failed (will retry)")
+
+
 def _pub_b64_to_hex(value):
     """Directory pubkeys are base64; the relay wire works in hex."""
     try:
@@ -2582,7 +2688,9 @@ def start_server(host, port, bg, log_file, pid_file, peers_file, web_port, dns_p
                  server_name=None, audit_retention_days=None,
                  allow_directory_server_exit=False,
                  dns_bind="127.0.0.1", dns_allow="",
-                 metrics_port=0, metrics_bind="127.0.0.1"):
+                 metrics_port=0, metrics_bind="127.0.0.1",
+                 relay_b=False, relay_b_port=42042, relay_b_state=None,
+                 relay_b_advertise=None):
     if backend == "pg":
         if not dsn:
             print("--pg requires --dsn")
@@ -2811,6 +2919,27 @@ def start_server(host, port, bg, log_file, pid_file, peers_file, web_port, dns_p
         threading.Thread(target=run_stun_responder, args=(stun_port,),
                          daemon=True).start()
 
+    # R10-IMPL-RELAY: co-located option-B UDP relay (decision D4). Loud
+    # either way — a deployment without the tier must say so, and an
+    # enabled tier prints its firewall port for the operator gate.
+    relay_b_server = None
+    if relay_b:
+        try:
+            relay_b_server, _rb_cp = start_relay_b(
+                host, relay_b_port, state_path=relay_b_state,
+                advertise=relay_b_advertise)
+            threading.Thread(
+                target=run_relay_b_gc,
+                args=(_rb_cp, lambda: api.get_store()),
+                name="relayb-gc", daemon=True).start()
+        except ValueError as e:
+            print(e)
+            sys.exit(2)
+    else:
+        logger.warning("RELAY_UDP tier DISABLED: this directory runs no "
+                       "option-B relay (--relay-b). Peers that cannot "
+                       "hole-punch settle on lower rungs or BLOCKED.")
+
     try:
         # P1-5 wiring: the ONLY accept path is the bounded loop — capped
         # concurrent handler threads (ConnLimiter) plus the per-connection
@@ -2824,6 +2953,10 @@ def start_server(host, port, bg, log_file, pid_file, peers_file, web_port, dns_p
     except KeyboardInterrupt:
         logger.info("Shutting down")
     finally:
+        if relay_b_server is not None:
+            relay_b_server.stop()
+            set_relayb_control_plane(None)
+            set_relay_b_advertise(None)
         api_ctx.dispatcher.stop()
         server.close()
         if pid_file and os.path.exists(pid_file):
@@ -2912,6 +3045,23 @@ def build_server_parser() -> argparse.ArgumentParser:
                     help="Shared token for out-of-process relays posting report_observed")
     sp.add_argument("--stun-port", type=int, default=0,
                     help="STUN binding responder for NAT classification (0=disabled)")
+    # R10-IMPL-RELAY: co-located option-B UDP relay (RELAY_UDP tier).
+    sp.add_argument("--relay-b", action="store_true",
+                    help="Run the co-located option-B UDP relay "
+                         "(RELAY_UDP fallback tier) in this process")
+    sp.add_argument("--relay-b-port", type=int, default=42042,
+                    help="UDP port the option-B relay listens on "
+                         "(operator: open inbound UDP 42042 to this host)")
+    sp.add_argument("--relay-b-state", default=None,
+                    help="JSON state file for relay grants/bindings; the "
+                         "directory allocation table persists alongside "
+                         "at <state>.cp (without it grants do not survive "
+                         "a restart)")
+    sp.add_argument("--relay-b-advertise", default=None,
+                    metavar="HOST:PORT",
+                    help="Client-facing dial address distributed in the "
+                         "netmap (public FQDN when bind != advertise; "
+                         "REQUIRED with a wildcard bind)")
     sp.add_argument("--pg", action="store_true",
                     help="Use the Postgres HA store (requires --dsn)")
     sp.add_argument("--dsn", default=None,
@@ -3378,6 +3528,10 @@ def main():
             dns_allow=getattr(args, "dns_allow", ""),
             metrics_port=getattr(args, "metrics_port", 0),
             metrics_bind=getattr(args, "metrics_bind", "127.0.0.1"),
+            relay_b=getattr(args, "relay_b", False),
+            relay_b_port=getattr(args, "relay_b_port", 42042),
+            relay_b_state=getattr(args, "relay_b_state", None),
+            relay_b_advertise=getattr(args, "relay_b_advertise", None),
         )
     elif args.command == "cert":
         cert_path = args.cert or os.path.join(
