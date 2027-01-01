@@ -218,8 +218,15 @@ class DaemonWiringTests(unittest.TestCase):
     def test_snapshot_send_carries_full_state_and_changes(self):
         block = _between(self.src, '"action": "report_path"',
                          self._MAINLOOP_END)
-        self.assertIn('"paths": nat_mgr.state_snapshot()', block)
-        self.assertIn('"changed": transitions', block)  # [] when no changes
+        # R10-DIAG (t_c204551a): the snapshot is metadata-whitelisted on
+        # the SEND side too (shared.sanitize_path_report wraps it), so
+        # the wire itself never carries more than metadata.
+        self.assertIn('"paths": shared.sanitize_path_report(\n'
+                      '                                nat_mgr.state_snapshot())',
+                      block)
+        self.assertIn('"changed": shared.sanitize_path_transitions(\n'
+                      '                                transitions)',
+                      block)  # [] when no changes
 
     def test_cadence_marked_only_after_successful_send(self):
         block = _between(self.src, "if transitions or snap_cadence.due(",

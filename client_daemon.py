@@ -639,12 +639,47 @@ def _init_observability(config, config_file):
     return metrics, health, paths, flows
 
 
+def _path_metrics(metrics, nat_mgr):
+    """R10-DIAG: bridge the connection ladder into the P7 registry.
+
+    Rebuild pattern: RESET the peer-labelled families, then set from the
+    COMPLETE snapshot — a peer that disappears (or changes rung) never
+    strands a stale series. Runs on the observability tick only; any
+    failure is swallowed (metrics never gate the ladder or the loop)."""
+    if metrics is None or nat_mgr is None:
+        return
+    try:
+        import client_path
+        snap = nat_mgr.state_snapshot()
+        metrics.reset("shomescaled_peer_path_rung")
+        metrics.reset("shomescaled_peer_path_blocked")
+        metrics.reset("shomescaled_peer_handshake_age_seconds")
+        for name, p in snap.items():
+            rung = p.get("state")
+            metrics.set("shomescaled_peer_path_rung",
+                        float(client_path.RUNG_RANK.get(rung, 0)),
+                        {"peer": name})
+            if rung == client_path.BLOCKED:
+                metrics.set("shomescaled_peer_path_blocked", 1.0,
+                            {"peer": name,
+                             "blocked_reason": p.get("blocked_reason")
+                            or "no_path"})
+            age = p.get("handshake_age_s")
+            if isinstance(age, (int, float)):
+                metrics.set("shomescaled_peer_handshake_age_seconds",
+                            float(age), {"peer": name})
+    except Exception as e:
+        logger.debug("path metrics bridge failed: %s", e)
+
+
 def _obs_tick(metrics, health, paths, nat_mgr, apply_state, flows=None,
               diag=None):
     """One observability refresh: gauges, health sync, snapshot files."""
     import shomescale_metrics
     # R7-T7: diagnostic counters ride the same tick as the wg gauges.
     _diag_metrics(metrics, diag)
+    # R10-DIAG: per-peer ladder gauges (rung rank, blocked, hs age).
+    _path_metrics(metrics, nat_mgr)
     if is_up():
         health.clear_code("interface_down")
     else:
@@ -663,9 +698,11 @@ def _obs_tick(metrics, health, paths, nat_mgr, apply_state, flows=None,
         blocked = 0
         if nat_mgr is not None:
             try:
+                # R10-DIAG fix: rung names are UPPERCASE (client_path.
+                # BLOCKED); the old lowercase compare counted nothing.
                 blocked = sum(
                     1 for s in nat_mgr.state_snapshot().values()
-                    if s.get("state") == "blocked")
+                    if s.get("state") == "BLOCKED")
             except Exception:
                 blocked = 0
         online = max(0, len(peers) - blocked)
@@ -2059,8 +2096,15 @@ def _run_daemon(config, config_file, server_host=None, server_port=None):
                         send_request(active_host, active_port, {
                             "action": "report_path",
                             "uuid": node_id,
-                            "paths": nat_mgr.state_snapshot(),
-                            "changed": transitions,
+                            # R10-DIAG privacy bound: rung/sub-label/
+                            # timings/reasons ONLY (shared sanitizer
+                            # whitelist). Send-side sanitize so the wire
+                            # itself never carries more than metadata;
+                            # the coordinator re-sanitizes regardless.
+                            "paths": shared.sanitize_path_report(
+                                nat_mgr.state_snapshot()),
+                            "changed": shared.sanitize_path_transitions(
+                                transitions),
                         }, peer_auth=peer_auth)
                         snap_cadence.mark(time.time())
                     except (ConnectionRefusedError, ConnectionError,

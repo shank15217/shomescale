@@ -386,6 +386,32 @@ HYSTERESIS = {
     },
 }
 
+#: R10-DIAG: rung -> timing-class. ``HYSTERESIS["per_rung"]`` gains an
+#: entry under every ladder rung name (besides the class keys the pre-R10
+#: contract used), so status/metrics quote per-rung timings with the SAME
+#: names the ladder prints.
+RUNG_CLASSES = {LAN_DIRECT: "LAN_DIRECT", OBSERVED_DIRECT: "WAN",
+                PUBLIC_DIRECT: "WAN", PEER_RELAY: "RELAY",
+                RELAY_UDP: "RELAY", RELAY_TLS: "RELAY"}
+_PER_RUNG = HYSTERESIS["per_rung"]
+assert isinstance(_PER_RUNG, dict)   # typing alias (mypy) — same object
+for _rung, _cls in RUNG_CLASSES.items():
+    _PER_RUNG.setdefault(_rung, dict(_PER_RUNG[_cls]))
+del _rung, _cls
+
+#: Ladder-rank encoding for the ``shomescaled_peer_path_rung`` gauge:
+#: higher = better path quality; 0 = BLOCKED. One numeric series per peer
+#: avoids stale per-rung label series when a peer transitions.
+RUNG_RANK = {LAN_DIRECT: 6, OBSERVED_DIRECT: 5, PUBLIC_DIRECT: 4,
+             PEER_RELAY: 3, RELAY_UDP: 2, RELAY_TLS: 1, BLOCKED: 0}
+
+#: Honest ladder footnotes (audit rule: never render a fake rung).
+RUNG_NOTES = {RELAY_TLS: "no TLS relay tier in this release; RELAY_UDP "
+                         "is the bottom rung"}
+
+#: Closed set of blocked_reason codes (docs + metrics label set).
+BLOCKED_REASONS = ("no_path", "all_rungs_dead")
+
 # S4-era names kept as aliases so out-of-tree callers keep importing.
 DEFAULT_PROBE_INTERVAL = PROBE_INTERVAL
 DEFAULT_DEMOTE_AFTER = DEMOTE_AFTER
@@ -572,6 +598,15 @@ class _PeerTrack:
         self.last_evidence = {"tier": self.state, "assumed": self.assumed}
         self.last_transition = None
         self.transitions = []
+        # R10-DIAG: bounded ring of REAL rung changes (from != to) — the
+        # LOCAL operator history ``shomescale status/diag`` renders. The
+        # drained ``transitions`` list serves report_path; this ring
+        # survives the drain, capped so a flapping peer cannot grow it.
+        self.recent = []
+        self.recent_cap = 8
+        self.last_rx_growth = None   # wall clock of last observed rx rise
+        self.evidence_wall = None    # wall clock of last evidence sample
+        self.kick_last_reply = None  # reply outcome of the most recent kick
         # D8b spray state (pure bookkeeping; the sender lives in
         # client_punch). None | "due" | "running" | "done"; punch_endpoint
         # is the PONG-confirmed endpoint the DIRECT_WAN aim retargets to.
@@ -1042,6 +1077,7 @@ class PathManager:
             return False                     # kick is best-effort, never fatal
         tr.last_kick = now
         tr.kick_responded = bool(resp)       # daemon kicker: ping reply bool
+        tr.kick_last_reply = bool(resp)      # R10-DIAG: last kick outcome
         # A ping reply is end-to-end proof the mesh leg delivered traffic;
         # record it as carrying evidence so a later blackhole kick can
         # condemn the rung even if no probe tick observed rx growth yet.
@@ -1068,11 +1104,13 @@ class PathManager:
         age = None if hs is None else self.wall() - hs
         xfer = transfer.get(pk)
         rx = xfer[0] if xfer else None
+        tx = xfer[1] if xfer else None
 
         rx_grew = (rx is not None and tr.last_rx is not None
                    and rx > tr.last_rx)
         if rx_grew:
             tr.carrying = True      # this rung's leg demonstrably delivered
+            tr.last_rx_growth = self.wall()   # R10-DIAG: transfer age
         demote_after, max_age, _state_hold = self._th(tr.state)
         _d2, _m2, aim_hold = self._th(tr.aim)   # promotion hold belongs to
                                                 # the rung being committed
@@ -1125,8 +1163,10 @@ class PathManager:
                 healthy = False
         evidence = {"tier": tr.state, "assumed": tr.assumed,
                     "last_handshake_age": None if age is None else round(age, 1),
-                    "rx_bytes": rx, "endpoint": endpoints.get(pk),
+                    "rx_bytes": rx, "tx_bytes": tx,
+                    "endpoint": endpoints.get(pk),
                     "consecutive_failures": tr.fails}
+        tr.evidence_wall = self.wall()       # R10-DIAG: sample freshness
         if tr.state == LAN_DIRECT or tr.aim == LAN_DIRECT:
             evidence["sub_label"] = tr.sub_label(
                 tr.aim if tr.aim != tr.state else tr.state,
@@ -1474,6 +1514,22 @@ class PathManager:
                 "cooldown": tr.cooldown,
                 "evidence": dict(tr.last_evidence),
                 "last_transition": tr.last_transition,
+                "transitions": list(tr.recent),
+                "reason": _peer_why(tr),
+                "handshake_age_s": tr.last_evidence.get(
+                    "last_handshake_age"),
+                "rx_bytes": tr.last_evidence.get("rx_bytes"),
+                "tx_bytes": tr.last_evidence.get("tx_bytes"),
+                "transfer_age_s": (
+                    None if tr.last_rx_growth is None else
+                    round(max(0.0, self.wall() - tr.last_rx_growth), 1)),
+                "evidence_age_s": (
+                    None if tr.evidence_wall is None else
+                    round(max(0.0, self.wall() - tr.evidence_wall), 1)),
+                "kick": (None if tr.last_kick is None else {
+                    "last_kick_age_s": round(
+                        max(0.0, self.clock() - tr.last_kick), 1),
+                    "last_reply": tr.kick_last_reply}),
                 "netcheck": None,   # S4c fills (mapping_varies_by_dest, ...)
                 "spray": (None if self.spray is None else
                           {"state": tr.spray_state,
@@ -1560,6 +1616,12 @@ class PathManager:
             "ts": self.wall(),
         }
         tr.transitions.append(t)
+        if frm != to:
+            # R10-DIAG: the local ring keeps compact entries only (no
+            # evidence blob) and is capped per peer.
+            tr.recent.append({"kind": kind, "from": frm, "to": to,
+                              "ts": t["ts"]})
+            del tr.recent[:-tr.recent_cap]
         # Any emitted transition re-proves the leg: the new aim/candidate
         # must grow rx on ITS OWN before the kick judgement tightens again.
         tr.carrying = False
@@ -1571,6 +1633,24 @@ class PathManager:
         tr.last_transition = {"kind": kind, "from": frm, "to": to,
                               "ts": t["ts"]}
         return t
+
+
+def _peer_why(tr):
+    """One-line "why is this pair here" for the current rung (diag).
+
+    Derived ONLY from ladder bookkeeping (transition ring, assumed flag,
+    blocked_reason) — it never invents a cause the state machine did not
+    record.
+    """
+    if tr.state == BLOCKED:
+        return "blocked: %s" % (tr.blocked_reason or "no_path")
+    if tr.recent:
+        lt = tr.recent[-1]
+        return "%s->%s via %s" % (lt["from"], lt["to"], lt["kind"])
+    if tr.assumed:
+        return ("born on %s (assumed; awaiting first handshake evidence)"
+                % tr.state)
+    return "settled on %s (confirmed handshake)" % tr.state
 
 
 # ---------------------------------------------------------------------------
@@ -1635,6 +1715,20 @@ def render_ladder(snapshot, thresholds=None):
             lines.append("    last_transition: %s %s->%s @%s"
                          % (lt.get("kind"), lt.get("from"), lt.get("to"),
                             lt.get("ts")))
+        why = p.get("reason")
+        if why:
+            lines.append("    why: %s" % why)
+        for h in (p.get("transitions") or [])[-3:]:
+            lines.append("    history: %s %s->%s @%s"
+                         % (h.get("kind"), h.get("from"), h.get("to"),
+                            h.get("ts")))
+        kick = p.get("kick")
+        if kick:
+            lines.append("    kick: last=%.0fs ago reply=%s"
+                         % (float(kick.get("last_kick_age_s") or 0.0),
+                            kick.get("last_reply")))
+    lines.append("  note: RELAY_TLS is reserved-empty — %s"
+                 % RUNG_NOTES[RELAY_TLS])
     return "\n".join(lines)
 
 
