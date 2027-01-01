@@ -21,7 +21,16 @@ dev = [
     "pytest-timeout>=2.1",
     "dnspython>=2.0",
     "ruff>=0.6",
-    "mypy>=1.8",
+    # R11-Q5 type gate is version-stable by construction (R10-PR-FIX-CI):
+    # the mypy error set is typeshed/version-dependent, so the gate's mypy
+    # is pinned EXACTLY to the version ci/type_ratchet.json was recorded
+    # with (tests/test_type_gate.py skips, never reddens, on any other
+    # mypy). mypy 2.x cannot run on py3.9 (needs >=3.10), so the 3.9 leg
+    # resolves the last 1.x line and the gate self-skips there — the
+    # canonical lint job (py3.12) plus legs 3.10-3.13 enforce it.
+    # Bump the pin and regenerate ci/type_ratchet.json in ONE commit.
+    "mypy==2.5.0; python_version >= '3.10'",
+    "mypy>=1.8,<2; python_version < '3.10'",
     "psycopg[binary]>=3.1",
 ]
 pg = [

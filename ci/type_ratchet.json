@@ -1,5 +1,6 @@
 {
- "_comment": "mypy --check-untyped-defs baseline per file per error code (R11-Q5 ratchet). Shrink-only: see tests/test_type_gate.py. Regenerate with ci/gen_type_ratchet.py after a reviewed cleanup.",
+ "_comment": "mypy --check-untyped-defs baseline per file per error code (R11-Q5 ratchet). Shrink-only: see tests/test_type_gate.py. Regenerate with ci/gen_type_ratchet.py after a reviewed cleanup. Versioned snapshot: the gate only runs against _mypy_version (error sets are mypy/typeshed-version dependent); bump the pyproject pin and regenerate together.",
+ "_mypy_version": "2.5.0",
  "_total": 142,
  "files": {
   "ci/gen_type_ratchet.py": {

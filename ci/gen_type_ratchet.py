@@ -17,6 +17,10 @@ ERR = re.compile(r"^(?P<f>[^:]+\.py):\d+: error: .*\[(?P<code>[a-z-]+)\]$")
 
 
 def main():
+    ver = subprocess.run(
+        [sys.executable, "-m", "mypy", "--version"],
+        capture_output=True, text=True, timeout=120).stdout.split()
+    mypy_version = ver[1] if len(ver) >= 2 else ""
     proc = subprocess.run(
         [sys.executable, "-m", "mypy", "--no-site-packages",
          "--cache-dir", "/dev/null", "--check-untyped-defs", "."],
@@ -33,7 +37,12 @@ def main():
         "_comment": ("mypy --check-untyped-defs baseline per file per error "
                      "code (R11-Q5 ratchet). Shrink-only: see "
                      "tests/test_type_gate.py. Regenerate with "
-                     "ci/gen_type_ratchet.py after a reviewed cleanup."),
+                     "ci/gen_type_ratchet.py after a reviewed cleanup. "
+                     "Versioned snapshot: the gate only runs against "
+                     "_mypy_version (error sets are mypy/typeshed-version "
+                     "dependent); bump the pyproject pin and regenerate "
+                     "together."),
+        "_mypy_version": mypy_version,
         "_total": seen_total,
         "files": {f: dict(sorted(c.items()))
                   for f, c in sorted(counts.items())},

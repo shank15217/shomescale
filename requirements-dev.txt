@@ -7,7 +7,11 @@ pytest>=7.0
 pytest-timeout>=2.1
 dnspython>=2.0
 ruff>=0.6
-mypy>=1.8
+# Type-gate mypy pinned exactly (see pyproject dev extra + ci/type_ratchet.json
+# _mypy_version): error sets are mypy/typeshed-version dependent. mypy 2.x
+# cannot run on py3.9 (needs >=3.10); the gate self-skips on any other mypy.
+mypy==2.5.0; python_version >= '3.10'
+mypy>=1.8,<2; python_version < '3.10'
 # Postgres HA store family (tests/test_pg_ha_integration.py, PG half of
 # tests/test_store_backends.py, test_migrate.py) runs against a real
 # ephemeral cluster; it self-skips when this driver or Postgres

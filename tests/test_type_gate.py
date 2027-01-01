@@ -14,6 +14,19 @@ shrink-only manifest ``ci/type_ratchet.json``:
 
 Skipped when mypy is not importable (runtime is stdlib-only; the dev
 extra carries mypy).
+
+VERSION-STABILITY CONTRACT (R10-PR-FIX-CI): the error set mypy reports is
+a function of the mypy release (its bundled typeshed + checks), not of
+the interpreter merely running it. ``ci/type_ratchet.json`` is a snapshot
+recorded with ONE mypy release (``_mypy_version``) against the
+``python_version`` pinned in pyproject. The CI matrix therefore pins the
+gate's mypy EXACTLY (dev extra, python_version markers), and both gates
+below SKIP — never fail — when the installed mypy is not the recorded
+version: comparing one mypy's verdicts against another snapshot produces
+false reds (proven: py3.9 cannot install mypy 2.x, so 1.19.1 resolved
+there and flagged two typeshed-delta errors mypy 2.5 does not). The
+shrink-only intent is preserved: legs whose mypy matches the pin (and
+the canonical lint job's bare ``mypy .``) enforce the baseline in full.
 """
 import collections
 import json
@@ -40,6 +53,30 @@ def _module_exists(mod):
     return importlib.util.find_spec(mod) is not None
 
 
+def _mypy_argv():
+    if _module_exists("mypy"):
+        return [sys.executable, "-m", "mypy"]
+    return [shutil.which("mypy")]
+
+
+def _mypy_version_mismatch():
+    """Skip reason if the installed mypy != the version the ratchet was
+    recorded with; None when they match (or provenance is absent)."""
+    with open(RATCHET) as f:
+        recorded = json.load(f).get("_mypy_version")
+    if not recorded:
+        return None  # pre-provenance baseline: run anyway
+    proc = subprocess.run(_mypy_argv() + ["--version"],
+                          capture_output=True, text=True, timeout=120)
+    parts = proc.stdout.split()
+    installed = parts[1] if len(parts) >= 2 else "?"
+    if installed != recorded:
+        return (f"mypy {installed} != baseline-recorded {recorded}: the "
+                "ratchet is a versioned snapshot (ci/type_ratchet.json "
+                "_mypy_version); enforced on legs with the pinned mypy")
+    return None
+
+
 def _run_mypy():
     if _module_exists("mypy"):
         argv = [sys.executable, "-m", "mypy"]
@@ -64,6 +101,9 @@ def _counts(proc):
 @pytest.mark.skipif(not _mypy_available(),
                     reason="mypy not installed (dev extra)")
 def test_mypy_ratchet_no_growth():
+    reason = _mypy_version_mismatch()
+    if reason:
+        pytest.skip(reason)
     with open(RATCHET) as f:
         base = json.load(f)
     baseline = {f: dict(c) for f, c in base["files"].items()}
@@ -92,7 +132,12 @@ def test_mypy_ratchet_no_growth():
                     reason="mypy not installed (dev extra)")
 def test_mypy_baseline_config_still_green():
     """The shipped CI config (without --check-untyped-defs) must stay
-    green on its own — the ratchet must not paper over a broken baseline."""
+    green on its own — the ratchet must not paper over a broken baseline.
+    Like the ratchet gate, this compares against a versioned snapshot, so
+    it enforces only under the recorded ``_mypy_version``."""
+    reason = _mypy_version_mismatch()
+    if reason:
+        pytest.skip(reason)
     proc = subprocess.run(
         ([sys.executable, "-m", "mypy"] if _module_exists("mypy")
          else [shutil.which("mypy")])
