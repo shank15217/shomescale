@@ -149,11 +149,16 @@ class TestRenderer:
         assert "nat_traversal=on" not in s
 
     def test_legacy_known_tokens_unchanged(self):
+        # Token FORM is what this pins. R10 D3 (t_3c1ed27c) flipped two
+        # defaults by design: adaptive_path ships ON and port_spray
+        # follows nat_traversal machinery ON — same "k=v" tokens, new
+        # values (see tests/test_features.py for the default contract).
         s = effective_feature_set(load_features(None))
-        for tok in ("route_manager=off", "subnet_routing=off",
+        for tok in ("adaptive_path=on", "route_manager=off",
+                    "subnet_routing=off",
                     "nat_traversal=off", "relay=off", "ha_epochs=off",
                     "exit=off", "port_mapping=off", "port_mapping_upnp=off",
-                    "port_spray=off", "safe_mode=0"):
+                    "port_spray=on", "safe_mode=0"):
             assert tok in s
 
     def test_safe_mode_forces_exit_off(self):

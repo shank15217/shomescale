@@ -11,6 +11,7 @@ import pytest
 import client_daemon
 import client_wireguard as cw
 import client
+import shared
 
 
 # ---------------------------------------------------------------- §2: hoist
@@ -61,12 +62,20 @@ class _RecSubprocess:
 
 
 def _fake_module(rec):
-    return types.SimpleNamespace(check_call=rec.check_call, run=rec.run)
+    return types.SimpleNamespace(check_call=rec.check_call, run=rec.run,
+                                 TimeoutExpired=subprocess.TimeoutExpired)
+
+
+def _patch_runner(monkeypatch, rec):
+    # R11-Q1 re-seam: the bootstrap now runs through shared.run_tool /
+    # client_wireguard._tool (bounded), so the recorder stands in for
+    # shared's subprocess module, not client_wireguard's.
+    monkeypatch.setattr(shared, "_subprocess", _fake_module(rec))
 
 
 def test_verified_rpm_installs_only_local_copy_after_sig_ok(monkeypatch):
     rec = _RecSubprocess(checksig_ok=True)
-    monkeypatch.setattr(cw, "subprocess", _fake_module(rec))
+    _patch_runner(monkeypatch, rec)
     cw._install_verified_rpm("https://example.org/release.rpm",
                              "https://example.org/KEY", "test release")
     kinds = [c[0] for c in rec.calls]
@@ -81,7 +90,7 @@ def test_verified_rpm_installs_only_local_copy_after_sig_ok(monkeypatch):
 
 def test_bad_signature_aborts_before_install(monkeypatch):
     rec = _RecSubprocess(checksig_ok=False)
-    monkeypatch.setattr(cw, "subprocess", _fake_module(rec))
+    _patch_runner(monkeypatch, rec)
     with pytest.raises(SystemExit):
         cw._install_verified_rpm("https://example.org/release.rpm",
                                  "https://example.org/KEY", "test release")

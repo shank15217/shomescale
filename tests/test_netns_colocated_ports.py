@@ -25,12 +25,14 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 import client_exit  # noqa: E402
 
-pytestmark = pytest.mark.skipif(
+pytestmark = [
+    pytest.mark.netns,
+    pytest.mark.skipif(
     not (os.geteuid() == 0
          and os.environ.get("SHOMESCALE_NETNS_TESTS") == "1"
          and shutil.which("ip") and shutil.which("wg")
          and shutil.which("wg-quick")),
-    reason="needs root + wg/wg-quick + SHOMESCALE_NETNS_TESTS=1")
+    reason="needs root + wg/wg-quick + SHOMESCALE_NETNS_TESTS=1")]
 
 NS = "r10col"
 # Ubuntu's AppArmor profile confines wg-quick to configs UNDER

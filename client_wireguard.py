@@ -607,7 +607,7 @@ def is_up(wg_interface=WG_INTERFACE):
             ["ip", "-o", "link", "show", wg_interface],
             timeout=shared.TOOL_TIMEOUT_QUICK,
             stderr=subprocess.DEVNULL,
-            capture_output=True,
+            stdout=subprocess.PIPE,
         ).stdout.decode()
     except (subprocess.CalledProcessError, OSError,
             shared.ToolTimeout):
