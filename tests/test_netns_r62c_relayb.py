@@ -85,7 +85,11 @@ TLS_EP = "%s:%d" % (UNDERLAY[R], TLS_PORT)
 WAN_EP = "%s:%d" % (UNDERLAY[B], WG_PORT)
 
 FAST = dict(probe_interval=0.4, demote_after=3, promote_hold=1.0,
-            cooldown=1.5, handshake_max_age=25.0)
+            cooldown=1.5, handshake_max_age=25.0,
+            # R11: bench-tighten the attribution bound (production
+            # 120 s) so the dead-aim collapse rows keep exercising their
+            # documented windows inside the harness timeouts.
+            direct_evidence_hold=6.0)
 FAST_DEMOTE_WINDOW = FAST["handshake_max_age"] + 3 * FAST["probe_interval"]
 
 SPLICE = (
@@ -694,6 +698,80 @@ def test_relay_kill_demotes_to_tls_within_window(topo):
 # ---------------------------------------------------------------------------
 # Row 3 — UDP to the relay blocked: the bind never completes, the rung
 #         never appears, the pair settles on RELAY_TLS (ADR C-fallback).
+# ---------------------------------------------------------------------------
+
+def test_relay_carried_pair_recovers_when_direct_heals(topo):
+    """R11 DEFECT-1 at L2: a pair RELAY_CARRYING with the binding alive
+    must auto-recover to the direct rung once the path heals — the exact
+    live-S2 recovery that pinned on RELAY_UDP forever pre-fix (relayed
+    keepalives roam the kernel endpoint to the shim every tick; the
+    R6.2c gate used to veto every upward aim on those samples)."""
+    import sys as _sys
+    _m = _sys.modules[__name__]
+    t = topo
+    t.partition_direct()
+    assert t.start_shim(A), "A shim bind failed (challenge plumbing broken?)"
+    assert t.start_shim(B), "B shim bind failed (challenge plumbing broken?)"
+    pm = make_pm(t)
+    run_until(t, pm, lambda ev: pm.state_snapshot()["b"]["state"]
+              == RELAY_UDP, timeout=25)
+    carried_at = run_until(t, pm, lambda ev: t.ping(A, B), timeout=15)
+
+    # Heal the direct path WHILE the option-B binding is alive and
+    # relaying. Pre-fix: pinned on RELAY_UDP until daemon restart.
+    #
+    # Both production daemons run the same ladder, so when the path
+    # heals, B's own bridge climbs to the direct underlay too — the
+    # default harness contract keeps B on the floor while A probes
+    # (correct for the demote rows' world, wrong for recovery). Follow
+    # A's direct aim with B for this row only; every other row keeps
+    # the stock step().
+    orig = _m.step
+
+    def follow(t, pm_):
+        t.ping(A, B)
+        t.ping(B, A)
+        t.events.extend(pm_.tick())
+        aim = pm_.aims().get("b")
+        if aim:
+            t.wg_aim(A, aim)
+        # B's own bridge is SETTLED on RELAY_UDP: its aim follows its own
+        # state (the shim leg), not A's transient upward probe. The stock
+        # contract would drop B to the TLS floor during A's window — no
+        # RELAY_UDP-settled daemon does that, and splice traffic back to
+        # A would roam A's kernel endpoint onto a foreign leg.
+        t.wg_aim(B, t.ep_for_tier(B, RELAY_UDP))
+
+    _m.step = follow
+    try:
+        t.open_all()
+        rec_at = run_until(
+            t, pm,
+            lambda ev: any(e["kind"] == "promote" and e["from"] == RELAY_UDP
+                           and e["to"] == OBSERVED_DIRECT for e in ev)
+            and t.ping(A, B),
+            timeout=150)
+    finally:
+        _m.step = orig
+    promotes = [e for e in t.events if e["kind"] == "promote"
+                and e["from"] == RELAY_UDP]
+    assert promotes and promotes[-1]["to"] == OBSERVED_DIRECT, \
+        [(e["from"], e["to"], e["kind"]) for e in t.events]
+    # no oscillation on the way up: recovery is exactly ONE transition
+    # (dead probe windows are evidence-only retry_failed events)
+    demotes = [e for e in t.events if e["kind"] in ("demote", "exhausted")]
+    assert not demotes, "oscillation during recovery: %r" % (t.events,)
+    assert pm.state_snapshot()["b"]["state"] == OBSERVED_DIRECT
+    assert t.handshake_age(A) is not None
+    print("MEASURED r11 L2: RELAY_UDP -> OBSERVED_DIRECT auto-recovery "
+          "%.1fs after heal (relay carried from %.1fs; %d retry_failed "
+          "windows, 0 demotes)"
+          % (rec_at, carried_at,
+             sum(1 for e in t.events if e["kind"] == "retry_failed")))
+
+
+# ---------------------------------------------------------------------------
+# Row 3 — UDP blocked to the relay: the B rung never materialises.
 # ---------------------------------------------------------------------------
 
 def test_udp_blocked_never_grows_the_udp_rung(topo):

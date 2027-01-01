@@ -388,8 +388,12 @@ class TestPromotion:
         assert pm.state_snapshot()["b"]["state"] == LAN_DIRECT
         assert pm.aims() == {"b": LAN_EP}
 
-    def test_promotion_never_skips_a_rung(self):
-        # Every promote event must move exactly one rung of the ladder.
+    def test_promotion_never_commits_without_that_rungs_evidence(self):
+        # R11 renamed (was test_promotion_never_skips_a_rung): PROBING may
+        # skip a condemned rung, but every promote event still moves one
+        # ladder step AND commits only on that rung's own attributed
+        # handshake (see tests/test_relay_recovery_r11.py for the skip +
+        # evidence-bound rows).
         wg, clock, pm = self._full()
         events = []
         drive(wg, pm, clock, ALL_ALIVE, events, ticks=90)
@@ -517,13 +521,20 @@ class TestPromotionEvidenceInsufficient:
         step(ALL_ALIVE)
         assert pm.aims() == {"b": PR_EP}
         assert [t for t in events if t["kind"] == "promote"] == []
-        # 4) after the cooldown the promotion completes normally
+        # 4) after the cooldown a promotion completes normally. R11: the
+        #    two failed PUBLIC attempts put a strike ledger on that rung,
+        #    so the climb may aim PAST it and commit onto OBSERVED_DIRECT
+        #    — commits stay evidence-bound (the rung's own attributed
+        #    handshake); only probe order is free. The cooldown-wait this
+        #    row is named for is asserted in step 3.
         for _ in range(15):
             step(ALL_ALIVE)
             if any(t["kind"] == "promote" for t in events):
                 break
-        assert (PEER_RELAY, PUBLIC_DIRECT) in [
-            (t["from"], t["to"]) for t in events if t["kind"] == "promote"]
+        prom = [(t["from"], t["to"]) for t in events
+                if t["kind"] == "promote"]
+        assert prom and prom[0][0] == PEER_RELAY and prom[0][1] in (
+            PUBLIC_DIRECT, OBSERVED_DIRECT), prom
 
     def test_demote_needs_demote_after_consecutive_failures(self):
         wg, clock, pm = self._full()
