@@ -1,0 +1,92 @@
+{
+ "_comment": "mypy --check-untyped-defs baseline per file per error code (R11-Q5 ratchet). Shrink-only: see tests/test_type_gate.py. Regenerate with ci/gen_type_ratchet.py after a reviewed cleanup.",
+ "_total": 126,
+ "files": {
+  "ci/gen_type_ratchet.py": {
+   "var-annotated": 1
+  },
+  "client.py": {
+   "arg-type": 1,
+   "var-annotated": 1
+  },
+  "client_daemon.py": {
+   "assignment": 2,
+   "attr-defined": 1,
+   "has-type": 2,
+   "var-annotated": 3
+  },
+  "client_path.py": {
+   "assignment": 3,
+   "attr-defined": 1,
+   "var-annotated": 1
+  },
+  "client_resolvers.py": {
+   "assignment": 1
+  },
+  "client_router.py": {
+   "var-annotated": 1
+  },
+  "client_routes.py": {
+   "var-annotated": 1
+  },
+  "experiments/s5-0-relay-dataplane/netlab.py": {
+   "arg-type": 2,
+   "operator": 1,
+   "var-annotated": 1
+  },
+  "server.py": {
+   "var-annotated": 1
+  },
+  "shomescale_api.py": {
+   "assignment": 2,
+   "var-annotated": 3
+  },
+  "shomescale_identity.py": {
+   "arg-type": 1
+  },
+  "shomescale_lock.py": {
+   "var-annotated": 3
+  },
+  "shomescale_nft.py": {
+   "var-annotated": 1
+  },
+  "shomescale_relay.py": {
+   "call-overload": 1,
+   "union-attr": 2,
+   "var-annotated": 4
+  },
+  "shomescale_relaymap.py": {
+   "var-annotated": 1
+  },
+  "shomescale_rotation.py": {
+   "var-annotated": 2
+  },
+  "shomescale_routes.py": {
+   "arg-type": 2,
+   "attr-defined": 42,
+   "var-annotated": 2
+  },
+  "shomescale_serve.py": {
+   "operator": 1
+  },
+  "shomescale_store.py": {
+   "arg-type": 3,
+   "assignment": 1,
+   "dict-item": 5,
+   "misc": 1,
+   "var-annotated": 1
+  },
+  "shomescale_store_dns.py": {
+   "attr-defined": 10
+  },
+  "shomescale_store_pg.py": {
+   "assignment": 1,
+   "dict-item": 6,
+   "var-annotated": 2
+  },
+  "shomescale_web.py": {
+   "attr-defined": 4,
+   "index": 1
+  }
+ }
+}

@@ -149,9 +149,12 @@ class PassiveObserver:
                     self.host, self.port)
 
     def _loop(self):
+        sock = self._sock
+        if sock is None:  # R11-Q5: start() always sets it; total narrowing
+            return
         while not self._stop.is_set():
             try:
-                data, addr = self._sock.recvfrom(2048)
+                data, addr = sock.recvfrom(2048)
             except socket.timeout:
                 continue
             except OSError:
@@ -162,7 +165,7 @@ class PassiveObserver:
                     self.on_observation(pubkey, "%s:%d" % (addr[0], addr[1]))
                 except Exception:
                     logger.exception("on_observation callback failed")
-        self._sock.close()
+        sock.close()
 
     def stop(self):
         self._stop.set()

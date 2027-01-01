@@ -339,7 +339,7 @@ class SshCertIssuer:
         src = str(rec.get("name") or "")
         try:
             engine.set_devices(self.store.devices.all_records())
-        except Exception:
+        except Exception:  # noqa: S110 reason="device refresh is best-effort; static ACL table still valid"
             pass  # device refresh is best-effort; static table still valid
         known = {d.get("name") for d in self.store.devices.all_records()}
         if dst not in known:

@@ -270,7 +270,7 @@ class SprayRunner(threading.Thread):
             self._log.exception("spray for %s failed", name)
             try:
                 self._pm.spray_finished(name, sent)
-            except Exception:
+            except Exception:  # noqa: S110 reason="best-effort: spray_finished retry after the logged spray failure; must not mask the original error"
                 pass
         finally:
             if puncher is not None:

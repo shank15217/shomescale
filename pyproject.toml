@@ -120,8 +120,22 @@ extend-exclude = [".worktrees", ".venv"]
 
 [tool.ruff.lint]
 # Deliberate starting baseline: pyflakes + pycodestyle errors + common bugs.
-# Expand select list over time (see ROADMAP technical debt).
-select = ["E", "F", "W", "B"]
+# R11-Q6/Q7 (audit t_5afb1831): the security (S) subset below is enabled with
+# every runtime finding triaged in-tree via `# noqa: Snnn reason="..."` —
+# the allowlist IS the review; new violations of these classes fail CI.
+# Deferred S classes (documented, revisit in ROADMAP):
+#   S101 assert        — 10 runtime asserts tracked separately (audit P3)
+#   S103/S104          — bind-all is the server contract; perms sites are tests
+#   S311 random        — all uses are non-security (jitter/backoff)
+#   S603/S606/S607     — subprocess hygiene rides the Q1 timeout card
+select = ["E", "F", "W", "B",
+          "S105", "S106", "S107",  # hardcoded-password literals
+          "S108",                  # predictable /tmp paths
+          "S110", "S112",          # silent try/except-pass/continue
+          "S202",                  # tarfile.extractall
+          "S310",                  # urlopen audit
+          "S324",                  # insecure hashes
+          "S608"]                  # SQL string construction
 ignore = [
     "E501",  # line-too-long — baseline debt; re-enable when long lines are wrapped
     "E731",  # lambda assignment — used in a few callbacks
@@ -129,7 +143,11 @@ ignore = [
 ]
 
 [tool.ruff.lint.per-file-ignores]
-"tests/*" = ["B011"]
+# Tests deliberately use asserts, fake tokens, /tmp scratch paths,
+# localhost urlopen and best-effort cleanup swallows.
+"tests/*" = ["B011", "S101", "S105", "S106", "S107", "S108", "S110", "S112", "S310"]
+# experiments/ is archived lab scaffolding (not shipped by packaging).
+"experiments/*" = ["S101", "S108", "S110"]
 
 [tool.mypy]
 python_version = "3.10"  # mypy 2.x requires >=3.10; runtime floor stays 3.9

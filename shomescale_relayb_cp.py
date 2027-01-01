@@ -240,7 +240,7 @@ class RelayBControlPlane:
                 if self.authority is not None:
                     try:
                         self.authority.ungrant(vni)
-                    except Exception:
+                    except Exception:  # noqa: S110 reason="best-effort dataplane ungrant during pair teardown; state file is the authority"
                         pass
                 dropped += 1
             self._capable.pop(pub_hex, None)
@@ -306,7 +306,7 @@ class RelayBControlPlane:
                     try:
                         self.authority.grant(vni, bytes.fromhex(key[0]),
                                              bytes.fromhex(key[1]))
-                    except Exception:
+                    except Exception:  # noqa: S110 reason="best-effort grant replay on reload; failures surface via dataplane probes"
                         pass
 
 

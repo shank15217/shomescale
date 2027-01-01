@@ -65,8 +65,8 @@ WEBHOOKS_FILE = "webhooks.json"
 DNSDOC_FILE = "dns.json"
 
 API_KEY_PREFIX = "ssk_"
-API_TOKEN_PREFIX = "sat1."
-TOKEN_SIGNATURE_TYPE = "apitoken"
+API_TOKEN_PREFIX = "sat1."  # noqa: S105 reason="public token format prefix, not a secret value"
+TOKEN_SIGNATURE_TYPE = "apitoken"  # noqa: S105 reason="algorithm identifier in the token format, not a secret value"
 OAUTH_TOKEN_TTL = 3600          # 1 h (card-fixed)
 API_KEY_MIN_DAYS, API_KEY_MAX_DAYS = 1, 90
 
@@ -605,7 +605,7 @@ class WebhookDispatcher:
                 TIMESTAMP_HEADER: ts,
             })
         try:
-            with urllib.request.urlopen(req, timeout=5) as resp:
+            with urllib.request.urlopen(req, timeout=5) as resp:  # noqa: S310 reason="webhook URL from operator config; timeout 5s; fail closed on any error"
                 return 200 <= resp.status < 300
         except Exception:
             return False
@@ -2081,8 +2081,10 @@ def handle_api_connection(conn: socket.socket, ctx: ApiContext,
         try:
             send_response(conn, 500, {"error": "internal_error",
                                       "msg": "unhandled API failure"})
-        except Exception:
-            pass
+        except Exception:  # noqa: S110 reason="best-effort 500; original handler failure already logged via logger.exception"
+            # R11-Q6: the client otherwise just sees a dropped
+            # connection — make the lost response correlatable in logs.
+            logger.debug("could not send API 500 to %s", addr)
     finally:
         try:
             conn.close()

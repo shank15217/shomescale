@@ -503,7 +503,7 @@ def _load_argon_backend():
             return kdf.derive(password)
 
         return "cryptography", _crypto
-    except Exception:
+    except Exception:  # noqa: S110 reason="optional-dependency probe: fall through to the next KDF backend"
         pass
     try:
         from argon2.low_level import Type, hash_secret_raw
@@ -514,7 +514,7 @@ def _load_argon_backend():
                                    associated_data=ad or None)
 
         return "argon2-cffi", _cffi
-    except Exception:
+    except Exception:  # noqa: S110 reason="optional-dependency probe: fall through to the pure-python KDF"
         pass
     return "pure-python", _argon2id_pure
 
@@ -1561,7 +1561,8 @@ class LockRelay:
     def __init__(self, path):
         self.path = path
         self.lock = threading.Lock()
-        self.data = {"aums": [], "nodekey_sigs": {}}
+        self.data: "dict" = {"aums": [],  # R11-Q5 mixed JSON document
+                          "nodekey_sigs": {}}
         self._head_cache = None
         self._load()
 

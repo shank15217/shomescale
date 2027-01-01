@@ -68,7 +68,7 @@ from shomescale_protocol import send_json, recv_json
 
 AUTH_VERSION = b"shomescale-auth-v1"
 NONCE_LEN = 32
-ENROLL_TOKEN_ENV = "SHOMESCALE_ENROLL_TOKEN"
+ENROLL_TOKEN_ENV = "SHOMESCALE_ENROLL_TOKEN"  # noqa: S105 reason="name of an environment variable, not a secret value"
 ADMINS_FILE = "admins.json"
 
 # Scopes for admin credentials (least privilege per action)
