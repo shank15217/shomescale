@@ -1,13 +1,12 @@
 # shomescale roadmap and status
 
-**Updated:** 2027-01-01 · reflects `main` at `3eb7548` (after PRs #5–#14 and #20).
+**Updated:** 2027-01-01 · reflects `main` at `ad0bc42` (PRs #5–#14, #20, and the #19 adaptive-connectivity merge).
 
-**v1.1.0 is pending release.** The adaptive-connectivity train (LAN-first ladder,
-`local_endpoints[]`, Option-B relay wiring, path diagnostics) is integrated on
-`integration/r10-adaptive-connectivity` and sits in PR #19 mid-CI; deploy and tag are still
-ahead of it and are gated on the operator port checklist. Everything below that is not marked
-otherwise describes `main`, i.e. v1.0.0 plus fixes. Forward-looking work is tracked in
-[docs/V1.2-PLAN.md](docs/V1.2-PLAN.md).
+**v1.1.0 is merged but not yet released.** The adaptive-connectivity train (LAN-first ladder,
+`local_endpoints[]`, Option-B relay wiring, path diagnostics) is on `main` as of `ad0bc42`
+(PR #19); `shared.VERSION` is still `1.0.0`, and deploy + tag are still ahead and gated on the
+operator port checklist. Forward-looking work — including everything in the next-steps table
+below and the v1.2 slots — is tracked in [docs/V1.2-PLAN.md](docs/V1.2-PLAN.md).
 
 shomescale has moved from the early "WireGuard mesh + dashboard" prototype
 to a feature-complete home/lab tailnet implementation. The core feature set
@@ -64,7 +63,7 @@ tracker is the board-linked record and is what gets updated as cards land.
 | Item | Status | Why it matters |
 |---|---|---|
 | **WAN phase: cross-network testing** | 🔜 Active | Validate NAT traversal, relay fallback, exit nodes, and DNS under real WAN conditions (Hetzner VPS + pi-cluster10 dual-WAN testbed); operator has a second-network decision pending |
-| **v1.1.0 release** | ⏳ Pending | PR #19 (adaptive connectivity) must merge, pass the operator port checklist, be deployed, then tag — see the note at the top and `docs/RELEASING.md`. Every forward item below starts from post-v1.1.0 `main` |
+| **v1.1.0 release** | ⏳ Pending tag | PR #19 has merged to `main` (`ad0bc42`); what remains is the lab deploy (`t_5398efdd`), the operator port checklist, and the version bump/packages/tag (`t_ef6a58e1`, `docs/RELEASING.md`). Forward items below start from `main` but must not fork that release train |
 | **Exit-node IPv6 end-to-end** — `V12-05` | ⚠️ Partial | Client refuses half-tunnels and can route v6, but coordinator still issues IPv4-only service addresses and peer `AllowedIPs`; needs server-side v6 allocation/issuance + end-to-end v6 netns row |
 | **Exit apply on boot** — `V12-06` | ⚠️ Partial | `exit enable` persists flags/config; daemon restart does not automatically re-apply an enabled exit. Wire explicit boot-time reapply or document as operator action |
 | **`dns.policy` `use_with_exit_node`** — `V12-08` | ⚠️ Reserved | Field round-trips through validation but is not wired as a behavior; the live control is `exit.dns_through_exit` (explicit opt-in). Decide to wire it or retire it |
