@@ -86,6 +86,8 @@ import threading
 import time
 import weakref
 
+import shared
+
 logger = logging.getLogger("shomescale-path")
 
 # ---------------------------------------------------------------------------
@@ -367,13 +369,19 @@ def exit0_plan_for_tier(tier):
     }
 
 
-def default_runner(argv):
-    try:
-        out = subprocess.check_output([str(a) for a in argv],
-                                      stderr=subprocess.DEVNULL)
-        return 0, out.decode()
-    except subprocess.CalledProcessError as e:
-        return e.returncode or 1, ""
+def default_runner(argv, timeout=shared.TOOL_TIMEOUT_PROBE):
+    """Bounded ``wg show`` runner for the ladder (R11-Q1).
+
+    The probe loop's whole value is bounded reaction time, so the probe
+    tool itself must be bounded: a wedged ``wg`` (netlink congestion,
+    interface mid-reconfigure) returns (124, msg) after `timeout` — the
+    ladder reads it as a failed probe (``_wg`` only trusts rc==0), logs
+    a warning, and keeps ticking. Timeout < PROBE_INTERVAL guarantees a
+    hung probe can never consume an entire tick. Missing-binary OSError
+    still propagates (callers gate on client_wireguard.is_installed()).
+    """
+    return shared.tool_runner(argv, timeout=timeout, stderr="ignore",
+                              missing_as_error=False, logger=logger)
 
 
 # ---------------------------------------------------------------------------
@@ -1171,17 +1179,27 @@ def _ns_argv(ns, argv):
     return ["ip", "netns", "exec", ns] + [str(a) for a in argv]
 
 
-def _ns_run(ns, argv):
-    p = subprocess.run(_ns_argv(ns, argv), capture_output=True, text=True)
+def _ns_run(ns, argv, timeout=20.0):
+    """Bounded netns exec (R11-Q1). A wedged in-namespace command returns
+    (124, msg) instead of holding the caller's thread forever — the exact
+    wedge the R10 audit reproduced under py-spy (transport ping stuck in
+    an unbounded ``subprocess.run``, wait_state never released)."""
+    try:
+        p = shared.run_tool(_ns_argv(ns, argv), timeout=timeout,
+                            capture_output=True, text=True)
+    except shared.ToolTimeout as e:
+        logger.warning("netns exec timed out in %s: %s", ns, e)
+        return 124, str(e)
     return p.returncode, p.stdout + p.stderr
 
 
 def _qah_lab_ready():
     """True when the QA-H F1 testbed is currently built (fixture active)."""
     try:
-        p = subprocess.run(["ip", "netns", "list"],
-                           capture_output=True, text=True)
-    except OSError:
+        p = shared.run_tool(["ip", "netns", "list"],
+                            timeout=shared.TOOL_TIMEOUT_QUICK,
+                            capture_output=True, text=True)
+    except (OSError, shared.ToolTimeout):
         return False
     return _QAH[0] in p.stdout
 
@@ -1288,11 +1306,13 @@ class _LabTransport:
         self.pub = {}
         priv = {}
         for side in ("client", "srv"):
-            p = subprocess.run(["wg", "genkey"], capture_output=True,
-                               text=True, check=True)
+            p = shared.run_tool(["wg", "genkey"],
+                                timeout=shared.TOOL_TIMEOUT_QUICK,
+                                capture_output=True, text=True, check=True)
             priv[side] = p.stdout.strip()
-            p = subprocess.run(["wg", "pubkey"], input=priv[side].encode(),
-                               capture_output=True, check=True)
+            p = shared.run_tool(["wg", "pubkey"], input=priv[side].encode(),
+                                timeout=shared.TOOL_TIMEOUT_QUICK,
+                                capture_output=True, check=True)
             self.pub[side] = p.stdout.decode().strip()
         for side, mesh in (("client", _QAH_MESH[0]), ("srv", _QAH_MESH[1])):
             ns = _QAH[0] if side == "client" else _QAH[2]
@@ -1332,6 +1352,12 @@ class _LabTransport:
         # kill wrapper and payload together. sys.executable (not the host
         # /usr/bin/env python3) so the payload starts warm and identical to
         # the L2 harnesses.
+        # subprocess-timeout-policy ALLOWLIST: this is NOT a one-shot tool
+        # call — it is the lab splice relay, long-lived BY DESIGN for the
+        # whole lab lifetime, with explicit teardown (terminate/kill in
+        # close(), killpg sweep by _SPLICE_MARKER in conftest). run_tool()
+        # (subprocess.run) cannot host a surviving child, so it stays a
+        # Popen; see tests/test_subprocess_timeout_policy.py ALLOWLIST.
         self.relay = subprocess.Popen(
             _ns_argv(_QAH[1], [sys.executable, "-c", self._SPLICE]),
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,

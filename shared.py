@@ -359,3 +359,113 @@ def telemetry_sanitize(raw):
         return None
     return clean
 
+
+# ---------------------------------------------------------------------------
+# Subprocess policy (R11-Q1): every one-shot CLI tool call is bounded.
+#
+# A hung tool call is not just "that command", it is the loop that called
+# it: the ladder's probe runner wedged on `wg show` silently stops endpoint
+# failover (R10 audit 3.1, reproduced under py-spy). The only sanctioned
+# way to run a one-shot tool is run_tool()/tool_runner() below, and
+# tests/test_subprocess_timeout_policy.py enforces the rule with an AST
+# walk (allowlist = documented long-lived helpers with explicit teardown).
+# ---------------------------------------------------------------------------
+import logging as _logging
+import subprocess as _subprocess
+
+#: Queries (`--version`, `show`, state reads). A healthy one returns <1 s.
+TOOL_TIMEOUT_QUICK = 5.0
+#: One-shot config/keygen commands (`ip`, `sysctl`, `ssh-keygen`).
+TOOL_TIMEOUT_DEFAULT = 10.0
+#: The ladder's probe runner. Must stay below the probe tick budget
+#: (PROBE_INTERVAL) so one wedged probe can never eat a whole tick.
+TOOL_TIMEOUT_PROBE = 8.0
+#: Interface bring-up (`wg syncconf`, `wg-quick up/down` — runs script hooks).
+TOOL_TIMEOUT_WG_APPLY = 15.0
+#: Crypto over potentially large manifests (ssh-keygen KRL, `openssl req`).
+TOOL_TIMEOUT_CERT = 30.0
+#: Admin-triggered package installs (apt/dnf network fetches). Long by
+#: design; still bounded so a dead mirror cannot wedge `ensure`.
+TOOL_TIMEOUT_INSTALL = 600.0
+
+#: rc the runner facade returns for a timed-out tool (GNU timeout(1)
+#: convention; 127 is already the "binary missing" rc in this codebase).
+TOOL_TIMEOUT_RC = 124
+
+
+class ToolTimeout(RuntimeError):
+    """A CLI tool exceeded its wall-clock budget and was killed."""
+
+    def __init__(self, argv, timeout):
+        self.argv = list(argv)
+        self.timeout = float(timeout)
+        RuntimeError.__init__(
+            self, "tool timed out after %.1fs: %s"
+                  % (self.timeout, " ".join(self.argv)))
+
+
+def run_tool(argv, *, timeout, **kwargs):
+    """Bounded ``subprocess.run`` for one-shot CLI tools.
+
+    ``timeout`` is a REQUIRED keyword — a call site cannot silently opt
+    out. The child is killed on expiry and ``ToolTimeout`` (typed,
+    catchable) is raised; every other ``subprocess.run`` semantic passes
+    through unchanged (``check=True`` -> CalledProcessError, missing
+    binary -> OSError).
+
+    Caveat inherited from subprocess.run: a child that spawns a grandchild
+    holding the pipe can stall the post-kill reap. This policy is for
+    argv-form leaf tools (wg, ip, sysctl, ssh-keygen) that do not
+    daemonize; long-lived helpers belong in an allowlisted ``Popen`` site
+    with explicit teardown, not in run_tool.
+    """
+    if (isinstance(timeout, bool)
+            or not isinstance(timeout, (int, float))
+            or not (0 < float(timeout) <= 3600)):
+        raise ValueError("run_tool: timeout must be a number in (0, 3600], "
+                         "got %r" % (timeout,))
+    argv = [str(a) for a in argv]
+    try:
+        return _subprocess.run(argv, timeout=float(timeout), **kwargs)
+    except _subprocess.TimeoutExpired as e:
+        raise ToolTimeout(argv, timeout) from e
+
+
+def tool_runner(argv, *, timeout=TOOL_TIMEOUT_DEFAULT, stderr="on_error",
+                missing_as_error=True, timeout_rc=TOOL_TIMEOUT_RC,
+                logger=None):
+    """The single iproute2/wg runner facade (was five ``default_runner`` copies).
+
+    Returns ``(rc, text)`` and NEVER raises on timeout or a non-zero rc,
+    so daemon loops keep ticking: a timed-out tool comes back as
+    ``(timeout_rc, "<message>")`` and is logged at warning level — a
+    visible, bounded failure the caller's own error path already handles,
+    never a wedged thread.
+
+    stderr:  "on_error" appends stderr only when rc != 0 (route/router
+             semantics), "always" appends it unconditionally (stub
+             semantics), "ignore" drops it (ladder-probe semantics).
+    missing_as_error: True -> OSError (binary missing) becomes (127, str(e));
+             False -> it propagates (callers that gate on is_installed()).
+    """
+    argv = [str(a) for a in argv]
+    log = (logger if logger is not None
+           else _logging.getLogger("shomescale-tool"))
+    try:
+        proc = run_tool(argv, timeout=timeout, capture_output=True,
+                        text=True)
+    except ToolTimeout as e:
+        log.warning("subprocess timeout: %s", e)
+        return timeout_rc, str(e)
+    except OSError as e:
+        if not missing_as_error:
+            raise
+        return 127, str(e)
+    out = proc.stdout or ""
+    if stderr == "always":
+        return proc.returncode, out + (proc.stderr or "")
+    if stderr == "ignore":
+        return proc.returncode, out
+    if proc.returncode != 0 and proc.stderr:
+        out = (out + "\n" if out else "") + proc.stderr
+    return proc.returncode, out

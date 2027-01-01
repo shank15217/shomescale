@@ -82,15 +82,11 @@ def default_runner(argv):
 
     On failure stderr is appended so callers get the actual kernel/tool
     message instead of a bare rc (learned the hard way on a live restore).
+    Bounded via the shared runner facade (R11-Q1): a wedged ``ip``/
+    ``sysctl`` returns (124, msg) and is logged, never hangs the loop.
     """
-    try:
-        proc = subprocess.run(argv, capture_output=True, text=True)
-        out = proc.stdout
-        if proc.returncode != 0 and proc.stderr:
-            out = (out + "\n" if out else "") + proc.stderr
-        return proc.returncode, out
-    except (FileNotFoundError, OSError) as e:
-        return 127, str(e)
+    return shared.tool_runner(argv, timeout=shared.TOOL_TIMEOUT_DEFAULT,
+                              stderr="on_error")
 
 
 def normalize_cidr(text):

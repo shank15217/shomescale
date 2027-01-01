@@ -116,16 +116,37 @@ _PROBE_SRC = (
 
 
 def default_runner(cmd: Sequence[str]) -> "subprocess.CompletedProcess":
-    return subprocess.run([str(c) for c in cmd], capture_output=True,
-                          text=True)
+    """Bounded one-shot runner (R11-Q1).
+
+    Keeps the CompletedProcess contract (callers read .returncode/.stdout/
+    .stderr): a timed-out tool is reaped by shared.run_tool and mapped to
+    a synthetic rc=124 result instead of raising, so no apply loop can
+    wedge on a stuck iproute2/wg command.
+    """
+    import shared
+    try:
+        return shared.run_tool(cmd, timeout=shared.TOOL_TIMEOUT_DEFAULT,
+                               capture_output=True, text=True)
+    except shared.ToolTimeout as e:
+        return subprocess.CompletedProcess(list(cmd), 124, "", str(e))
 
 
-def netns_runner(ns: str) -> Runner:
-    """A runner that executes every command inside network namespace ``ns``."""
+def netns_runner(ns: str,
+                 timeout: float = 20.0) -> Runner:
+    """A runner that executes every command inside network namespace ``ns``.
+
+    Every command is bounded (R11-Q1); a timed-out command comes back as
+    rc=124 (child killed), mirroring default_runner's failure contract.
+    """
     def run(cmd: Sequence[str]) -> "subprocess.CompletedProcess":
-        return subprocess.run(["ip", "netns", "exec", ns]
-                              + [str(c) for c in cmd],
-                              capture_output=True, text=True)
+        import shared
+        try:
+            return shared.run_tool(["ip", "netns", "exec", ns]
+                                   + [str(c) for c in cmd],
+                                   timeout=timeout,
+                                   capture_output=True, text=True)
+        except shared.ToolTimeout as e:
+            return subprocess.CompletedProcess(list(cmd), 124, "", str(e))
     return run
 
 
