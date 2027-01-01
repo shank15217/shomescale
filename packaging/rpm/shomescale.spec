@@ -1,5 +1,5 @@
 Name:           shomescale
-Version:        1.0.0
+Version:        1.1.0
 Release:        1%{?dist}
 Summary:        shomescale mesh VPN client daemon
 License:        MIT

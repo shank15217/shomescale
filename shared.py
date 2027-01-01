@@ -14,7 +14,7 @@ import tempfile as _tempfile
 # ---------------------------------------------------------------------------
 # Release identity (P9: shomescale --version, update downgrade guard)
 # ---------------------------------------------------------------------------
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 
 # Lowest release that ships `shomescale update` itself. A downgrade target
 # below this can never run update afterwards, so the guard must refuse it.

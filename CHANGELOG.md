@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased — v1.1.0
+## v1.1.0 — 2027-01-01
 
 ### Adaptive path engine is now the default (contract change)
 
@@ -89,6 +89,22 @@
   existing `blocked_since` guard. Descent is exactly one transition per
   rung, zero promotes, terminating in BLOCKED. The live-leg case (R0)
   is unchanged: real recovery there completes a new handshake.
+- **RELAY_UDP pin — no auto-recovery after relay fallback (R11,
+  t_9245ba07):** relayed keepalives roamed the kernel WG endpoint off
+  the aimed direct endpoint, so the aim-evidence gate vetoed every
+  upward promotion while the relay binding was alive (daemon restart
+  was the only way back). Upward promotion now rides attributed
+  evidence (strike-ledger rung rotation, windowed evidence clock,
+  rx-flat gap tolerance up to 3 probe ticks); the commit path still
+  requires healthy + hold + on-aim attribution + not-condemned.
+  Live-verified recovery RELAY_UDP → PUBLIC_DIRECT in 311 s and
+  RELAY_UDP → LAN_DIRECT, one transition each, cooldown ladder intact.
+- **Aim-guard own-address rejection (A2) and candidate-seam cap (A3):**
+  the aim guard now rejects ALL own physical-interface addresses as
+  promotion evidence, and `peer_local_candidates()` is capped at
+  `MAX_LOCAL_ENDPOINTS` (defence-in-depth).
+- **Coordinator slowloris:** every accepted socket read is now bounded;
+  a slow client could previously pin handler threads indefinitely.
 
 ## v1.0.0 — 2026-12-31
 
