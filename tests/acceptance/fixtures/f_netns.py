@@ -85,12 +85,20 @@ class NetnsError(RuntimeError):
     pass
 
 
+_CMD_TIMEOUT = 30.0  # s; healthy ip/nft calls are milliseconds (Q2, t_0e29f46d)
+
+
 def _ip(*args, ns=None, check=True):
     cmd = ["ip"]
     if ns:
         cmd += ["-n", ns]
     cmd += list(args)
-    r = subprocess.run(cmd, capture_output=True, text=True)
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True,
+                           timeout=_CMD_TIMEOUT)
+    except subprocess.TimeoutExpired as exc:
+        raise NetnsError(" ".join(cmd) + " -> timed out after %.0fs"
+                         % _CMD_TIMEOUT) from exc
     if check and r.returncode != 0:
         raise NetnsError(" ".join(cmd) + " -> " + r.stderr.strip())
     return r
@@ -101,7 +109,12 @@ def _nft(*args, ns=MID):
     # are external binaries and need `ip netns exec NS <cmd>` (verified on
     # this runner: `ip -n ns nft ...` -> 'Object "nft" is unknown').
     cmd = ["ip", "netns", "exec", ns, "nft"] + list(args)
-    r = subprocess.run(cmd, capture_output=True, text=True)
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True,
+                           timeout=_CMD_TIMEOUT)
+    except subprocess.TimeoutExpired as exc:
+        raise NetnsError(" ".join(cmd) + " -> timed out after %.0fs"
+                         % _CMD_TIMEOUT) from exc
     if r.returncode != 0:
         raise NetnsError(" ".join(cmd) + " -> " + r.stderr.strip())
 
@@ -111,11 +124,17 @@ def netns_supported():
     if shutil.which("ip") is None or shutil.which("nft") is None:
         return False, "ip/nft tooling missing on this runner"
     probe = "qah-probe-%d" % subprocess.os.getpid()
-    r = subprocess.run(["ip", "netns", "add", probe], capture_output=True, text=True)
+    try:
+        r = subprocess.run(["ip", "netns", "add", probe],
+                           capture_output=True, text=True,
+                           timeout=_CMD_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        return False, "ip netns add probe timed out"
     if r.returncode != 0:
         return False, ("cannot create network namespaces: "
                        + r.stderr.strip() + " (need root/CAP_NET_ADMIN)")
-    subprocess.run(["ip", "netns", "del", probe], capture_output=False)
+    subprocess.run(["ip", "netns", "del", probe], capture_output=False,
+                   timeout=_CMD_TIMEOUT)
     return True, ""
 
 
@@ -196,9 +215,13 @@ class NetnsTestbed:
     # -- traffic / fault primitives ---------------------------------------
     def ping(self, src, dst, count=2, timeout=3):
         """ICMP from one namespace to an address; True on success."""
-        r = subprocess.run(["ip", "netns", "exec", src, "ping",
-                            "-c", str(count), "-W", str(timeout), dst],
-                           capture_output=True, text=True)
+        try:
+            r = subprocess.run(["ip", "netns", "exec", src, "ping",
+                                "-c", str(count), "-W", str(timeout), dst],
+                               capture_output=True, text=True,
+                               timeout=count * timeout + _CMD_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            return False
         return r.returncode == 0
 
     def partition(self, direction="c2s"):
@@ -218,7 +241,8 @@ class NetnsTestbed:
 
     def repair(self):
         subprocess.run(["ip", "netns", "exec", MID, "nft", "delete",
-                        "table", "inet", "qahfilt"], capture_output=True)
+                        "table", "inet", "qahfilt"], capture_output=True,
+                       timeout=_CMD_TIMEOUT)
 
     def tcp_probe(self, ns, addr, port, timeout=3):
         """Return True if a TCP connect to addr:port succeeds from `ns`."""
@@ -226,6 +250,9 @@ class NetnsTestbed:
                 "s=socket.socket();s.settimeout(%d);"
                 "sys.exit(0 if s.connect_ex(('%s',%d))==0 else 1)"
                 % (timeout, addr, port))
-        r = subprocess.run(["ip", "netns", "exec", ns, "python3", "-c", code],
-                           capture_output=True)
+        try:
+            r = subprocess.run(["ip", "netns", "exec", ns, "python3", "-c", code],
+                               capture_output=True, timeout=timeout + _CMD_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            return False
         return r.returncode == 0

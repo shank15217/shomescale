@@ -1794,11 +1794,21 @@ def _ns_argv(ns, argv):
     return ["ip", "netns", "exec", ns] + [str(a) for a in argv]
 
 
-def _ns_run(ns, argv, timeout=20.0):
-    """Bounded netns exec (R11-Q1). A wedged in-namespace command returns
-    (124, msg) instead of holding the caller's thread forever — the exact
-    wedge the R10 audit reproduced under py-spy (transport ping stuck in
-    an unbounded ``subprocess.run``, wait_state never released)."""
+#: R10-AUDIT-CODE Q1/Q2 (t_0e29f46d): every lab subprocess probe is bounded.
+#: The py-spy wedge was exactly this call blocked forever inside
+#: `ip netns exec`, holding the pair thread so wait_state's own deadline
+#: never got a poll back. Values are generous for healthy commands
+#: (ping -W 1, arping, cat) and finite for broken ones.
+_NS_RUN_TIMEOUT = 30.0
+_QAH_LIST_TIMEOUT = 10.0
+
+
+def _ns_run(ns, argv, timeout=_NS_RUN_TIMEOUT):
+    """Bounded netns exec (R11-Q1 + R11-Q2). A wedged in-namespace command
+    returns (124, msg) instead of holding the caller's thread forever — the
+    exact wedge the R10 audit reproduced under py-spy (transport ping stuck
+    in an unbounded ``subprocess.run``, wait_state never released). Routes
+    through the shared tool facade so the R11-Q1 policy gate sees it."""
     try:
         p = shared.run_tool(_ns_argv(ns, argv), timeout=timeout,
                             capture_output=True, text=True)
@@ -1812,7 +1822,7 @@ def _qah_lab_ready():
     """True when the QA-H F1 testbed is currently built (fixture active)."""
     try:
         p = shared.run_tool(["ip", "netns", "list"],
-                            timeout=shared.TOOL_TIMEOUT_QUICK,
+                            timeout=_QAH_LIST_TIMEOUT,
                             capture_output=True, text=True)
     except (OSError, shared.ToolTimeout):
         return False

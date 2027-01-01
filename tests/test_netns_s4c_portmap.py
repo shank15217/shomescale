@@ -24,11 +24,15 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from client_portmap import PortMapper
 
-pytestmark = pytest.mark.skipif(
+pytestmark = [
+    pytest.mark.netns,
+    pytest.mark.skipif(
     not (os.geteuid() == 0
          and os.environ.get("SHOMESCALE_NETNS_TESTS") == "1"
          and shutil.which("ip")),
-    reason="needs root + iproute2 + SHOMESCALE_NETNS_TESTS=1")
+    reason="needs root + iproute2 + SHOMESCALE_NETNS_TESTS=1"
+    )
+]
 
 GW_NS = "s4c_gw"
 GW_IP, CLI_IP = "10.240.77.1", "10.240.77.2"
