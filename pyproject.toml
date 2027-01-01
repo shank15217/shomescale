@@ -42,6 +42,7 @@ shomescale-server = "server:main"
 # packaging/install-tree.sh's staged tree.
 py-modules = [
     "client",
+    "client_candidates",
     "client_daemon",
     "client_dns",
     "client_exit",

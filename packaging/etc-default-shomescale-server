@@ -3,4 +3,19 @@
 #   SHOMESCALE_SERVER_ARGS="--port 10000 --web-port 8080 --web-host 127.0.0.1 --metrics-port 9101 --metrics-bind 127.0.0.1"
 # Enrollment gate (optional; leave unset for open enrollment on a trusted LAN):
 #   SHOMESCALE_ENROLL_TOKEN="change-me"
-SHOMESCALE_SERVER_ARGS="--port 10000 --web-port 8080 --web-host 127.0.0.1 --metrics-port 9101 --metrics-bind 127.0.0.1"
+#
+# STUN + observer ship ENABLED (R10): the OBSERVED_DIRECT rung needs both
+# (STUN classifies each node's NAT; the observer records WAN tuples).
+# They bind UDP 3478/3479 on all interfaces -- open them inbound where a
+# firewall exists, or drop the two flags to disable (the rung then simply
+# never materializes; everything else is unaffected).
+#
+# Option-B UDP relay (RELAY_UDP tier, docs/RELAY-B-DEPLOY.md). Off by
+# default because it REQUIRES a client-facing advertise address; to
+# enable on a directory host with a public address, append to the args:
+#   --relay-b --relay-b-port 42042 \
+#   --relay-b-state /var/lib/shomescale-server/relayb.json \
+#   --relay-b-advertise relay.example.net:42042
+# ...and open inbound UDP 42042 to this host. Clients learn the address
+# from the netmap automatically (no client config needed).
+SHOMESCALE_SERVER_ARGS="--port 10000 --web-port 8080 --web-host 127.0.0.1 --metrics-port 9101 --metrics-bind 127.0.0.1 --stun-port 3478 --observe-port 3479"
