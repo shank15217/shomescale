@@ -98,7 +98,7 @@ class TestStartServerWiring:
         """handle_client must set the read deadline: with the peer silent,
         the handler returns when the deadline fires instead of blocking
         forever (without settimeout this call would hang on `b`)."""
-        monkeypatch.setattr(shared, "SOCKET_TIMEOUT", 0.3)
+        monkeypatch.setattr(shared, "SOCKET_READ_TIMEOUT_SECONDS", 0.3)
         monkeypatch.delenv("SHOMESCALE_ENROLL_TOKEN", raising=False)
 
         store = server_mod.PeersStore(str(tmp_path / "peers.json"))
@@ -107,7 +107,7 @@ class TestStartServerWiring:
             t0 = time.time()
             server_mod.handle_client(a, ("127.0.0.1", 55555), store)
             assert time.time() - t0 < 2.0, \
-                "handle_client did not enforce shared.SOCKET_TIMEOUT"
+                "handle_client did not enforce shared.SOCKET_READ_TIMEOUT_SECONDS"
         finally:
             a.close()
             b.close()
@@ -121,7 +121,12 @@ class TestSlowlorisThroughRealStart:
     """
 
     def _serve(self, tmp_path, monkeypatch, timeout, allow_plaintext=False):
+        # The deadline a stalled coordination client actually waits on is
+        # the read-path constant (applied at accept); SOCKET_TIMEOUT still
+        # bounds the TLS handshake. Patch both so this helper's `timeout`
+        # parameter keeps its meaning on either path.
         monkeypatch.setattr(shared, "SOCKET_TIMEOUT", timeout)
+        monkeypatch.setattr(shared, "SOCKET_READ_TIMEOUT_SECONDS", timeout)
         monkeypatch.delenv("SHOMESCALE_ENROLL_TOKEN", raising=False)
         port = _free_port()
         kwargs = _start_kwargs(tmp_path, port)

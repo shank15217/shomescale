@@ -169,3 +169,41 @@ class TestEdgeCases:
             assert False, "Should have raised ConnectionError"
         except ConnectionError:
             pass
+
+    def test_stalled_read_raises_read_timeout(self):
+        """Slowloris contract (t_7ff6ab5e): with a socket timeout set, a
+        client that promises a body and stalls makes recv_json raise
+        ReadTimeoutError — a ConnectionError subclass, so handlers that
+        treat "peer went away" as a clean close keep working — instead of
+        blocking forever in the body loop."""
+        from shomescale_protocol import recv_json, ReadTimeoutError
+
+        a, b = socket.socketpair()
+        try:
+            a.settimeout(0.25)
+            a.sendall(struct.pack("!I", 10 * 1024 * 1024))  # header, no body
+            try:
+                recv_json(a)
+                assert False, "Should have raised ReadTimeoutError"
+            except ReadTimeoutError as e:
+                assert "timeout" in str(e).lower()
+                assert isinstance(e, ConnectionError)
+        finally:
+            a.close()
+            b.close()
+
+    def test_stalled_header_read_raises_read_timeout(self):
+        """Same contract on the 4-byte header loop: zero bytes ever sent."""
+        from shomescale_protocol import recv_json, ReadTimeoutError
+
+        a, b = socket.socketpair()
+        try:
+            a.settimeout(0.25)
+            try:
+                recv_json(a)
+                assert False, "Should have raised ReadTimeoutError"
+            except ReadTimeoutError:
+                pass
+        finally:
+            a.close()
+            b.close()

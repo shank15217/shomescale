@@ -83,6 +83,21 @@ CHECK_INTERVAL = 30             # server: seconds between timeout checks
 # Tailscale's band is 30-60 minutes; 45 min sits mid-band.
 EPHEMERAL_TTL_SECONDS = 2700
 SOCKET_TIMEOUT = 15             # server: per-connection read/write deadline (seconds)
+# Slowloris hardening (t_7ff6ab5e): deadline for any SINGLE recv() on an
+# accepted coordination connection, applied in server.accept_loop() the
+# moment the socket exists and re-asserted in handle_client(). Semantics
+# (documented decision, card acceptance #3): this is a PER-RECV deadline,
+# not an idle-session kill — every partial read that makes progress resets
+# it, so an established, talking peer is never dropped for being slow, and
+# the long-lived authenticated watch_netmap streams (send-only after the
+# initial request; see _serve_netmap_stream) are unaffected on the read
+# path. It also bounds each blocking send of that socket (settimeout covers
+# both directions), which is how a silently-dead stream peer is reclaimed.
+# A client that dribbles bytes just under the deadline can hold ONE of the
+# MAX_CONCURRENT_CLIENTS handler slots while it dribbles; the ConnLimiter
+# cap is the accepted containment for that, per the card's "timeout on the
+# read path, not a hard idle kill" directive.
+SOCKET_READ_TIMEOUT_SECONDS = 10
 MAX_CONCURRENT_CLIENTS = 64     # server: hard cap on simultaneously handled connections
 
 # ---------------------------------------------------------------------------

@@ -12,6 +12,22 @@ import base64
 import hashlib
 import hmac
 import json
+import socket
+
+
+class ReadTimeoutError(ConnectionError, TimeoutError):
+    """A socket read exceeded the socket's configured timeout.
+
+    Raised by recv_json when a recv() stalls past the deadline set via
+    socket.settimeout() (the server applies
+    shared.SOCKET_READ_TIMEOUT_SECONDS right after accept). It subclasses
+    BOTH historical contracts: ConnectionError so handlers that treat
+    "peer went away" as a clean close keep working unchanged, and
+    TimeoutError (== socket.timeout on 3.10+) so code that pinned the old
+    bare-TimeoutError propagation (test_hardening's recv_json contract)
+    stays satisfied. Log/metrics code can still single out a stalled
+    slowloris-style client from a plain disconnect.
+    """
 
 
 def send_json(sock, obj):
@@ -21,25 +37,49 @@ def send_json(sock, obj):
     sock.sendall(header + payload)
 
 
+def _recv_chunk(sock, size, what):
+    """One bounded read of up to `size` bytes; never raises bare OSError types.
+
+    Raises ConnectionError on clean peer close and ReadTimeoutError when a
+    single recv stalls past the socket's timeout. A timeout is NOT retried
+    here: the deadline is per-recv, and it is the caller's (handler's)
+    decision to close the connection and return the thread to the pool.
+    """
+    try:
+        chunk = sock.recv(size)
+    except socket.timeout as e:
+        # socket.timeout is TimeoutError on 3.10+; catching it via the
+        # socket module keeps this correct on 3.9 too.
+        raise ReadTimeoutError(
+            f"Read timeout while waiting for {what}") from e
+    if not chunk:
+        raise ConnectionError(f"Connection closed while reading {what}")
+    return chunk
+
+
 def recv_json(sock, timeout=None):
     """Read a complete JSON message from the socket.
 
     Protocol: 4-byte big-endian length prefix + UTF-8 JSON body.
-    Blocks until the full message is received or connection closes.
+
+    Every recv is bounded by the socket's current timeout: a stalled
+    client raises ReadTimeoutError (a ConnectionError) instead of pinning
+    the caller forever, and a short read (peer closed mid-frame) raises
+    ConnectionError. The handler must close the socket and return; the
+    deadline therefore reclaims the thread without killing established
+    sessions that keep making read progress.
 
     If timeout is given (seconds), it is applied to the socket before
-    reading; a stalled read then raises TimeoutError instead of blocking
-    forever. The timeout stays set on the socket afterwards (it also
-    bounds subsequent sends), which is the intended hardening behavior.
+    reading; a stalled read then raises ReadTimeoutError instead of
+    blocking forever. The timeout stays set on the socket afterwards (it
+    also bounds subsequent sends), which is the intended hardening
+    behavior.
     """
     if timeout is not None:
         sock.settimeout(timeout)
     header = b""
     while len(header) < 4:
-        chunk = sock.recv(4 - len(header))
-        if not chunk:
-            raise ConnectionError("Connection closed while reading length prefix")
-        header += chunk
+        header += _recv_chunk(sock, 4 - len(header), "length prefix")
 
     body_length = int.from_bytes(header, byteorder="big", signed=False)
     if body_length > 10 * 1024 * 1024:  # 10 MB limit
@@ -47,9 +87,8 @@ def recv_json(sock, timeout=None):
 
     body = b""
     while len(body) < body_length:
-        chunk = sock.recv(min(body_length - len(body), 4096))
-        if not chunk:
-            raise ConnectionError("Connection closed while reading message body")
+        chunk = _recv_chunk(sock, min(body_length - len(body), 4096),
+                            "message body")
         body += chunk
 
     return json.loads(body.decode("utf-8"))
