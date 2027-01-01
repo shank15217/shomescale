@@ -473,9 +473,11 @@ class TestProtocolFraming:
 # Slowloris / stalled-client regression pins (t_7ff6ab5e)
 #
 # History: these were one strict-xfail DEFECT pin — accepted TCP
-# connections carried no socket timeout and a client that sent the 4-byte
-# length prefix (or nothing) pinned the handler thread in recv_json
-# forever. accept()/handle_client now apply
+# connections carried no timeout at socket creation and a client that sent
+# the 4-byte length prefix (or nothing) held the handler thread in
+# recv_json until the legacy SOCKET_TIMEOUT expired per recv (measured
+# 15.06 s on base 6ffee21 — bounded, but not the configured read
+# deadline). accept()/handle_client now apply
 # shared.SOCKET_READ_TIMEOUT_SECONDS and recv_json converts a stalled
 # recv into ReadTimeoutError, so per the pin's own instructions the
 # marker was removed and the guard kept as a permanent regression.
