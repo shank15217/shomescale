@@ -388,8 +388,12 @@ class TestPromotion:
         assert pm.state_snapshot()["b"]["state"] == LAN_DIRECT
         assert pm.aims() == {"b": LAN_EP}
 
-    def test_promotion_never_skips_a_rung(self):
-        # Every promote event must move exactly one rung of the ladder.
+    def test_promotion_never_commits_without_that_rungs_evidence(self):
+        # R11 renamed (was test_promotion_never_skips_a_rung): PROBING may
+        # skip a condemned rung, but every promote event still moves one
+        # ladder step AND commits only on that rung's own attributed
+        # handshake (see tests/test_relay_recovery_r11.py for the skip +
+        # evidence-bound rows).
         wg, clock, pm = self._full()
         events = []
         drive(wg, pm, clock, ALL_ALIVE, events, ticks=90)
