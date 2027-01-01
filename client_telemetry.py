@@ -137,7 +137,7 @@ class ClientDiagnostics:
             cur = self._counters[name]
             ceiling = int(shared.TELEMETRY_TS_MAX)
             self._counters[name] = min(ceiling, cur + step)
-        except Exception:
+        except Exception:  # noqa: S110 reason="telemetry counters must never propagate into a failure handler"
             pass  # never propagate into a failure handler
 
     # -- error ring -----------------------------------------------------------
@@ -163,7 +163,7 @@ class ClientDiagnostics:
             if short:
                 entry["msg"] = short
             self._ring.append(entry)
-        except Exception:
+        except Exception:  # noqa: S110 reason="error-ring append must never propagate into a failure handler"
             pass  # never propagate into a failure handler
 
     def reset(self) -> None:

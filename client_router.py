@@ -20,6 +20,7 @@ as S1), so the whole module is unit-testable without a kernel.
 import ipaddress
 import logging
 import os
+import tempfile
 
 import shared
 from shomescale_nft import delete_table_cmds, render_ruleset
@@ -285,10 +286,18 @@ class RouterApplier:
                 with open(self.sysctl_dest, "w") as f:
                     f.write(text)
                 os.chmod(self.sysctl_dest, 0o644)
-            tmp = self.sysctl_dest + ".apply" if self.sysctl_dest \
-                else "/tmp/shomescale-router.sysctl"
-            with open(tmp, "w") as f:
-                f.write(text)
+            if self.sysctl_dest:
+                tmp = self.sysctl_dest + ".apply"
+                with open(tmp, "w") as f:
+                    f.write(text)
+            else:
+                # R11-Q7 (S108): no world-writable /tmp literal — this
+                # file is fed to `sysctl -p` as root, so it gets an
+                # unpredictable name created 0600 by mkstemp instead.
+                fd, tmp = tempfile.mkstemp(prefix="shomescale-router-",
+                                           suffix=".sysctl")
+                with os.fdopen(fd, "w") as f:
+                    f.write(text)
             rc, out = self.runner(["sysctl", "-p", tmp])
             if rc != 0:
                 logger.error("sysctl -p failed (rc=%d): %s", rc, out.strip())

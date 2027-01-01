@@ -1999,10 +1999,13 @@ class _LabTransport:
         demote window, so a fresh pair 'exhausts' to BLOCKED before the
         relay tier physically exists (the NAT-04 event trace)."""
         deadline = time.monotonic() + timeout
+        proc = self.relay
+        if proc is None:  # R11-Q5: total narrowing for the loop below
+            raise RuntimeError("lab splice not started")
         while time.monotonic() < deadline:
-            if self.relay.poll() is not None:
+            if proc.poll() is not None:
                 raise RuntimeError("lab splice exited at startup (rc=%s)"
-                                   % self.relay.returncode)
+                                   % proc.returncode)
             rc, out = _ns_run(_QAH[1], ["ss", "-uln"])
             if rc == 0 and ":51821" in out:
                 return

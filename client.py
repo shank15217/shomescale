@@ -13,6 +13,7 @@ import logging
 import os
 import sys
 import time
+from typing import NoReturn
 
 import shared
 from shomescale_protocol import send_json, recv_json
@@ -1468,7 +1469,9 @@ def cmd_exit(args, paths):
     exit_feats = feats.get("exit") or {}
     verb = args.exit_command
 
-    def _fail(msg, code=1):
+    def _fail(msg, code=1) -> NoReturn:
+        # R11-Q5: NoReturn is load-bearing — mypy narrows target/server_ip
+        # through every _fail() call below (exit-enable Optional handling).
         print(f"error: {msg}", file=sys.stderr)
         sys.exit(code)
 
@@ -1579,8 +1582,10 @@ def cmd_exit(args, paths):
               % resp.get("msg", resp.get("code")))
     target, err = client_exit.resolve_exit_target(
         resp["peers"], str(node), own_name=config.get("name"))
-    if err:
-        _fail(err)
+    if err or target is None:
+        # R11-Q5: explicit `target is None` makes the failure (and mypy
+        # narrowing through the NoReturn _fail) total for this call.
+        _fail(err or "exit target could not be resolved")
     # S4: wg-exit0 on the SERVING node listens on its own port (the well-
     # known serve port by default, see `exit serve status`); when it is not
     # the netmap (wg0 mesh) port, the operator aligns it explicitly.
@@ -1626,6 +1631,13 @@ def cmd_exit(args, paths):
         print("NOTICE: --dns-through-exit — the exit node now sees your "
               "DNS queries (that is what the opt-in buys; default keeps "
               "DNS on the direct bypass).")
+    if server_ip is None:
+        # R11-Q5: without this guard the None reaches
+        # client_exit.plan_bypass -> ipaddress.ip_address(None) and the
+        # operator sees "refused: ... is not a valid IPv4" for what is
+        # actually a missing server_host in config. Fail with the cause.
+        _fail("no control server configured (server_host unset): the "
+              "control-plane bypass needs the coordinator address", code=2)
     try:
         res = client_exit.enable_exit(
             privkey=config["privkey"], client_ip=config["internal_ip"],

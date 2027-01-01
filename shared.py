@@ -68,7 +68,7 @@ DEFAULT_PORT = 10000       # TCP coordination
 DEFAULT_DNS_PORT = 53      # DNS (requires setcap or root)
 DEFAULT_WEB_HOST = "127.0.0.1"  # Dashboard binds loopback by default
 DEFAULT_WEB_PORT = 8080    # Web dashboard
-WEB_TOKEN_ENV_VAR = "SHOMESCALE_WEB_TOKEN"  # Dashboard access token (public binds)
+WEB_TOKEN_ENV_VAR = "SHOMESCALE_WEB_TOKEN"  # Dashboard access token (public binds)  # noqa: S105 reason="name of an environment variable, not a secret value"
 
 # ---------------------------------------------------------------------------
 # Client
@@ -108,7 +108,7 @@ WG_CONF_MODE = 0o600
 # security-train integration (P0-3); only the id/secret env hints below are
 # used by the revoke/unrevoke CLI.
 ADMIN_ID_ENV = "SHOMESCALE_ADMIN_ID"
-ADMIN_SECRET_ENV = "SHOMESCALE_ADMIN_SECRET"
+ADMIN_SECRET_ENV = "SHOMESCALE_ADMIN_SECRET"  # noqa: S105 reason="name of an environment variable, not a secret value"
 
 # ---------------------------------------------------------------------------
 # TLS server identity (R2.1)

@@ -178,7 +178,8 @@ class TestIssuance:
         from shomescale_identity import ed25519_pub_from_seed
         ca_pub = ed25519_pub_from_seed(base64.b64decode(seed))
         expect = hashlib.sha1(
-            shomescale_ca.der_bitstring(ca_pub)).hexdigest().upper()
+            shomescale_ca.der_bitstring(ca_pub),
+            usedforsecurity=False).hexdigest().upper()  # RFC 5280 SKI is SHA-1 by definition (R11-Q7)
         assert expect == ca_keyid == leaf_keyid
 
     def test_tls_handshake_verifies_leaf_chain(self, tmp_path):

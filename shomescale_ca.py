@@ -177,7 +177,11 @@ def _build_cert(ca_seed_b64: str, subject_cn: str, pub32: bytes,
                 issuer_cn: str, not_before: float, not_after: float,
                 serial: int, ca: bool, sans_dns=()) -> bytes:
     validity = der_seq(der_time(not_before), der_time(not_after))
-    ski = der_octet(hashlib.sha1(der_bitstring(pub32)).digest())
+    # RFC 5280 4.2.1.1/4.2.1.2: SKI/AKI keyIdentifier is *defined* as
+    # SHA-1 over the subjectPublicKeyInfo BIT STRING — not a security
+    # digest, so usedforsecurity=False (R11-Q7 S324 triage).
+    ski = der_octet(hashlib.sha1(der_bitstring(pub32),
+                                 usedforsecurity=False).digest())
     # authorityKeyIdentifier (RFC 5280 4.2.1.1): keyIdentifier = SHA-1 of the
     # CA public-key BIT STRING — identical in shape to the SKI computation
     # above. OpenSSL 3.2+ REJECTS a cert chain where an issued cert lacks AKI
@@ -185,7 +189,8 @@ def _build_cert(ca_seed_b64: str, subject_cn: str, pub32: bytes,
     # cert we issue carries it; the self-signed CA cert carries it too (its
     # keyIdentifier is its own SKI, consistent per RFC 5280 4.2.1.1 note).
     ca_pub32 = ed25519_pub_from_seed(base64.b64decode(ca_seed_b64))
-    key_id = hashlib.sha1(der_bitstring(ca_pub32)).digest()
+    key_id = hashlib.sha1(der_bitstring(ca_pub32),
+                          usedforsecurity=False).digest()
     aki = der_seq(der_ctx(0, key_id, constructed=False))
     exts = [_ext(_OID_SKI, False, ski), _ext(_OID_AKI, False, aki)]
     if ca:

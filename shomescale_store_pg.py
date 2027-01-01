@@ -109,7 +109,7 @@ INSERT INTO meta (id, policy_epoch, netmap_seq) VALUES (1, 0, 0)
 # the migration statement is precisely a reference to that dead name.
 _LEGACY_EPOCH_COL = "config" + "_epoch"
 SCHEMA_MIGRATE_RENAME = (
-    "DO $$\n"
+    "DO $$\n"  # noqa: S608 reason="static DDL; column name from _LEGACY_EPOCH_COL literal above, no user input"
     "BEGIN\n"
     "    IF EXISTS (SELECT 1 FROM information_schema.columns\n"
     "               WHERE table_name = 'meta'\n"
@@ -385,7 +385,7 @@ class PgStore:
         """
         own = cur is None
         if own:
-            cur = self._conn.cursor()
+            cur = self._connect().cursor()  # R11-Q5: fails closed, never None.cursor
         cur.execute(
             "UPDATE meta SET policy_epoch = policy_epoch + 1, "
             "netmap_seq = netmap_seq + 1 "
@@ -399,7 +399,7 @@ class PgStore:
         """Bump netmap_seq ONLY (roam / online transitions; S6b D9)."""
         own = cur is None
         if own:
-            cur = self._conn.cursor()
+            cur = self._connect().cursor()  # R11-Q5: fails closed, never None.cursor
         cur.execute(
             "UPDATE meta SET netmap_seq = netmap_seq + 1 "
             "WHERE id = 1 RETURNING netmap_seq")
@@ -455,7 +455,7 @@ class PgStore:
         if self._conn is not None:
             try:
                 self._conn.close()
-            except Exception:
+            except Exception:  # noqa: S110 reason="best-effort conn.close on reset; conn is dropped unconditionally"
                 pass
         self._conn = None
 
@@ -491,7 +491,7 @@ class PgStore:
         except self._drv.errors.OperationalError:
             self._reset_conn()
             self._conn = self._connect()
-            cur = self._conn.cursor()
+            cur = self._connect().cursor()  # R11-Q5: fails closed, never None.cursor
             cur.execute(sql, args or ())
         return cur
 
@@ -648,7 +648,7 @@ class PgStore:
             finally:
                 try:
                     cur.close()
-                except Exception:
+                except Exception:  # noqa: S110 reason="best-effort cursor close in finally; primary outcome already returned"
                     pass
 
     def _expired_from_cols(self, expires_at, disabled, flag, now=None):
@@ -1259,7 +1259,7 @@ class PgStore:
             cur = conn.cursor()
             try:
                 cur.execute(
-                    "SELECT pubkey, key_generation"
+                    "SELECT pubkey, key_generation"  # noqa: S608 reason="static column list (privkey added only for internal want_priv); value is parameter-bound"
                     + (", privkey" if want_priv else "")
                     + " FROM keys WHERE peer_uuid = %s", (str(peer_uuid),))
                 row = cur.fetchone()
@@ -1274,7 +1274,7 @@ class PgStore:
             finally:
                 try:
                     cur.close()
-                except Exception:
+                except Exception:  # noqa: S110 reason="best-effort cursor close in finally; primary outcome already returned"
                     pass
 
     def rotate(self, peer_uuid):
@@ -1676,7 +1676,7 @@ class PgStore:
             return []
         cur = conn.cursor()
         cur.execute(
-            "SELECT p.peer_uuid, p.name, p.pubkey, p.endpoint, "
+            "SELECT p.peer_uuid, p.name, p.pubkey, p.endpoint, "  # noqa: S608 reason="static SELECT list; _expiry_predicate interpolates only the literal table alias + a constant"
             " p.local_endpoint, l.internal_ip, k.pubkey, k.key_generation "
             "FROM peers p "
             "LEFT JOIN ip_leases l ON l.peer_uuid = p.peer_uuid "

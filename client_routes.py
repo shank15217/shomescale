@@ -553,7 +553,12 @@ def route_diff(wg_conf_text, interface=WG_INTERFACE, runner=None):
 #   host aliases for LAN probes)
 # =====================================================================
 
-FABRIC_DIR = "/tmp/s2b-fabric"
+# R11-Q7 (S108): was "/tmp/s2b-fabric" — a predictable directory under the
+# world-writable /tmp that a root-run netns rig writes wg configs into
+# (symlink-race class). /run is root-owned 0755, cleared on reboot;
+# SHOMESCALE_S2B_FABRIC_DIR overrides for sandboxed/repeated runs.
+FABRIC_DIR = os.environ.get("SHOMESCALE_S2B_FABRIC_DIR",
+                            "/run/shomescale-s2b-fabric")
 # AppArmor profile for /usr/bin/wg on this runner allows fopen only
 # under /etc/wireguard/** (verified 2026-12-22) — private-key files
 # for the rig live there, keyed by namespace name.
@@ -575,7 +580,8 @@ def _veth_names(name):
     m_if, r_if = "s2bm-%s" % name, "s2br-%s" % name
     if len(m_if) <= 15 and len(r_if) <= 15:
         return m_if, r_if
-    digest = hashlib.sha1(("qahveth:" + name).encode()).hexdigest()[:6]
+    digest = hashlib.sha1(("qahveth:" + name).encode(),
+                          usedforsecurity=False).hexdigest()[:6]
     return "s2bmv-%s" % digest, "s2brv-%s" % digest
 
 
@@ -852,7 +858,8 @@ def _parse_wg_conf(conf_text):
     (iface, peers): iface = {addresses: [str], private_key,
     listen_port}; peers = [{public_key?, allowed_ips?, endpoint?,
     persistent_keepalive?}]."""
-    iface = {"addresses": [], "private_key": None, "listen_port": None}
+    iface: "dict" = {"addresses": [], "private_key": None,
+                  "listen_port": None}  # R11-Q5 mixed-value literal
     peers = []
     section = None
     for line in str(conf_text or "").splitlines():
@@ -1064,6 +1071,8 @@ class FailoverRig:
         self.fabric.ensure_wg(self.client_ns, conf)
 
     def _client_routes_apply(self):
+        if self.route_mgr is None:  # R11-Q5: not wired on this rig shape
+            return
         peers = self.store.get_peers(source_name=self.client_ns) or []
         self.route_mgr.tick(peers, {"subnet_routing": True},
                             me=self.client_ns)

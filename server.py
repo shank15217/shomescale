@@ -250,7 +250,7 @@ CONFIG = "config"
 READ = "read"
 TELEMETRY = "telemetry"
 
-ROUTE_TABLE = {
+ROUTE_TABLE: "dict[str, dict]" = {  # R11-Q5: heterogeneous literal inferred as object values
     # bootstrap (enrollment token gate; the new device has no identity yet)
     "register": {"class": CONFIG, "audit": "device_enrolled",
                  "actor": "bootstrap"},
@@ -1165,7 +1165,7 @@ def handle_client(conn, addr, api_or_store, admins=None, limiter=None,
                 # files and drives a client-side rotate to re-auth.
                 resp["key_expired"] = True
             send_json(conn, resp)
-        except Exception:
+        except Exception:  # noqa: S110 reason="best-effort reply to a peer that may already be gone"
             pass
     except PoolExhaustedError as e:
         # Explicit pool-exhaustion contract (T10), not a generic error.
@@ -1173,7 +1173,7 @@ def handle_client(conn, addr, api_or_store, admins=None, limiter=None,
         try:
             send_json(conn, {"status": "error", "code": 409,
                              "reason": "pool_exhausted", "msg": str(e)})
-        except Exception:
+        except Exception:  # noqa: S110 reason="best-effort 409 reply; original PoolExhaustedError already logged"
             pass
     except StoreUnavailable as e:
         logger.error("Store unavailable handling %s from %s: %s",
@@ -1182,13 +1182,13 @@ def handle_client(conn, addr, api_or_store, admins=None, limiter=None,
         try:
             send_json(conn, {"status": "error", "code": 503,
                              "msg": "store_unavailable"})
-        except Exception:
+        except Exception:  # noqa: S110 reason="best-effort 503 reply; original StoreUnavailable already logged"
             pass
     except KeyError as e:
         logger.warning("Missing key in request from %s: %s", addr, e)
         try:
             send_json(conn, {"status": "error", "msg": f"Missing field: {e}"})
-        except Exception:
+        except Exception:  # noqa: S110 reason="best-effort 400 reply; original KeyError already logged"
             pass
     except Exception:
         logger.exception("Error handling client %s", addr)
@@ -1196,8 +1196,10 @@ def handle_client(conn, addr, api_or_store, admins=None, limiter=None,
             # Error contract §5.3: do not leak internal exception text.
             send_json(conn, {"status": "error", "code": 500,
                              "msg": "internal_error"})
-        except Exception:
-            pass
+        except Exception:  # noqa: S110 reason="best-effort 500; original failure logged via logger.exception above"
+            # R11-Q6: annotate the lost error response (R11 audit: silent
+            # 500-send failure is invisible to operators chasing hangs).
+            logger.debug("could not send 500 response to %s", addr)
     finally:
         conn.close()
 
@@ -1541,6 +1543,8 @@ def _decorate_relayb_vnis(peers, ident):
     that is relay-B capable, from the pair-allocation table. Silent
     no-op when the requesting node itself never announced capability
     (no shim => the field would only confuse client_relayb)."""
+    if _RELAYB_CP is None:  # R11-Q5: control plane not initialised
+        return                # -> same silent no-op as no capability
     my = _node_pub_hex(ident)
     if my is None or not _RELAYB_CP.is_capable(my):
         return
@@ -3571,7 +3575,7 @@ def main():
             action = {"create": "api_token_create",
                       "list": "api_token_list",
                       "revoke": "api_token_revoke"}[cmd]
-            req = {"action": action}
+            req: "dict" = {"action": action}  # R11-Q5 mixed CLI payload
             if cmd == "create":
                 req.update(name=args.name, scopes=scopes, days=args.days)
             elif cmd == "revoke":

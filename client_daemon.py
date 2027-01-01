@@ -851,7 +851,10 @@ def _run_daemon(config, config_file, server_host=None, server_port=None):
                          zone_server=(servers_from_config(config) or
                                       [{"host": None}])[0]["host"])
 
-    def _server():
+    def _server() -> "tuple[str, int]":
+        # R11-Q5: the fixed 2-tuple annotation lets mypy verify the
+        # `fetch_my_keys(*_server(), node_id, ...)` unpacks below
+        # (untyped inference here read as variable-arity → call-arg).
         s = failover.active_server
         return s["host"], int(s.get("port", shared.DEFAULT_PORT))
 
@@ -871,7 +874,7 @@ def _run_daemon(config, config_file, server_host=None, server_port=None):
     # (QA-L DNS-14). resync re-asserts the resolver after network
     # changes (DHCP renew) via the active adapter.
     payload_proven = {"ok": False}
-    dns_gate = {"applied": None, "resync_at": 0.0}
+    dns_gate: "dict" = {"applied": None, "resync_at": 0.0}  # R11-Q5 heterogeneous gate state
 
     def _dns_apply_once():
         if dns_gate["applied"] is not None:
@@ -921,7 +924,8 @@ def _run_daemon(config, config_file, server_host=None, server_port=None):
     # declined accept_dns (the UI is where the flip happens). They still
     # ride the P3 connectivity gate — a daemon against an unreachable
     # control plane mutates NOTHING on the host.
-    stub_gate = {"placed": None, "ui": None, "ui_retry_at": 0.0}
+    # R11-Q5: values mix None/float/handle/dict — plain dict on purpose
+    stub_gate: "dict" = {"placed": None, "ui": None, "ui_retry_at": 0.0}
 
     def _stub_state():
         """State document for the settings UI (never raises)."""
@@ -1444,7 +1448,7 @@ def _run_daemon(config, config_file, server_host=None, server_port=None):
     # R7-T7 attribution context: which control request was in flight when
     # a loop-level exception fired, so the connection-failure handler can
     # charge peer_fetch_failures vs control_request_failures precisely.
-    in_flight = [None]
+    in_flight: "list" = [None]  # R11-Q5: holds None or the in-flight action name
 
     while not _stop_requested:
         active_host, active_port = _server()

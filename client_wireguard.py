@@ -221,12 +221,12 @@ def _iface_addresses():
                     s.fileno(), _SIOCGIFADDR,
                     struct.pack("256s", name[:15].encode()))[20:24]
                 addrs[name] = socket.inet_ntoa(raw)
-            except Exception:
+            except Exception:  # noqa: S112 reason="skip interfaces that are down / have no IPv4"
                 continue   # down / no IPv4 / fake fileno
     finally:
         try:
             s.close()
-        except Exception:
+        except Exception:  # noqa: S110 reason="best-effort socket close during interface enumeration"
             pass
     return addrs
 

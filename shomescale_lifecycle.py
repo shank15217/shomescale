@@ -610,15 +610,33 @@ def _post_swap_hook() -> None:
 
 
 def _safe_extract(tf: tarfile.TarFile, dest: str) -> None:
+    """Unpack an operator-supplied update artifact into dest, fail-closed.
+
+    Refuses (R11-Q7 hardening):
+      * path traversal (``..``/absolute member names);
+      * any member that is not a plain file or directory — symlinks and
+        hardlinks can point outside dest (or at /etc/shadow), device and
+        fifo members can hang or shadow host paths.
+    On CPython >=3.12 (and 3.11.4/3.10.12/3.9.17 security backports) the
+    built-in ``filter="data"`` additionally drops uid/gid and setuid bits;
+    on older interpreters the pre-validation above is the guarantee.
+    """
+    members = []
     for m in tf.getmembers():
         name = os.path.normpath(m.name)
         if name.startswith("..") or os.path.isabs(name):
             raise SystemExit(
                 f"update: refusing path traversal in artifact: {m.name}")
+        if not (m.isfile() or m.isdir()):
+            raise SystemExit(
+                "update: refusing non-regular member in artifact: "
+                f"{m.name} (type {m.type!r})")
+        members.append(m)
     try:
-        tf.extractall(dest, filter="data")  # py3.12+
-    except TypeError:  # py<3.12: no filter kwarg; members pre-validated above
-        tf.extractall(dest)
+        tf.extractall(dest, members=members,  # noqa: S202 reason="members pre-validated above (traversal + non-regular refusal) and screened again by filter='data'"
+                      filter="data")  # py3.12+/security backports
+    except TypeError:  # py<3.9.17/3.11.4: no filter kwarg; pre-validated
+        tf.extractall(dest, members=members)  # noqa: S202 reason="members pre-validated above: no traversal, no symlinks/hardlinks/devices/fifos"
 
 
 def _verify_artifact(artifact: str, ver: str) -> str | None:
