@@ -340,6 +340,133 @@ def _telemetry_num(value, *, min_val: int = 0,
     return value
 
 
+# ---------------------------------------------------------------------------
+# R10-DIAG: report_path metadata sanitizer (t_c204551a)
+# ---------------------------------------------------------------------------
+#
+# report_path / path diagnostics are METADATA ONLY: rung names, sub
+# labels, timings, reasons. The sanitizer enforces that bound on BOTH
+# ends — the daemon sanitizes before sending, the coordinator re-
+# sanitizes before storing (the client is untrusted input, same rule as
+# record_netcheck). Anything outside the whitelist (payload-ish blobs,
+# DNS names, key material, nested state) is DROPPED, never truncated
+# into the store. Strings follow the netcheck rule: single line, bounded.
+
+PATH_REPORT_PEERS_MAX = 64        # peers per report_path message
+PATH_REPORT_TRANSITIONS_MAX = 8   # transition entries kept per peer
+PATH_REPORT_LADDER_MAX = 10       # ladder rung names per peer
+PATH_REPORT_NAME_MAX = 64         # peer name
+PATH_REPORT_STR_MAX = 120         # rung/label/reason/endpoint tokens
+
+#: Per-peer scalar fields a report may carry (everything else dropped).
+PATH_REPORT_SCALARS = (
+    "state", "aim", "sub_label", "blocked_reason", "relayed", "fails",
+    "cooldown", "handshake_age_s", "rx_bytes", "tx_bytes",
+    "transfer_age_s", "evidence_age_s", "reason")
+
+#: evidence sub-whitelist (kernel-observed scalars + endpoint only).
+PATH_REPORT_EVIDENCE_KEYS = (
+    "tier", "sub_label", "last_handshake_age", "rx_bytes", "tx_bytes",
+    "consecutive_failures", "assumed", "endpoint")
+
+
+def _path_report_scalar(value):
+    """Metadata scalar: bool / bounded non-negative number / bounded
+    single-line string / None. Anything else -> MISSING sentinel via
+    the caller's key-presence check."""
+    if value is None or isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return telemetry_sanitize_str(value, PATH_REPORT_STR_MAX)
+    return _telemetry_num(value)
+
+
+def _path_report_transition(t):
+    """Compact {kind, from, to, ts} from a transition entry, or None."""
+    if not isinstance(t, dict):
+        return None
+    out = {}
+    for key in ("kind", "from", "to"):
+        value = telemetry_sanitize_str(t.get(key), PATH_REPORT_STR_MAX)
+        if value is None:
+            return None
+        out[key] = value
+    ts = _telemetry_num(t.get("ts"))
+    if ts is not None:
+        out["ts"] = ts
+    return out
+
+
+def sanitize_path_report(paths):
+    """Whitelist + bound a {peer: snapshot} path report to metadata only.
+
+    Guarantees (acceptance-bound for R10 privacy): the result contains
+    ONLY rung names/sub-labels, bounded non-negative numbers, booleans,
+    single-line bounded strings, the ladder list, compact transitions
+    ({kind, from, to, ts}) and the evidence whitelist above. No payloads,
+    no DNS, no secrets — keys outside the whitelist (private_key, psk,
+    token, spray internals, netcheck blobs, nested dicts) are dropped.
+    Untrusted on both ends: safe to call on client-claimed input.
+    """
+    if not isinstance(paths, dict):
+        return {}
+    out = {}
+    for raw_name in sorted(paths, key=str)[:PATH_REPORT_PEERS_MAX]:
+        name = telemetry_sanitize_str(raw_name, PATH_REPORT_NAME_MAX)
+        snap = paths[raw_name]
+        if name is None or not isinstance(snap, dict):
+            continue
+        entry = {}
+        for key in PATH_REPORT_SCALARS:
+            if key in snap:
+                value = _path_report_scalar(snap[key])
+                if value is not None:
+                    entry[key] = value
+                elif snap[key] is None:
+                    entry[key] = None
+        ladder = snap.get("ladder")
+        if isinstance(ladder, list):
+            rungs = []
+            for rung in ladder[:PATH_REPORT_LADDER_MAX]:
+                clean = telemetry_sanitize_str(rung, PATH_REPORT_STR_MAX)
+                if clean is not None:
+                    rungs.append(clean)
+            entry["ladder"] = rungs
+        transitions = snap.get("transitions")
+        if isinstance(transitions, list):
+            entry["transitions"] = [t for t in
+                                    (_path_report_transition(x)
+                                     for x in transitions
+                                     [:PATH_REPORT_TRANSITIONS_MAX])
+                                    if t]
+        lt = _path_report_transition(snap.get("last_transition"))
+        if lt is not None:
+            entry["last_transition"] = lt
+        evidence = snap.get("evidence")
+        if isinstance(evidence, dict):
+            ev = {}
+            for key in PATH_REPORT_EVIDENCE_KEYS:
+                if key in evidence:
+                    value = _path_report_scalar(evidence[key])
+                    if value is not None:
+                        ev[key] = value
+                    elif evidence[key] is None:
+                        ev[key] = None
+            if ev:
+                entry["evidence"] = ev
+        out[name] = entry
+    return out
+
+
+def sanitize_path_transitions(changed):
+    """Bound a report_path ``changed`` list to compact transitions."""
+    if not isinstance(changed, list):
+        return []
+    return [t for t in (_path_report_transition(x) for x in
+                        changed[:PATH_REPORT_TRANSITIONS_MAX * 4])
+            if t]
+
+
 def telemetry_sanitize(raw):
     """Whitelist-sanitize a hello `telemetry` object to a bounded v1 dict.
 

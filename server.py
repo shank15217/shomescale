@@ -1705,7 +1705,11 @@ def _dispatch_peer(action, req, ident, addr, store, audit=None):
         if not hasattr(store, "record_path"):
             return {"status": "ok", "msg": "path telemetry not stored "
                     "by this backend"}
-        if store.record_path(uid, req.get("paths") or {}):
+        # R10-DIAG: the client is UNTRUSTED input (same rule as
+        # record_netcheck): re-sanitize the report to bounded metadata
+        # before it can touch the store, whatever the client sent.
+        if store.record_path(uid, shared.sanitize_path_report(
+                req.get("paths") or {})):
             return {"status": "ok"}
         return {"status": "error", "msg": "Unknown node"}
     if action == "relayb_challenge":

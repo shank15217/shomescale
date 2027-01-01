@@ -397,6 +397,53 @@ def cmd_stop(paths):
         os.remove(paths["pid"])
 
 
+def _paths_status(config_file):
+    """R10-DIAG: per-peer ladder summary for ``status`` (read-only).
+
+    Reads the daemon-written ``path_state.json`` — no daemon round-trip,
+    so it answers "why is this pair local/public/relayed/blocked?" even
+    during a control-plane outage. None when the ladder has never run.
+    Values are already bounded metadata on disk (daemon-sanitized);
+    nothing here re-emits secrets, only rung facts + reasons.
+    """
+    path = os.path.join(os.path.dirname(config_file) or ".",
+                        "path_state.json")
+    try:
+        with open(path) as f:
+            payload = json.load(f)
+    except (OSError, ValueError):
+        return None
+    peers = {}
+    counts = {}
+    for name, p in sorted((payload.get("peers") or {}).items()):
+        ev = p.get("evidence") or {}
+        entry = {
+            "state": p.get("state"),
+            "sub_label": p.get("sub_label"),
+            "aim": p.get("aim"),
+            "endpoint": p.get("aim_endpoint"),
+            "ladder": p.get("ladder"),
+            "blocked_reason": p.get("blocked_reason"),
+            "handshake_age_s": p.get("handshake_age_s",
+                                     ev.get("last_handshake_age")),
+            "rx_bytes": p.get("rx_bytes", ev.get("rx_bytes")),
+            "tx_bytes": p.get("tx_bytes", ev.get("tx_bytes")),
+            "transfer_age_s": p.get("transfer_age_s"),
+            "reason": p.get("reason"),
+            "kick": p.get("kick"),
+            "last_transition": p.get("last_transition"),
+            "transitions": (p.get("transitions") or [])[-5:],
+        }
+        peers[name] = entry
+        rung = p.get("state") or "UNKNOWN"
+        counts[rung] = counts.get(rung, 0) + 1
+    return {"updated": payload.get("updated"),
+            "thresholds": payload.get("thresholds"),
+            "counts": counts, "peers": peers,
+            "note": "RELAY_TLS reserved-empty: no TLS relay tier in "
+                    "this release"}
+
+
 def cmd_status(server_host, server_port, paths, as_json=False):
     from client_wireguard import is_up
     from client_daemon import daemonize_check_stale, load_config as load_conf
@@ -430,6 +477,7 @@ def cmd_status(server_host, server_port, paths, as_json=False):
                                     "since": None, "ids": {},
                                     "fields": {"observed_by": "cli"}})
                 seen.add(code)
+        paths_status = _paths_status(paths["config"])
         print(json.dumps({
             "daemon_running": running,
             "interface_up": iface_up,
@@ -437,6 +485,7 @@ def cmd_status(server_host, server_port, paths, as_json=False):
             "internal_ip": config["internal_ip"] if config else None,
             "listen_port": config["listen_port"] if config else None,
             "health": health_msgs,
+            "paths": paths_status,
             "metrics_file": paths["metrics"]
                             if os.path.exists(paths["metrics"]) else None,
         }, indent=2))
@@ -450,6 +499,17 @@ def cmd_status(server_host, server_port, paths, as_json=False):
         print(f"Listen Port: {config['listen_port']}")
     else:
         print("Not registered.")
+    # R10-DIAG: one-line ladder posture; `diag` renders the full why.
+    ps = _paths_status(paths["config"])
+    if ps and ps["peers"]:
+        print("Paths: %s (shomescale diag for the per-peer why)"
+              % (", ".join("%s=%d" % kv
+                           for kv in sorted(ps["counts"].items()))))
+    elif ps:
+        print("Paths: ladder on, no peers yet")
+    else:
+        print("Paths: no ladder state (daemon not started, or "
+              "nat_traversal off)")
     # R2.6: peers this node's lock enforcement dropped, with the exact
     # approval command (card §2: status shows the exact lock sign command).
     import shomescale_lock as lockmod
