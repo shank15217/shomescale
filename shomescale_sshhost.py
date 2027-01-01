@@ -55,6 +55,8 @@ import tempfile
 import threading
 from typing import Any, Callable, Dict, List, Optional
 
+import shared
+
 logger = logging.getLogger("shomescale.sshhost")
 
 SSHD_DROPIN_NAME = "60-shomescale-ssh.conf"
@@ -378,8 +380,9 @@ def validate_sshd(config: Optional[str] = None) -> None:
                            "yourself out)")
     if config:
         cmd += ["-f", config]
-    proc = subprocess.run(cmd, stdin=subprocess.DEVNULL,
-                          capture_output=True, text=True)
+    proc = shared.run_tool(cmd, timeout=shared.TOOL_TIMEOUT_DEFAULT,
+                           stdin=subprocess.DEVNULL,
+                           capture_output=True, text=True)
     if proc.returncode != 0:
         raise SshHostError("sshd -t failed: %s"
                            % (proc.stderr.strip() or proc.stdout.strip()))
@@ -390,8 +393,9 @@ def sshd_master_pid(root: str = "/") -> Optional[int]:
     process lists by name — the reload target must be unambiguous."""
     if shutil.which("systemctl"):
         for unit in ("sshd", "ssh"):
-            proc = subprocess.run(
+            proc = shared.run_tool(
                 ["systemctl", "show", unit, "-p", "MainPID", "--value"],
+                timeout=shared.TOOL_TIMEOUT_QUICK,
                 stdin=subprocess.DEVNULL, capture_output=True, text=True)
             if proc.returncode == 0:
                 try:
@@ -419,9 +423,10 @@ def reload_sshd(root: str = "/") -> str:
     if no reload path exists, raise with the manual instruction."""
     if shutil.which("systemctl"):
         for unit in ("sshd", "ssh"):
-            proc = subprocess.run(["systemctl", "reload", unit],
-                                  stdin=subprocess.DEVNULL,
-                                  capture_output=True, text=True)
+            proc = shared.run_tool(["systemctl", "reload", unit],
+                                   timeout=shared.TOOL_TIMEOUT_DEFAULT,
+                                   stdin=subprocess.DEVNULL,
+                                   capture_output=True, text=True)
             if proc.returncode == 0:
                 return "systemctl:%s" % unit
     pid = sshd_master_pid(root)

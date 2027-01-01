@@ -488,9 +488,10 @@ class SshCaAuthority:
         for path in (self.active_key, self.standby_key):
             if os.path.exists(path):
                 continue
-            proc = subprocess.run(
+            proc = shared.run_tool(
                 ["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", path,
                  "-C", "shomescale-ssh-ca@%s" % self.tailnet],
+                timeout=shared.TOOL_TIMEOUT_DEFAULT,
                 stdin=subprocess.DEVNULL, capture_output=True, text=True)
             if proc.returncode != 0:
                 raise SshCaError("ssh-keygen keygen failed: %s"
@@ -607,7 +608,7 @@ class SshCaAuthority:
             with open(pub_path, "w") as f:
                 f.write(pub + "\n")
             os.chmod(pub_path, 0o600)
-            proc = subprocess.run(
+            proc = shared.run_tool(
                 ["ssh-keygen", "-q", "-s", self.active_key,
                  "-I", key_id, "-n", principal,
                  "-V", v_window, "-z", str(serial),
@@ -616,6 +617,7 @@ class SshCaAuthority:
                  "-O", "no-x11-forwarding", "-O", "no-user-rc",
                  "-O", "source-address=" + SSH_MESH_CIDR,
                  pub_path],
+                timeout=shared.TOOL_TIMEOUT_DEFAULT,
                 stdin=subprocess.DEVNULL, capture_output=True, text=True)
             if proc.returncode != 0:
                 raise SshCaError("ssh-keygen signing failed: %s"

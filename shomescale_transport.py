@@ -31,6 +31,8 @@ import ssl
 import subprocess
 from typing import List, Optional, Tuple
 
+import shared
+
 logger = logging.getLogger("shomescale-transport")
 
 # Protocol negotiation. Mismatch (or absence) is rejected on both sides.
@@ -148,7 +150,8 @@ def generate_self_signed(cert_path: str, key_path: str,
     # in case files already existed).
     old_umask = os.umask(0o077)
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True)
+        proc = shared.run_tool(cmd, timeout=shared.TOOL_TIMEOUT_CERT,
+                               capture_output=True, text=True)
     finally:
         os.umask(old_umask)
     if proc.returncode != 0:

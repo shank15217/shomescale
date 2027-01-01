@@ -610,11 +610,14 @@ def _stop_own_dnsmasq(timeout=5):
 
 def _start_dnsmasq():
     """Start dnsmasq with our explicit config and PID file."""
-    subprocess.check_call([
+    # dnsmasq daemonizes and the launcher exits promptly; the budget is
+    # for a wedged fork (locked /dev/shm, stalled resolv.conf), not for
+    # normal startup (R11-Q1).
+    shared.run_tool([
         "dnsmasq",
         "-C", DNSMASQ_CONF,
         "-x", DNSMASQ_PID,
-    ])
+    ], timeout=shared.TOOL_TIMEOUT_QUICK, check=True)
     logger.info("dnsmasq started with config %s", DNSMASQ_CONF)
 
 
@@ -629,11 +632,14 @@ def ensure_dnsmasq():
     never install software or exit the daemon behind the operator's back.
     """
     try:
-        subprocess.check_call(
+        shared.run_tool(
             ["dnsmasq", "--version"],
+            timeout=shared.TOOL_TIMEOUT_QUICK,
+            check=True,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
         return True
-    except (subprocess.CalledProcessError, FileNotFoundError):
+    except (subprocess.CalledProcessError, FileNotFoundError,
+            shared.ToolTimeout):
         return False
