@@ -571,14 +571,18 @@ class TestDnsOwnershipSafety:
 def wg_sandbox(tmp_path, monkeypatch):
     calls = []
 
+    # R11-Q1 seam: client_wireguard.update() now shells out through the
+    # bounded shared.run_tool path behind _tool(); intercept one layer
+    # above the real spawn instead of subprocess.check_call. The tested
+    # contract (absolute conf, unique+cleaned tempfile) is unchanged.
     def make_check_call(fail_cmds=()):
-        def check_call(argv, *a, **kw):
+        def tool(argv, *a, **kw):
             argv = [str(x) for x in argv]
             calls.append(argv)
             if any(all(f in argv for f in need) for need in fail_cmds):
                 raise subprocess.CalledProcessError(1, argv)
-            return 0
-        return check_call
+            return subprocess.CompletedProcess(argv, 0, b"", b"")
+        return tool
 
     return tmp_path, calls, make_check_call
 
@@ -590,13 +594,13 @@ class TestWireGuardTempfile:
         conf.parent.mkdir()
         seen_tmp = []
 
-        def check_call(argv, *a, **kw):
+        def tool(argv, *a, **kw):
             argv = [str(x) for x in argv]
             calls.append(argv)
             if argv[:2] == ["wg", "syncconf"]:
                 seen_tmp.append(argv[-1])
-            return 0
-        monkeypatch.setattr(client_wireguard.subprocess, "check_call", check_call)
+            return subprocess.CompletedProcess(argv, 0, b"", b"")
+        monkeypatch.setattr(client_wireguard, "_tool", tool)
 
         client_wireguard.update("FULL", "SYNC", wg_conf_file=str(conf))
         assert len(seen_tmp) == 1
@@ -612,7 +616,7 @@ class TestWireGuardTempfile:
         conf = tmp_path / "wg0.conf"
         # wg show fails -> wg-quick up path
         monkeypatch.setattr(
-            client_wireguard.subprocess, "check_call",
+            client_wireguard, "_tool",
             make_cc(fail_cmds=((("wg", "show")),)),
         )
         client_wireguard.update("FULL", "SYNC", wg_conf_file=str(conf))
@@ -626,13 +630,13 @@ class TestWireGuardTempfile:
         conf = tmp_path / "wg0.conf"
         # wg show succeeds, but syncconf AND the wg-quick fallback both
         # fail hard -> the exception escapes update()...
-        def check_call(argv, *a, **kw):
+        def tool(argv, *a, **kw):
             argv = [str(x) for x in argv]
             calls.append(argv)
             if argv[:2] == ["wg", "syncconf"] or argv[:2] == ["wg-quick", "up"]:
                 raise subprocess.CalledProcessError(1, argv)
-            return 0
-        monkeypatch.setattr(client_wireguard.subprocess, "check_call", check_call)
+            return subprocess.CompletedProcess(argv, 0, b"", b"")
+        monkeypatch.setattr(client_wireguard, "_tool", tool)
         with pytest.raises(subprocess.CalledProcessError):
             client_wireguard.update("FULL", "SYNC", wg_conf_file=str(conf))
         assert list(tmp_path.glob("shomescale-wg-sync-*")) == []
@@ -642,7 +646,7 @@ class TestWireGuardTempfile:
         cwd = tmp_path / "cwd"
         cwd.mkdir()
         monkeypatch.chdir(cwd)
-        monkeypatch.setattr(client_wireguard.subprocess, "check_call", make_cc())
+        monkeypatch.setattr(client_wireguard, "_tool", make_cc())
         # relative wg_conf_file resolves into the (patched) cwd
         client_wireguard.update("FULL", "SYNC", wg_conf_file="wg0.conf")
         assert not (cwd / "wg_temp.conf").exists()
@@ -655,13 +659,14 @@ class TestWireGuardTempfile:
         tmp_seen = set()
         lock = threading.Lock()
 
-        def check_call(argv, *a, **kw):
+        def tool(argv, *a, **kw):
             argv = [str(x) for x in argv]
             with lock:
                 calls.append(argv)
                 if argv[:2] == ["wg", "syncconf"]:
                     tmp_seen.add(argv[-1])
-        monkeypatch.setattr(client_wireguard.subprocess, "check_call", check_call)
+            return subprocess.CompletedProcess(argv, 0, b"", b"")
+        monkeypatch.setattr(client_wireguard, "_tool", tool)
 
         threads = [
             threading.Thread(

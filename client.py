@@ -597,7 +597,6 @@ def cmd_flows(args, paths):
 
 def cmd_diag(paths):
     """Read-only dataplane snapshot (§7.5): features, route diff, sysctl, wg."""
-    import subprocess
     from client_features import load_features, effective_feature_set
     from client_routes import route_diff
 
@@ -896,7 +895,6 @@ def cmd_ssh(args, paths):
     key — so the cert can never be offered to another host by agent or
     auto-pickup. Any args after `--` are passed through to ssh."""
     import getpass
-    import subprocess
     import time
     from shomescale_auth import authed_request
     import shomescale_identity as ident

@@ -28,7 +28,6 @@ import os
 import shutil
 import socket
 import ssl
-import subprocess
 from typing import List, Optional, Tuple
 
 import shared

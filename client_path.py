@@ -558,7 +558,17 @@ class PathManager:
 
     # ------------------------------------------------------------------ inputs
     def _wg(self, *args):
-        rc, out = self.runner(["wg", "show", self.iface] + list(args))
+        try:
+            rc, out = self.runner(["wg", "show", self.iface] + list(args))
+        except shared.ToolTimeout as e:
+            # Defense in depth (R11-Q1): the shipped default_runner returns
+            # the bounded (124, msg) contract, but an injected runner that
+            # RAISES on expiry must still not kill the probe loop — a dead
+            # probe thread is the "ladder silently stops" failure the
+            # timeout policy exists to eliminate. Failed probe == empty
+            # evidence; the demotion path handles it like any dead tick.
+            logger.warning("ladder probe tool timeout: %s", e)
+            return ""
         return out if rc == 0 else ""
 
     def peer_contexts(self, peers, local_subnet=None, my_nat=None,

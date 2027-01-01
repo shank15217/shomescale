@@ -4,9 +4,11 @@ Used by both server and client modules.
 """
 
 import ipaddress as _ipaddress
+import logging as _logging
 import math
 import os
 import re as _re
+import subprocess as _subprocess
 
 # ---------------------------------------------------------------------------
 # Release identity (P9: shomescale --version, update downgrade guard)
@@ -370,8 +372,6 @@ def telemetry_sanitize(raw):
 # tests/test_subprocess_timeout_policy.py enforces the rule with an AST
 # walk (allowlist = documented long-lived helpers with explicit teardown).
 # ---------------------------------------------------------------------------
-import logging as _logging
-import subprocess as _subprocess
 
 #: Queries (`--version`, `show`, state reads). A healthy one returns <1 s.
 TOOL_TIMEOUT_QUICK = 5.0
