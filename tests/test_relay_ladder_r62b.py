@@ -238,9 +238,12 @@ def bpair(tmp_path):
 
 class TestLadderV3Exports:
     def test_order_is_the_card_order(self):
+        # R10 (t_622988db): PUBLIC_DIRECT split out of the RELAY_TLS slot
+        # (decision t_3c1ed27c D1); RELAY_TLS stays in the order as the
+        # reserved Option-C rung (never materialises until t_78be214a).
         assert cp.PATH_ORDER == ("LAN_DIRECT", "OBSERVED_DIRECT",
-                                 "PEER_RELAY", "RELAY_UDP", "RELAY_TLS",
-                                 "BLOCKED")
+                                 "PUBLIC_DIRECT", "PEER_RELAY", "RELAY_UDP",
+                                 "RELAY_TLS", "BLOCKED")
 
     def test_v2_names_are_aliases_carrying_new_values(self):
         assert cp.DIRECT_LAN == cp.LAN_DIRECT == "LAN_DIRECT"
@@ -555,7 +558,10 @@ class TestBridgeCandidateWiring:
             by_name = {c["name"]: c for c in ctxs}
             assert by_name["b"][cp.RELAY_UDP] == inj
             assert by_name["c"][cp.RELAY_UDP] is None
-            assert by_name["b"][cp.RELAY_TLS] == C_EP
+            # R10 D1: the directory endpoint is the PUBLIC_DIRECT rung;
+            # the RELAY_TLS slot stays empty (reserved Option-C).
+            assert by_name["b"][cp.PUBLIC_DIRECT] == C_EP
+            assert by_name["b"][cp.RELAY_TLS] is None
         finally:
             bridge.close()
 
