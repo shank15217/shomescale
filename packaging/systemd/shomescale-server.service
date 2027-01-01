@@ -1,0 +1,20 @@
+[Unit]
+Description=shomescale coordinator (directory service)
+Documentation=man:shomescale-server(1)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=-/etc/default/shomescale-server
+StateDirectory=shomescale
+WorkingDirectory=/var/lib/shomescale
+ExecStart=/usr/bin/shomescale-server start $SHOMESCALE_SERVER_ARGS
+Restart=on-failure
+RestartSec=2
+# peers.json / TLS identity / auth keys live in /var/lib/shomescale
+# (WorkingDirectory) and survive package upgrades.
+KillMode=control-group
+
+[Install]
+WantedBy=multi-user.target

@@ -87,7 +87,26 @@ def load_config(config_file):
     if recovered:
         logger.warning("config %s missing/corrupt; recovered from %s",
                        config_file, recovered)
+    # v2 identity (R2.2): the WireGuard private key lives ONLY in state/node.key,
+    # never in state.json. Attach it to the in-memory config for the WG config
+    # renderer/paths that expect config["privkey"]; persistence strips it again.
+    if obj and obj.get("key_schema") == 2 and not obj.get("privkey"):
+        import shomescale_identity as ident
+        state_dir = os.path.dirname(os.path.abspath(config_file)) or "."
+        node_file = os.path.join(state_dir, ident.NODE_KEY_FILE)
+        if os.path.exists(node_file):
+            node_priv, _node_pub = ident.load_or_create_node_key(state_dir)
+            obj["privkey"] = node_priv
     return obj
+
+
+def _persistable(config):
+    """Return a copy safe to write to state.json (never a v2 private key)."""
+    if config.get("key_schema") == 2 and config.get("privkey"):
+        obvious = dict(config)
+        obvious.pop("privkey", None)
+        return obvious
+    return config
 
 # R2.1 TLS transport options for the daemon: populated from config.json by
 # run() at daemon start; every send_request inherits them. An EMPTY dict
@@ -178,7 +197,7 @@ def _save_config(config_file, config):
     # (tmp+fsync+os.replace, rotating .bak{1..5}); mode 0600 matches the
     # old explicit chmod. The live path is never opened for direct write.
     import shomescale_state
-    shomescale_state.write_json_atomic(config_file, config)
+    shomescale_state.write_json_atomic(config_file, _persistable(config))
 
 
 def v2_key_sync(server_host, server_port, config, config_file, peer_auth,
@@ -248,7 +267,7 @@ def v2_key_sync(server_host, server_port, config, config_file, peer_auth,
     if resp.get("device_id"):
         config["device_id"] = resp["device_id"]
     if config.get("privkey"):
-        config["privkey"] = ""  # drop the local copy of the old escrowed key
+        config["privkey"] = new_priv  # in-memory only; persistence strips v2 keys
     _save_config(config_file, config)
     peer_auth["privkey"] = new_priv
     logger.info("Node key rotated client-side (gen %s, device %s)",
@@ -335,7 +354,7 @@ def _persist_config(config, config_file):
     # G7 / QA-L DEP-01: single crash-proof writer (tmp+fsync+os.replace,
     # rotating .bak{1..5}). The live path is never opened for direct write.
     import shomescale_state
-    shomescale_state.write_json_atomic(config_file, config)
+    shomescale_state.write_json_atomic(config_file, _persistable(config))
 
 
 # --- R7-T6: bounded periodic self-reports (visibility, not event hunting) --

@@ -1,5 +1,5 @@
 Name:           shomescale
-Version:        0.1.0
+Version:        1.0.0
 Release:        1%{?dist}
 Summary:        shomescale mesh VPN client daemon
 License:        MIT
@@ -21,6 +21,7 @@ bash %{_sourcedir}/install-tree.sh %{buildroot}
 if [ $1 -eq 0 ] && [ -x /usr/bin/shomescale ]; then
     /usr/bin/shomescale uninstall-dns || true
     systemctl --no-reload stop shomescaled.service || true
+    systemctl --no-reload stop shomescale-server.service || true
     systemctl --no-reload stop shomescale-online.service || true
 fi
 
@@ -32,6 +33,8 @@ systemctl daemon-reload || true
 %postun
 if [ $1 -eq 0 ]; then
     rm -f /etc/ssh/sshd_config.d/shomescale.conf
+    rm -f /etc/default/shomescaled
+    rm -f /etc/default/shomescale-server
     systemctl daemon-reload || true
 fi
 
@@ -39,8 +42,11 @@ fi
 /usr/lib/shomescale
 /usr/bin/shomescale
 /usr/bin/shomescaled
+/usr/bin/shomescale-server
 /usr/lib/systemd/system/shomescaled.service
+/usr/lib/systemd/system/shomescale-server.service
 /usr/lib/systemd/system/shomescale-online.service
 /usr/lib/systemd/system/shomescale-online.target
 /usr/share/shomescale
 %config(noreplace) /etc/default/shomescaled
+%config(noreplace) /etc/default/shomescale-server

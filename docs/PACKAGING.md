@@ -1,6 +1,9 @@
 # Packaging, service lifecycle, upgrade, restore
 
-Status: shipped on `main` (P9). Packaging assumes the DNS adapter layer
+Status: shipped on `main` (P9). Starting with **v1.0.0** the package contains both
+the client (`shomescale`, `shomescaled`) and the coordinator (`shomescale-server`,
+`shomescale-server.service`). See [RELEASING.md](RELEASING.md) for the versioning convention.
+Packaging assumes the DNS adapter layer
 (`client_resolvers` probe→apply→verify→rollback→resync) so uninstall can
 safely roll back host resolver changes.
 
@@ -11,8 +14,9 @@ safely roll back host resolver changes.
 | `.deb` | `packaging/build_packages.sh` → `dpkg-deb` | **built + contents-verified in tests** |
 | static tarball + install README | same script | built |
 | `.rpm` | `packaging/rpm/shomescale.spec` + staged tree | **staged only — rpmbuild not verified in the lab** |
-| systemd units | `packaging/systemd/` | file content covered by tests; container start matrix below |
+| systemd units | `packaging/systemd/` | `shomescaled.service`, `shomescale-server.service`, `shomescale-online.*` |
 | `/etc/default/shomescaled` | `packaging/etc-default-shomescaled` | ships `SHOMESCALED_ARGS` |
+| `/etc/default/shomescale-server` | `packaging/etc-default-shomescale-server` | ships `SHOMESCALE_SERVER_ARGS` |
 | sshd drop-in | `packaging/sshd/` | shipped disabled until a real CA file exists (R5.1) |
 
 Install layout: modules in `/usr/lib/shomescale`, wrappers

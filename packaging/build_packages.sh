@@ -30,7 +30,10 @@ EOF
 # ---- deb -------------------------------------------------------------------
 if command -v dpkg-deb >/dev/null 2>&1; then
     mkdir -p "$STAGE/DEBIAN"
-    install -m 0644 "$SRC/packaging/debian/control" "$STAGE/DEBIAN/control"
+    # shared.VERSION is the single release source; stamp the Debian control
+    # template from it so package metadata can never drift from the binary.
+    sed "s/^Version:.*/Version: ${VERSION}/" \
+        "$SRC/packaging/debian/control" > "$STAGE/DEBIAN/control"
     for s in preinst postinst prerm postrm; do
         [ -f "$SRC/packaging/debian/$s" ] && install -m 0755 \
             "$SRC/packaging/debian/$s" "$STAGE/DEBIAN/$s"
@@ -46,7 +49,8 @@ fi
 mkdir -p "$OUT/rpm/SOURCES" "$OUT/rpm/SPECS"
 bash "$SRC/packaging/install-tree.sh" "$OUT/rpm/SOURCES/tree-$VERSION"
 install -m 0644 "$SRC/packaging/install-tree.sh" "$OUT/rpm/SOURCES/install-tree.sh"
-install -m 0644 "$SRC/packaging/rpm/shomescale.spec" "$OUT/rpm/SPECS/shomescale.spec"
+sed "s/^Version:.*/Version:        ${VERSION}/" \
+    "$SRC/packaging/rpm/shomescale.spec" > "$OUT/rpm/SPECS/shomescale.spec"
 if command -v rpmbuild >/dev/null 2>&1; then
     echo "rpmbuild found: run rpmbuild -bb --define '_topdir $OUT/rpm' $OUT/rpm/SPECS/shomescale.spec"
 else
