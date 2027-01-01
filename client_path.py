@@ -1042,6 +1042,11 @@ class PathManager:
             return False                     # kick is best-effort, never fatal
         tr.last_kick = now
         tr.kick_responded = bool(resp)       # daemon kicker: ping reply bool
+        # A ping reply is end-to-end proof the mesh leg delivered traffic;
+        # record it as carrying evidence so a later blackhole kick can
+        # condemn the rung even if no probe tick observed rx growth yet.
+        if tr.kick_responded:
+            tr.carrying = True
         # This tick's freshness judgement tightens to the kick threshold:
         # we JUST tried to force a handshake, so a rung that is still not
         # freshly handshaked is DEAD for this probe — even if its age is
