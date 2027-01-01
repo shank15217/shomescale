@@ -1318,7 +1318,12 @@ class PathManager:
                         # window (endpoint unchanged => kernel does NOT
                         # re-handshake).
                         if hs is not None:
-                            tr.aim_direct_at = hs
+                            # stamp the OBSERVATION, not the handshake
+                            # event: the freshness window asks "did we
+                            # attribute on-aim evidence recently?", and a
+                            # live session that does not re-handshake
+                            # must not starve it (R11 live-S2).
+                            tr.aim_direct_at = self.wall()
                             tr.aim_unattr = -1
                     elif hs is not None and (
                             tr.aim_epoch is None or hs > tr.aim_epoch) and (
@@ -1326,7 +1331,17 @@ class PathManager:
                             or hs > tr.last_roam_wall) and (
                             tr.aim_write_wall is None
                             or hs >= int(tr.aim_write_wall)):
-                        tr.aim_direct_at = hs   # on-underlay attribution
+                        # R11 LIVE-S2 fix: stamp the OBSERVATION time,
+                        # not the handshake event. The kernel does not
+                        # re-handshake a session whose endpoint is
+                        # already right (rekey ~120 s), so an hs-valued
+                        # stamp ages past direct_evidence_hold and
+                        # starves every commit on a PUBLIC leg whose
+                        # handshake completed early in the window. The
+                        # attribution predicates above (hs strictly
+                        # newer than epoch/roam/write, endpoint==aim)
+                        # are the proof; the stamp marks when we saw it.
+                        tr.aim_direct_at = self.wall()
                         tr.aim_unattr = -1
                     elif (hs is not None and rx is not None
                           and tr.last_rx is not None and rx > tr.last_rx):
@@ -1348,8 +1363,7 @@ class PathManager:
                         tr.aim_direct_at = self.wall()
                         tr.aim_unattr = -1
                 elif _obs_host in _RELAY_UNDERLAY_HOSTS or (
-                        _state_ep is not None
-                        and _obs_host == _state_ep.rsplit(":", 1)[0]):
+                        _state_ep is not None and _obs == _state_ep):
                     # R11 DEFECT-1: the option-B shim injects every relayed
                     # keepalive from 127.0.0.1:<port>, so while the binding
                     # is alive the kernel endpoint ROAMS back to the shim
@@ -1542,16 +1556,16 @@ class PathManager:
             aim_host = aim_ep.rsplit(":", 1)[0] if aim_ep else None
             seen_host = seen.rsplit(":", 1)[0] if seen else None
             _seen_leg = tr.ctx.get(tr.state)
-            _state_host = _seen_leg.rsplit(":", 1)[0] if _seen_leg else None
             # R11: any packet roams the kernel endpoint to its source, so
             # an observation on the RELAY SHIM or on the SETTLED leg's own
-            # underlay is the EXPECTED roam, not counter-evidence against
-            # the upward aim (both keep the live session riding; only the
-            # shim variant was known pre-R11 because only option-B was
-            # live-and-carrying during promotion windows).
+            # underlay tuple is the EXPECTED roam, not counter-evidence
+            # against the upward aim. The settled-leg check is the FULL
+            # host:port tuple: co-located deployments (directory + edge on
+            # one public IP, live lab) otherwise classify a legitimate
+            # :51820 observation as a relay-leg roam on :42042 and
+            # starve every upward commit (R11 live demo 1).
             shim_roam = ((seen_host in _RELAY_UNDERLAY_HOSTS
-                          or (_state_host is not None
-                              and seen_host == _state_host))
+                          or (_seen_leg is not None and seen == _seen_leg))
                          and aim_host is not None and aim_host != seen_host)
             if aim_host is not None and seen_host is not None \
                     and aim_host != seen_host and not shim_roam:

@@ -387,3 +387,102 @@ class TestKickForcingFunction:
         assert pm._tracks[PUB].state == cp.RELAY_UDP   # never demoted off
         assert not [e for e in events if e["kind"] in
                     ("demote", "exhausted")], kinds(events)
+
+
+# ---------------------------------------------------------------------------
+# Row 7 — LIVE-S2 commit starvation: a live session does NOT re-handshake
+# ---------------------------------------------------------------------------
+
+class TestFrozenHandshakeRxOnlyCommit:
+    def test_commit_survives_frozen_handshake_on_a_live_direct_leg(self):
+        """Demo-1 live finding: on a PUBLIC leg that heals early in the
+        window the kernel never re-handshakes (endpoint already right,
+        rekey ~120 s later). The handshake timestamp ages out of
+        direct_evidence_hold while rx grows continuously on the aimed
+        underlay. Attribution that stamps the HANDSHAKE EVENT starves the
+        commit forever (aim_unattr stays reset every tick, so it never
+        collapses either — the pair pins RELAY_UDP with perfect
+        on-aim transfer). Attribution must stamp the OBSERVATION."""
+        clock = Clock()
+        bench = dict(BENCH, promote_hold=5.0, direct_evidence_hold=3.0)
+        k = Kernel()
+        pm = cp.PathManager(runner=k.runner, clock=clock, wall=clock,
+                            **bench)
+        pm.sync([ctx(public=PUB_EP)])
+        tr = pm._tracks[PUB]
+        events = []
+
+        # settle on RELAY_UDP carrying
+        for i in range(3):
+            k.relay_tick(clock.t, rekey=(i == 0))
+            clock.advance(1.0)
+            events.extend(pm.tick())
+            pm.sync_aims(k.apply)
+        assert tr.state == cp.RELAY_UDP
+
+        # the direct leg heals: ONE handshake completes at the start of
+        # the first upward window; from then on only session packets
+        # ride it (rx grows, endpoint stays on the aim, hs FROZEN).
+        hs_frozen_at = None
+        for i in range(16):
+            if tr.aim != tr.state:
+                if hs_frozen_at is None:
+                    k.direct_tick(clock.t, PUB_EP)     # the last handshake
+                    hs_frozen_at = clock.t
+                else:
+                    k.endpoint = PUB_EP                # kernel keeps aim
+                    k.rx += 37                         # session rides on it
+            else:
+                k.relay_tick(clock.t, rekey=(i % 2 == 0))
+            clock.advance(1.0)
+            events.extend(pm.tick())
+            pm.sync_aims(k.apply)
+
+        assert tr.state == cp.PUBLIC_DIRECT, kinds(events)
+        # ...and it committed long after the handshake itself went stale,
+        # i.e. on rx attribution, not on handshake freshness
+        assert clock.t - hs_frozen_at > bench["direct_evidence_hold"]
+
+
+# ---------------------------------------------------------------------------
+# Row 8 — co-located relay+peer on ONE underlay host (live-lab topology):
+# settled-leg roam matching must be the FULL host:port tuple, or every
+# observation of the direct :51820 endpoint is misread as a relay-leg roam
+# on :42042 (same host!) and the upward commit starves forever.
+# ---------------------------------------------------------------------------
+
+CO_HOST = "87.99.140.176"
+CO_PUB = "%s:51820" % CO_HOST
+CO_RELAY = "%s:42042" % CO_HOST
+
+
+class TestColocatedRelayHost:
+    def test_direct_on_shared_host_is_not_a_relay_roam(self):
+        clock = Clock()
+        k = Kernel()
+        pm = cp.PathManager(runner=k.runner, clock=clock, wall=clock,
+                            **BENCH)
+        pm.sync([ctx(public=CO_PUB, b=CO_RELAY)])
+        tr = pm._tracks[PUB]
+        events = []
+
+        for i in range(3):
+            k.relay_tick(clock.t, rekey=(i == 0))
+            clock.advance(1.0)
+            events.extend(pm.tick())
+            pm.sync_aims(k.apply)
+        assert tr.state == cp.RELAY_UDP
+        assert tr.ctx.get(cp.RELAY_UDP) == CO_RELAY
+
+        # heal: handshake on the DIRECT port of the SAME underlay host,
+        # then session packets keep riding it (endpoint stays CO_PUB).
+        for i in range(10):
+            if tr.aim != tr.state:
+                k.direct_tick(clock.t, CO_PUB)
+            else:
+                k.relay_tick(clock.t, rekey=(i % 2 == 0))
+            clock.advance(1.0)
+            events.extend(pm.tick())
+            pm.sync_aims(k.apply)
+
+        assert tr.state == cp.PUBLIC_DIRECT, kinds(events)
