@@ -650,6 +650,13 @@ class _PeerTrack:
         # max-age rule — the anti-flap guard for pure-WG endpoints.
         self.carrying = False       # this rung demonstrably delivered rx
         self.kick_responded = False  # kicker ping got a reply this tick
+        # R11 DEFECT-1: True while the relay shim is QUIESCED for this
+        # peer — an upward probe is in flight FROM RELAY_UDP and the
+        # shim pauses relay->WG injection, because every injected
+        # keepalive re-stamps (roams) the kernel peer endpoint to
+        # 127.0.0.1:<shim port> and the aim-evidence gate would veto the
+        # direct leg forever. See PathManager._reconcile_quiesce.
+        self.relay_quiesced = False
         # R10 fast-reaim bookkeeping for sync_aims() + diag sub-label.
         self._aim_sig = object()    # never equals a real signature
         # Honest BLOCKED (D1): the terminal rung always carries a reason.
@@ -733,6 +740,7 @@ class PathManager:
                  handshake_max_age=HANDSHAKE_MAX_AGE, cooldown=COOLDOWN,
                  cooldown_cap=COOLDOWN_CAP, spray=None,
                  upward_probe_hold=None, kicker=None,
+                 relay_quiesce=None,
                  profile=PATH_PROFILE_DEFAULT):
         self.iface = interface
         self.runner = runner or default_runner
@@ -751,6 +759,13 @@ class PathManager:
         # (unit harnesses, relay-only deployments); detection then rides
         # the handshake_max_age backstop as before.
         self.kicker = kicker
+        # R11 DEFECT-1: fn(pubkey, on) pauses/resumes the option-B shim's
+        # relay->WG injection for one peer while an upward probe is in
+        # flight FROM RELAY_UDP (the daemon wires this to
+        # client_relayb.RelayBService.set_quiesce). None = feature off;
+        # the ladder logic itself is unchanged, only the counter-evidence
+        # source (relayed keepalive roaming) is paused for the window.
+        self.relay_quiesce = relay_quiesce
         prof = PATH_PROFILES.get(str(profile or PATH_PROFILE_DEFAULT))
         if prof is None:
             logger.warning("unknown path_profile %r; using %s", profile,
@@ -927,7 +942,14 @@ class PathManager:
                     transitions.extend(self._retier(tr, ladder))
         for key in list(self._tracks):
             if key not in seen:
-                del self._tracks[key]
+                tr = self._tracks.pop(key)
+                # A removed peer must never leave the shim quiesced
+                # (R11): release unconditionally when the window was open.
+                if tr.relay_quiesced and self.relay_quiesce is not None:
+                    try:
+                        self.relay_quiesce(tr.ctx.get("pubkey"), False)
+                    except Exception:  # noqa: S110 — best-effort release
+                        pass
         return transitions
 
     def _retier(self, tr, ladder):
@@ -1021,7 +1043,43 @@ class PathManager:
         for _key, tr in list(self._tracks.items()):
             transitions.extend(self._probe(tr, handshakes, transfer,
                                            endpoints, now))
+            self._reconcile_quiesce(tr)
         return transitions
+
+    def _reconcile_quiesce(self, tr):
+        """R11 DEFECT-1 fix: quiesce the relay shim while an upward probe
+        is in flight FROM RELAY_UDP.
+
+        The kernel WG endpoint for a peer roams to ANY authenticated
+        packet, and a relayed keepalive is injected from
+        127.0.0.1:<shim port> every ~25 s. During an upward window the
+        R6.2c/D8b1 aim-evidence gate then zeroes alive/healthy whenever
+        the observed endpoint is the shim, so a live lower leg
+        structurally prevents the aimed direct leg from ever accruing
+        evidence — the pair pins on RELAY_UDP until restart. Quiescing
+        the shim for THIS peer for the window removes the only source of
+        counter-evidence: direct-leg packets become the sole
+        authenticator, the endpoint stays on the aim, and the honest
+        promote-or-collapse judgement runs on real direct-path evidence.
+        On commit or collapse the window closes and injection resumes
+        the same tick. The callback is REFRESHED every open tick
+        (idempotent flag write) so a mid-window shim rebuild re-arms it.
+        """
+        want = (tr.state == RELAY_UDP and tr.aim is not None
+                and tr.aim != tr.state)
+        if not (want or tr.relay_quiesced):
+            return
+        if self.relay_quiesce is not None:
+            try:
+                self.relay_quiesce(tr.ctx.get("pubkey"), want)
+            except Exception as e:  # noqa: BLE001 — quiesce is best-effort
+                logger.debug("relay_quiesce(%s, %s) failed: %s",
+                             tr.ctx.get("pubkey"), want, e)
+        if want != tr.relay_quiesced:
+            logger.info("path %s: relay shim %s for upward aim %s "
+                        "(R11 DEFECT-1 window)", tr.ctx.get("name"),
+                        "quiesced" if want else "resumed", tr.aim)
+        tr.relay_quiesced = want
 
     # ------------------------------------------------------ per-rung timings
     def _th(self, rung):
@@ -1076,8 +1134,17 @@ class PathManager:
         older than KICK_AGE_FACTOR * probe_interval (or never completed),
         at most ONE kick per probe tick, backoff while a mobile-profile
         pair is idle. Returns True when the kick fired."""
-        if not self.kicker or tr.state in RELAY_TIERS or \
-                tr.state == BLOCKED or tr.aim != tr.state:
+        if not self.kicker or tr.state == BLOCKED:
+            return False
+        # R11: the QUIESCED upward window (RELAY_UDP -> direct) is also
+        # kickable. The relay leg is intentionally silent for the window,
+        # so a kick is the only active evidence source on a quiet link:
+        # a live direct leg answers (rx growth starts the promote clock),
+        # a dead one gets its frozen handshake judged against the tight
+        # kick threshold — bounding relay downtime per failed attempt.
+        # Non-quiesced upward aims keep the pre-R11 rule (never kicked).
+        if (tr.state in RELAY_TIERS or tr.aim != tr.state) \
+                and not tr.relay_quiesced:
             return False
         ip = tr.ctx.get("internal_ip")
         if not ip:

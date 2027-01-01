@@ -1209,6 +1209,13 @@ def _run_daemon(config, config_file, server_host=None, server_port=None):
     except Exception as e:
         logger.error("relay_b service unusable: %s", e)
 
+    # R11 DEFECT-1: wire the ladder's upward-probe shim quiesce so a
+    # relayed keepalive cannot roam the kernel endpoint off an aimed
+    # direct leg (RELAY_UDP pin without it). Late-set attribute: the
+    # engine is constructed before the service exists.
+    if nat_mgr is not None and relay_b_bridge is not None:
+        nat_mgr.relay_quiesce = relay_b_bridge.set_quiesce
+
     # --- R10 path engine thread + link watch (t_622988db) ------------------
     # The production ladder cadence (PROBE_INTERVAL=10 s, plus an
     # immediate wg-level re-aim the moment an aim changes) cannot ride the

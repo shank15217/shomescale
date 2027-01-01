@@ -379,7 +379,7 @@ class _PeerState:
     """Shim-side per-peer bookkeeping (socket = identity of the peer)."""
 
     __slots__ = ("vni", "inject", "port", "state", "event", "challenge",
-                 "err", "wait_phase", "repost")
+                 "err", "wait_phase", "repost", "quiesced")
 
     def __init__(self, vni: int, inject: socket.socket, port: int):
         self.vni = vni
@@ -389,6 +389,14 @@ class _PeerState:
         self.event = threading.Event()
         self.challenge: Optional[bytes] = None
         self.err: Optional[int] = None
+        # R11 DEFECT-1: while True, data frames from this peer are NOT
+        # injected into WG. Injected packets are authenticated from the
+        # shim's loopback source and ROAM the kernel peer endpoint onto
+        # the shim port, which vetoes upward direct-probe evidence
+        # (client_path.PathManager._reconcile_quiesce). Control frames
+        # and bind refresh are unaffected, so the binding survives the
+        # quiesce window.
+        self.quiesced = False
         # Which wait of the handshake is live ("challenge" | "ack" | None):
         # lets _on_ctrl tell a re-posted CHALLENGE (server re-armed us)
         # apart from noise, and refresh() scope the retry to one phase.
@@ -1158,6 +1166,28 @@ class ShimB:
     def peer_inject_port(self, peer_pub: bytes) -> int:
         return self._peers[peer_pub].port
 
+    def set_quiesce(self, peer_pub: bytes, on: bool) -> None:
+        """Pause/resume relay->WG injection for ONE peer (R11 DEFECT-1).
+
+        While quiesced, data frames arriving from the relay for that peer
+        are counted and dropped instead of injected: an injected packet
+        roams the kernel peer endpoint to 127.0.0.1:<this socket>, which
+        would veto the aimed direct leg's evidence for the whole upward
+        probe window. Datagrams the kernel writes INTO the peer's inject
+        socket are likewise dropped (the endpoint should not be here any
+        more; forwarding them would keep the relayed session warm and
+        invite the peer's keepalives back into our injection path).
+        BIND/CHALLENGE/ANSWER/ACK control and periodic bind refresh keep
+        working, so the relay binding does NOT expire during the window.
+        Unknown peers and repeat calls are no-ops (idempotent refresh).
+        """
+        with self._lock:
+            st = self._peers.get(peer_pub)
+            if st is None:
+                return
+            st.quiesced = bool(on)
+        self._counters["quiesce_on" if on else "quiesce_off"] += 1
+
     def bind_peer(self, peer_pub: bytes, timeout: float = 5.0,
                   max_rearms: int = BIND_MAX_REARMS,
                   deadline: Optional[float] = None) -> bool:
@@ -1389,7 +1419,12 @@ class ShimB:
             peer = self._by_port.get(port)
             if peer is None:
                 return
-            vni = self._peers[peer].vni
+            st = self._peers[peer]
+            if st.quiesced:
+                # R11: upward-probe window — do not feed the relay path.
+                self._counters["quiesced_egress_dropped"] += 1
+                return
+            vni = st.vni
         try:
             frame = encode_data_frame(vni, self.own_pub, peer, buf)
         except HeaderError:
@@ -1422,6 +1457,12 @@ class ShimB:
         if st.vni != vni:
             # src is known but under a vni we never shared with it.
             self._counters["spoofed_vni_dropped"] += 1
+            return
+        if st.quiesced:
+            # R11 DEFECT-1 window: the ladder is probing a direct rung
+            # above RELAY_UDP; injecting would roam the kernel endpoint
+            # back onto this socket and veto the aimed-leg evidence.
+            self._counters["quiesced_dropped"] += 1
             return
         try:
             # FROM the peer's socket (source port == the endpoint the
