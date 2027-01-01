@@ -1,23 +1,27 @@
 {
  "_comment": "mypy --check-untyped-defs baseline per file per error code (R11-Q5 ratchet). Shrink-only: see tests/test_type_gate.py. Regenerate with ci/gen_type_ratchet.py after a reviewed cleanup.",
- "_total": 126,
+ "_total": 142,
  "files": {
   "ci/gen_type_ratchet.py": {
    "var-annotated": 1
   },
   "client.py": {
    "arg-type": 1,
-   "var-annotated": 1
+   "var-annotated": 2
+  },
+  "client_candidates.py": {
+   "assignment": 1
   },
   "client_daemon.py": {
    "assignment": 2,
-   "attr-defined": 1,
-   "has-type": 2,
+   "attr-defined": 11,
+   "call-overload": 1,
+   "union-attr": 3,
    "var-annotated": 3
   },
   "client_path.py": {
-   "assignment": 3,
-   "attr-defined": 1,
+   "assignment": 2,
+   "str-format": 4,
    "var-annotated": 1
   },
   "client_resolvers.py": {

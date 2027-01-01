@@ -415,7 +415,7 @@ class RelayBService:
                                old.relay_endpoint, want)
                 try:
                     old.close()
-                except Exception:
+                except Exception:  # noqa: S110 — old shim close is best-effort
                     pass
             else:
                 logger.info("relay_b shim active toward %s", want)
@@ -475,5 +475,5 @@ class RelayBService:
         if bridge is not None:
             try:
                 bridge.close()
-            except Exception:
+            except Exception:  # noqa: S110 — teardown close is best-effort
                 pass

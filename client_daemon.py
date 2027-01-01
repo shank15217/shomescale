@@ -1288,7 +1288,7 @@ def _run_daemon(config, config_file, server_host=None, server_port=None):
             try:
                 cur = get_local_ip()
                 table = client_candidates.iface_table()
-            except Exception:
+            except Exception:  # noqa: S112 — next poll retries the read
                 continue
             sig = (cur, tuple(sorted(table.items())))
             if last_sig is None:

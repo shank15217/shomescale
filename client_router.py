@@ -25,7 +25,6 @@ import tempfile
 import shared
 from shomescale_nft import delete_table_cmds, render_ruleset
 from shomescale_prefix import validate_prefix
-import shared
 
 logger = logging.getLogger("shomescale-router")
 

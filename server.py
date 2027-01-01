@@ -1611,7 +1611,7 @@ def _dispatch_peer(action, req, ident, addr, store, audit=None):
                     shomescale_metrics.get_default_registry().inc(
                         "shomescaled_local_endpoint_entries_dropped_total",
                         value=dropped)
-                except Exception:
+                except Exception:  # noqa: S110 — telemetry never gates
                     pass  # telemetry never gates the dataplane
         ok, response = store.hello(uid, f"{addr[0]}:{port}",
                                    local_endpoint=local_endpoint,

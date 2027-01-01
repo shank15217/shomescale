@@ -90,7 +90,7 @@ def iface_table():
                     s.fileno(), _SIOCGIFADDR,
                     struct.pack("256s", name[:15].encode()))[20:24]
                 ip = socket.inet_ntoa(raw)
-            except Exception:
+            except Exception:  # noqa: S112 — down / no IPv4: skip is the outcome
                 continue   # down / no IPv4
             mask = None
             try:
@@ -98,7 +98,7 @@ def iface_table():
                     s.fileno(), _SIOCGIFNETMASK,
                     struct.pack("256s", name[:15].encode()))[20:24]
                 mask = socket.inet_ntoa(raw)
-            except Exception:
+            except Exception:  # noqa: S110 — no netmask is a valid reading
                 mask = None
             prefix = None
             if mask:
@@ -111,7 +111,7 @@ def iface_table():
     finally:
         try:
             s.close()
-        except Exception:
+        except Exception:  # noqa: S110 — close is best-effort
             pass
     return table
 
