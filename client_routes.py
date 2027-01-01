@@ -57,7 +57,8 @@ ROUTE_FAILOVER_WITHDRAW_S = (shared.HEARTBEAT_INTERVAL
 
 # Mesh space — the only prefix the manager will delete routes inside unless
 # it programmed the route itself (so operator-added routes are never nuked).
-MESH_SPACE = ipaddress.ip_network("100.64.0.0/10")
+# R10-M1: single source shared.MESH_SECURITY_CIDR (full RFC 6598 space).
+MESH_SPACE = ipaddress.ip_network(shared.MESH_SECURITY_CIDR)
 
 # Dst values that mean "default route" — never programmed on wg0 (§4.1).
 DEFAULT_DSTS = frozenset({"default", "0.0.0.0/0", "::/0"})
@@ -82,15 +83,11 @@ def default_runner(argv):
 
     On failure stderr is appended so callers get the actual kernel/tool
     message instead of a bare rc (learned the hard way on a live restore).
+    Bounded via the shared runner facade (R11-Q1): a wedged ``ip``/
+    ``sysctl`` returns (124, msg) and is logged, never hangs the loop.
     """
-    try:
-        proc = subprocess.run(argv, capture_output=True, text=True)
-        out = proc.stdout
-        if proc.returncode != 0 and proc.stderr:
-            out = (out + "\n" if out else "") + proc.stderr
-        return proc.returncode, out
-    except (FileNotFoundError, OSError) as e:
-        return 127, str(e)
+    return shared.tool_runner(argv, timeout=shared.TOOL_TIMEOUT_DEFAULT,
+                              stderr="on_error")
 
 
 def normalize_cidr(text):
@@ -556,7 +553,12 @@ def route_diff(wg_conf_text, interface=WG_INTERFACE, runner=None):
 #   host aliases for LAN probes)
 # =====================================================================
 
-FABRIC_DIR = "/tmp/s2b-fabric"
+# R11-Q7 (S108): was "/tmp/s2b-fabric" — a predictable directory under the
+# world-writable /tmp that a root-run netns rig writes wg configs into
+# (symlink-race class). /run is root-owned 0755, cleared on reboot;
+# SHOMESCALE_S2B_FABRIC_DIR overrides for sandboxed/repeated runs.
+FABRIC_DIR = os.environ.get("SHOMESCALE_S2B_FABRIC_DIR",
+                            "/run/shomescale-s2b-fabric")
 # AppArmor profile for /usr/bin/wg on this runner allows fopen only
 # under /etc/wireguard/** (verified 2026-12-22) — private-key files
 # for the rig live there, keyed by namespace name.
@@ -578,7 +580,8 @@ def _veth_names(name):
     m_if, r_if = "s2bm-%s" % name, "s2br-%s" % name
     if len(m_if) <= 15 and len(r_if) <= 15:
         return m_if, r_if
-    digest = hashlib.sha1(("qahveth:" + name).encode()).hexdigest()[:6]
+    digest = hashlib.sha1(("qahveth:" + name).encode(),
+                          usedforsecurity=False).hexdigest()[:6]
     return "s2bmv-%s" % digest, "s2brv-%s" % digest
 
 
@@ -665,10 +668,11 @@ class _Fabric:
             raise RigError("router default via %s.1: %s" % (subnet, out))
         _sh(["sysctl", "-qw", "net.ipv4.conf.%s.rp_filter=0" % m_if],
             ns=self.mid_ns)
-        subprocess.run(["ip", "netns", "exec", ns, "sysctl", "-qw",
-                        "net.ipv4.ip_forward=1",
-                        "net.ipv4.conf.all.rp_filter=0",
-                        "net.ipv4.conf.default.rp_filter=0"], check=False)
+        shared.run_tool(["ip", "netns", "exec", ns, "sysctl", "-qw",
+                         "net.ipv4.ip_forward=1",
+                         "net.ipv4.conf.all.rp_filter=0",
+                         "net.ipv4.conf.default.rp_filter=0"],
+                        timeout=shared.TOOL_TIMEOUT_DEFAULT, check=False)
         # client needs a return path into the router's underlay /24
         _sh(["route", "replace", "%s.0/24" % subnet, "via", self.client_gw],
             ns=self.client_ns)
@@ -854,7 +858,8 @@ def _parse_wg_conf(conf_text):
     (iface, peers): iface = {addresses: [str], private_key,
     listen_port}; peers = [{public_key?, allowed_ips?, endpoint?,
     persistent_keepalive?}]."""
-    iface = {"addresses": [], "private_key": None, "listen_port": None}
+    iface: "dict" = {"addresses": [], "private_key": None,
+                  "listen_port": None}  # R11-Q5 mixed-value literal
     peers = []
     section = None
     for line in str(conf_text or "").splitlines():
@@ -1066,6 +1071,8 @@ class FailoverRig:
         self.fabric.ensure_wg(self.client_ns, conf)
 
     def _client_routes_apply(self):
+        if self.route_mgr is None:  # R11-Q5: not wired on this rig shape
+            return
         peers = self.store.get_peers(source_name=self.client_ns) or []
         self.route_mgr.tick(peers, {"subnet_routing": True},
                             me=self.client_ns)

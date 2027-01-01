@@ -168,8 +168,13 @@ def test_nat02_ladder_states_and_order():
     # is now the two-rung relay tier — RELAY_UDP (ADR option B) above
     # RELAY_TLS (option C, the always-available one). S4b-era names ride
     # as aliases carrying the new values.
-    assert names == ["LAN_DIRECT", "OBSERVED_DIRECT", "PEER_RELAY",
-                     "RELAY_UDP", "RELAY_TLS", "BLOCKED"], names
+    # R10 D3 (t_3c1ed27c) re-pin: PUBLIC_DIRECT joins the ladder between
+    # OBSERVED_DIRECT and PEER_RELAY — the peer's directory endpoint as
+    # its own rung, separated from RELAY_TLS (reserved-empty). Contract
+    # change BY DESIGN; the engine pin lives in
+    # tests/test_nat_path.py::TestNat02Contract.
+    assert names == ["LAN_DIRECT", "OBSERVED_DIRECT", "PUBLIC_DIRECT",
+                     "PEER_RELAY", "RELAY_UDP", "RELAY_TLS", "BLOCKED"], names
 
 
 @pytest.mark.acceptance(id="NAT-02")

@@ -1,5 +1,82 @@
 # Changelog
 
+## Unreleased — v1.1.0
+
+### Adaptive path engine is now the default (contract change)
+
+- **`adaptive_path: true` is a new default-on feature key** (decision
+  t_3c1ed27c D3). A default client now runs the connection ladder with
+  **local-first bring-up**: same-VLAN and routed-local candidates
+  advertised via `local_endpoints[]` are preferred; on handshake/probe
+  failure the client automatically re-aims to the next rung — including
+  the v1.0.0 "blackholed LAN" case, which now demotes within ~3 probe
+  ticks (≤40 s) instead of pinning to the dead LAN endpoint forever.
+  **The long-standing "byte-identical feature set with all flags off"
+  guarantee ends at this release**: the rendered effective feature set
+  of a default client changes (`adaptive_path=on`,
+  `port_spray=on`); goldens re-recorded accordingly. Ladder behavior is
+  still fully disabled by explicitly setting `adaptive_path: false` and
+  `nat_traversal: false`.
+- **Ladder (7 rungs):** `LAN_DIRECT > OBSERVED_DIRECT > PUBLIC_DIRECT >
+  PEER_RELAY > RELAY_UDP > RELAY_TLS > BLOCKED`. `PUBLIC_DIRECT` is the
+  peer's directory public endpoint, moved out of the `RELAY_TLS` slot —
+  a public endpoint is a DIRECT rung, not a fake TLS relay. `RELAY_TLS`
+  is the reserved Option-C slot and never materialises in v1.1.0
+  (`DERP_RELAY` remains an import alias).
+- **Per-rung timings** (exported via `client_path.HYSTERESIS`): LAN
+  demote_after=2, handshake_max_age=90 s, promote_hold=0 s, cooldown
+  floor 120 s after 2 LAN demotes in 600 s; WAN/relay unchanged at 3 /
+  270 s / 300 s. Exit-BLOCKED hold 0 s.
+- **Active handshake kick:** on a settled rung whose latest handshake
+  is older than 2× probe interval, the client sends ≤1 packet/tick to
+  the peer's internal IP (skipped on relay rungs; never promotion
+  evidence). Mid-session dead-path detection drops from the measured
+  240–290 s to ~20–30 s.
+- **Roaming:** link watch polls the local IP/interface table every ~2 s
+  (cooldown-exempt re-arm); endpoint change now also forces netmap
+  re-fetch, subnet re-derivation, re-probe and kick. Transition-forced
+  refetches are bounded per node (token bucket: burst 3, ≥15 s gap).
+- **`path_profile`** config key (`desktop` default | `mobile`): mobile
+  backs idle probes off to 30 s and never sprays while idle.
+- `safe_mode` semantics unchanged; the ladder still runs in safe mode.
+
+### Path observability & operator diagnostics (v1.1.0)
+
+- **"Why is this pair local/public/relayed/blocked?" is now answerable
+  from the node alone** (`shomescale status --json` → `paths` block;
+  `shomescale diag` → per-peer `why:` / `history:` / `kick:` lines;
+  both are local file reads that work during a control-plane outage).
+  See [docs/PATH-DIAGNOSTICS.md](docs/PATH-DIAGNOSTICS.md).
+- Per-peer diag fields: active rung + sub-label, endpoint, last
+  handshake/transfer ages, rx/tx bytes, candidate ladder, blocked
+  reason (`no_path` | `all_rungs_dead`), bounded transition history
+  (ring of 8 real rung changes that survives the report drain), kick
+  activity (last kick age + reply), and a plain-language `reason`.
+- `HYSTERESIS["per_rung"]` gains entries keyed by EVERY ladder rung
+  name (`LAN_DIRECT`, `OBSERVED_DIRECT`, `PUBLIC_DIRECT`, `PEER_RELAY`,
+  `RELAY_UDP`, `RELAY_TLS`) so timings are quotable by the same names
+  the ladder prints.
+- Prometheus (node textfile): `shomescaled_peer_path_rung` (numeric
+  rank 6=LAN … 0=BLOCKED), `shomescaled_peer_path_blocked{blocked_reason}`
+  and `shomescaled_peer_handshake_age_seconds`, rebuilt from the full
+  snapshot each observability tick (no stale series). Fixed:
+  `peer_connections{state="offline"}` now actually counts BLOCKED peers
+  (rung names are uppercase; the old compare matched nothing).
+- **Privacy bound (acceptance-tested):** `report_path` is metadata-only
+  — rung/sub-label/ladder/timings/reasons, ≤64 peers, ≤8 transitions
+  per peer, single-line bounded strings — sanitized at the daemon AND
+  re-sanitized by the coordinator (client input is untrusted). Payloads,
+  DNS names and key material cannot pass the whitelist. Telemetry
+  failure never gates path selection or mesh sync.
+- **Honesty (audit risk 7):** README/ROADMAP no longer claim relay
+  fallback shipped working in v1.0.0 (the code existed but the default
+  ladder was off/unwired). **v1.1.0 release note: UDP-blocked networks
+  (networks that block UDP outright) have NO relay path until the
+  Option-C TLS shim** —
+  `RELAY_TLS` is reserved-empty and diagnostics render it as such,
+  never a fake rung. IPv6-only pairs have no rung in v1.1.0 and land in
+  `BLOCKED` with `blocked_reason=no_path` (matrix row R22).
+
 ## v1.0.0 — 2026-12-31
 
 First versioned shomescale release.

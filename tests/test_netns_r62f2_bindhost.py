@@ -46,12 +46,16 @@ import pytest
 import shomescale_relayb as rb
 from client_relayb import RelayBBridge
 
-pytestmark = pytest.mark.skipif(
+pytestmark = [
+    pytest.mark.netns,
+    pytest.mark.skipif(
     not (sys.platform.startswith("linux")
          and os.geteuid() == 0
          and os.environ.get("SHOMESCALE_NETNS_TESTS") == "1"
          and shutil.which("ip")),
-    reason="needs root + ip + SHOMESCALE_NETNS_TESTS=1")
+    reason="needs root + ip + SHOMESCALE_NETNS_TESTS=1"
+    )
+]
 
 REPO = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 NS = "s62f2_r"

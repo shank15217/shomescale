@@ -31,12 +31,16 @@ from client_routes import (FailoverRig, RouterSide, RoutingTable,
 from shomescale_store import PeersStore
 from tests.acceptance.fixtures import f_netns
 
-pytestmark = pytest.mark.skipif(
+pytestmark = [
+    pytest.mark.netns,
+    pytest.mark.skipif(
     not (os.geteuid() == 0
          and os.environ.get("SHOMESCALE_NETNS_TESTS") == "1"
          and shutil.which("ip") and shutil.which("nft")
          and shutil.which("wg") and shutil.which("wg-quick")),
-    reason="needs root + ip/nft/wg/wg-quick + SHOMESCALE_NETNS_TESTS=1")
+    reason="needs root + ip/nft/wg/wg-quick + SHOMESCALE_NETNS_TESTS=1"
+    )
+]
 
 # NOTE: no keypair mock here — the kernel WireGuard dataplane demands real,
 # distinct Curve25519 keys (the unit-tier fake "B"*43+"=" is not strict

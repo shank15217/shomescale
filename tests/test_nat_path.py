@@ -9,10 +9,12 @@ one WG peer has exactly one endpoint at a time.
 Coverage (card acceptance 1): every (from -> to) pair over the full ladder
 is asserted EITHER as occurring only with sufficient evidence, or as never
 occurring (the denied half of the matrix); flapping suppression is asserted
-over simulated 1 h runs; bring-up starts at RELAY_TLS (R1 D2); direct
-outranks peer-relay outranks DERP even when the worse path was established
-first (R1 D1); the QA-N NAT-02 interface contract (PATH_ORDER export and
-docstring honesty) is enforced here so those rows flip XPASS on this branch.
+over simulated 1 h runs; bring-up is LOCAL-FIRST (R10 D1, inverting the
+v1.0.0 relay-first pin); PUBLIC_DIRECT is the peer's directory endpoint
+rung and RELAY_TLS is the reserved-empty Option-C slot (R10 D1); direct
+always outranks relay (R1 D1); the QA-N NAT-02 interface contract
+(PATH_ORDER export and docstring honesty) is enforced here so those rows
+flip XPASS on this branch.
 """
 
 import math
@@ -23,7 +25,8 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from client_path import (PathManager, PATH_ORDER, HYSTERESIS, BLOCKED,
                          COOLDOWN, COOLDOWN_CAP, DEMOTE_AFTER, DEMOTE_WINDOW,
-                         RELAY_TLS, LAN_DIRECT, OBSERVED_DIRECT, HANDSHAKE_MAX_AGE,
+                         RELAY_TLS, LAN_DIRECT, OBSERVED_DIRECT, PUBLIC_DIRECT,
+                         HANDSHAKE_MAX_AGE,
                          PEER_RELAY, PROBE_INTERVAL, PROMOTE_HOLD,
                          parse_endpoints, parse_latest_handshakes,
                          parse_transfer, render_ladder)
@@ -93,8 +96,27 @@ def mgr(wg, clock, **kw):
     return PathManager(runner=wg.runner, clock=clock, wall=clock, **kw)
 
 
-def sync_full(pm, lan_ctx=True):
-    """Sync a full-ladder peer (relay flag ON) and drain any bring-up events."""
+def add_lan(pm):
+    """Re-sync the same peer WITH the local candidates provable (a newer
+    get_peers payload / local context known): adds the LAN rung WITHOUT a
+    state change (R10: candidates never reset a settled peer)."""
+    contexts = pm.peer_contexts(full_ctx(), my_nat="eim",
+                                exclude_name="me", peer_relay=True,
+                                local_subnet="192.168.35.0/24",
+                                local_ip="192.168.35.5")
+    out = pm.sync(contexts)
+    pm.take_transitions()
+    return contexts, out
+
+
+def sync_full(pm, lan_ctx=False):
+    """Sync a full-ladder peer (relay flag ON) and drain any bring-up events.
+
+    R10: the default sync carries NO local context, so the ladder is
+    [OBSERVED, PUBLIC, PEER_RELAY] and bring-up starts at the BOTTOM rung
+    — the classic climb scenarios stay meaningful. With lan_ctx=True the
+    LAN candidates are provable and bring-up is LOCAL-FIRST (R10 D1): the
+    peer starts AT the top rung."""
     kw = {}
     if lan_ctx:
         kw = dict(local_subnet="192.168.35.0/24", local_ip="192.168.35.5")
@@ -107,14 +129,23 @@ def sync_full(pm, lan_ctx=True):
 
 def feed(wg, pm, clock, alive):
     """Advance evidence per the machine's current aim: a fresh handshake
-    and growing rx only when the aimed endpoint is in ``alive``."""
+    and growing rx only when the aimed endpoint is in ``alive``.
+
+    The kernel's observed endpoint follows REAL authenticated traffic
+    (roaming), so a dead aim leaves it at the last live leg — that is
+    exactly the cross-leg evidence the machine's endpoint gate must catch
+    (R6.2c / D8b1). Pre-R10 the fake stamped the endpoint blindly and no
+    test could see the difference; with LAN's 0 s promote hold it is the
+    difference between an honest fake and a gullible one.
+    """
     aim = pm.aims().get("b")
-    wg.endpoint[PUB] = aim
     if aim in alive:
+        wg.endpoint[PUB] = aim
         wg.handshake[PUB] = int(clock.t)   # real wg prints integer unix ts
         rx = wg.transfer.get(PUB, (0, 0))[0] + 37
         wg.transfer[PUB] = (rx, rx)
-    # dead aim: fields frozen — handshake ages out, rx flat
+    # dead aim: fields frozen — handshake ages out, rx flat, endpoint
+    # stays where the last real packet arrived
 
 
 def drive(wg, pm, clock, alive, events, seconds=10, ticks=1):
@@ -125,17 +156,22 @@ def drive(wg, pm, clock, alive, events, seconds=10, ticks=1):
 
 
 # The complete allowed transition matrix over a peer whose ladder contains
-# all four rungs (adjacency is *ladder* adjacency; exhausted/recover only
-# ever involve the bottom rung, RELAY_TLS):
+# all four materialisable rungs (adjacency is *ladder* adjacency;
+# exhausted/recover only ever involve the bottom rung, PEER_RELAY — the
+# R10 order puts the direct rungs above the relay stubs). LAN bring-up /
+# demote / single-rung exhaustion are covered by TestBringup and
+# tests/test_path_engine_r10.py; RELAY_UDP/RELAY_TLS never materialise in
+# these scenarios (reserved slots), so their pairs sit on the denied side
+# of the partition by construction.
 ALLOWED_PAIRS = {
-    (RELAY_TLS, PEER_RELAY),   # promote
-    (PEER_RELAY, OBSERVED_DIRECT),   # promote
+    (PEER_RELAY, PUBLIC_DIRECT),   # promote
+    (PUBLIC_DIRECT, OBSERVED_DIRECT),   # promote
     (OBSERVED_DIRECT, LAN_DIRECT),   # promote
-    (PEER_RELAY, RELAY_TLS),   # demote
-    (OBSERVED_DIRECT, PEER_RELAY),   # demote
+    (OBSERVED_DIRECT, PUBLIC_DIRECT),   # demote
+    (PUBLIC_DIRECT, PEER_RELAY),   # demote
     (LAN_DIRECT, OBSERVED_DIRECT),   # demote
-    (RELAY_TLS, BLOCKED),      # exhausted (bottom rung dead)
-    (BLOCKED, RELAY_TLS),      # recover (bottom rung alive again)
+    (PEER_RELAY, BLOCKED),      # exhausted (bottom rung dead)
+    (BLOCKED, PEER_RELAY),      # recover (bottom rung alive again)
 }
 
 
@@ -147,8 +183,9 @@ ALLOWED_PAIRS = {
 class TestNat02Contract:
     def test_ladder_states_and_order(self):
         names = [s.name if hasattr(s, "name") else str(s) for s in PATH_ORDER]
-        assert names == ["LAN_DIRECT", "OBSERVED_DIRECT", "PEER_RELAY",
-                         "RELAY_UDP", "RELAY_TLS", "BLOCKED"], names
+        assert names == ["LAN_DIRECT", "OBSERVED_DIRECT", "PUBLIC_DIRECT",
+                         "PEER_RELAY", "RELAY_UDP", "RELAY_TLS",
+                         "BLOCKED"], names
 
     def test_no_aspirational_ladder_docstrings(self):
         repo_root = os.path.join(os.path.dirname(__file__), "..")
@@ -198,17 +235,48 @@ class TestParsers:
 # ---------------------------------------------------------------------------
 
 class TestBringup:
-    def test_fresh_peer_starts_at_derp_relay_not_top(self):
+    def test_fresh_peer_starts_at_lan_first_when_candidates(self):
+        # R10 D1 INVERTS the v1.0.0 "starts at RELAY_TLS" pin (decision 2:
+        # invert, do not delete): with directory-advertised local
+        # candidates a fresh peer comes up on LAN_DIRECT immediately —
+        # the home case is the common case, and a dead LAN now costs one
+        # bounded ~20-40 s detour (R0 in test_path_engine_r10) instead of
+        # the v1.0.0 permanent pin.
+        wg, clock = FakeWG(), Clock(1000.0)
+        pm = mgr(wg, clock)
+        sync_full(pm, lan_ctx=True)
+        snap = pm.state_snapshot()["b"]
+        assert snap["state"] == LAN_DIRECT
+        assert snap["aim"] == LAN_DIRECT
+        assert snap["aim_endpoint"] == LAN_EP
+        assert snap["ladder"] == [LAN_DIRECT, OBSERVED_DIRECT,
+                                  PUBLIC_DIRECT, PEER_RELAY]
+        assert snap["evidence"]["assumed"] is True  # believed, not yet seen
+
+    def test_no_local_candidates_starts_at_lowest_available(self):
+        # Without provable LAN candidates the historical rule stands: the
+        # peer's own lowest rung. RELAY_TLS can never BE that bottom any
+        # more — peer_contexts never materialises the reserved slot.
         wg, clock = FakeWG(), Clock(1000.0)
         pm = mgr(wg, clock)
         sync_full(pm)
         snap = pm.state_snapshot()["b"]
-        assert snap["state"] == RELAY_TLS          # not LAN_DIRECT!
-        assert snap["aim"] == RELAY_TLS
-        assert snap["aim_endpoint"] == REL_EP       # control-plane endpoint
-        assert snap["ladder"] == [LAN_DIRECT, OBSERVED_DIRECT, PEER_RELAY,
-                                  RELAY_TLS]
-        assert snap["evidence"]["assumed"] is True  # believed, not yet seen
+        assert snap["state"] == PEER_RELAY
+        assert snap["aim_endpoint"] == PR_EP
+        assert snap["ladder"] == [OBSERVED_DIRECT, PUBLIC_DIRECT, PEER_RELAY]
+
+    def test_reserved_relay_tls_never_materialises(self):
+        # R10 D1: the directory endpoint is PUBLIC_DIRECT; the RELAY_TLS
+        # slot stays empty until the real Option-C client (t_78be214a)
+        # lands. A full candidate set therefore grows NO relay rung.
+        wg, clock = FakeWG(), Clock(1000.0)
+        pm = mgr(wg, clock)
+        contexts = pm.peer_contexts(full_ctx(), my_nat="eim",
+                                    exclude_name="me", peer_relay=True)
+        assert contexts[0][RELAY_TLS] is None
+        assert contexts[0]["PUBLIC_DIRECT"] == REL_EP
+        pm.sync(contexts)
+        assert RELAY_TLS not in pm.state_snapshot()["b"]["ladder"]
 
     def test_derp_absent_starts_at_lowest_available(self):
         wg, clock = FakeWG(), Clock(1000.0)
@@ -255,16 +323,31 @@ class TestBringup:
                                 exclude_name="me")
         assert ctxs[0][OBSERVED_DIRECT] is None
 
-    def test_direct_lan_only_same_subnet(self):
+    def test_lan_candidates_need_no_same_subnet_gate(self):
+        # R10 D2 INVERTS the same-subnet gate: same_subnet is a RANKING
+        # hint now (lan_same_subnet before lan_routed); routed-local private
+        # candidates are legitimate LAN_DIRECT rungs committed by WG
+        # handshake evidence (AC4). The aim guard is the filter instead:
+        # own IP and the default gateway are never candidates.
         wg, clock = FakeWG(), Clock(1000.0)
         pm = mgr(wg, clock)
         contexts = pm.peer_contexts(
             full_ctx(), local_subnet="192.168.35.0/24", local_ip="192.168.35.5",
-            my_nat="eim", exclude_name="me", peer_relay=True)
-        assert contexts[0][LAN_DIRECT] == LAN_EP
+            my_nat="eim", exclude_name="me", peer_relay=True,
+            gateway_ip="192.168.35.1")
+        assert contexts[0][LAN_DIRECT] == [LAN_EP]
+        assert contexts[0]["lan_sub_labels"][LAN_EP] == "lan_same_subnet"
         contexts = pm.peer_contexts(
             full_ctx(), local_subnet="10.0.0.0/24", local_ip="10.0.0.5",
-            my_nat="eim", exclude_name="me", peer_relay=True)
+            my_nat="eim", exclude_name="me", peer_relay=True,
+            gateway_ip="10.0.0.1")
+        assert contexts[0][LAN_DIRECT] == [LAN_EP]      # routed-local counts
+        assert contexts[0]["lan_sub_labels"][LAN_EP] == "lan_routed"
+        # the aim guard still refuses to point WG at our own address
+        contexts = pm.peer_contexts(
+            full_ctx(lan="10.0.0.5:51820"), local_subnet="10.0.0.0/24",
+            local_ip="10.0.0.5", my_nat="eim", exclude_name="me",
+            peer_relay=True, gateway_ip="10.0.0.1")
         assert contexts[0][LAN_DIRECT] is None
 
 
@@ -288,13 +371,19 @@ class TestPromotion:
     def test_climbs_ladder_rung_by_rung(self):
         wg, clock, pm = self._full()
         events = []
-        drive(wg, pm, clock, ALL_ALIVE, events, ticks=90)   # 15 min
+        # bottom up: PEER_RELAY -> PUBLIC_DIRECT -> OBSERVED_DIRECT, one
+        # rung per window, each commit gated on its own endpoint evidence
+        drive(wg, pm, clock, ALL_ALIVE, events, ticks=40)
+        # the LAN candidate appears in a newer payload (mid-session
+        # advertisement — the R10 common case after a peer restarts)
+        add_lan(pm)
+        drive(wg, pm, clock, ALL_ALIVE, events, ticks=50)
         states = [(t["from"], t["to"], t["kind"]) for t in events
                   if t["from"] != t["to"]]
         assert states == [
-            (RELAY_TLS, PEER_RELAY, "promote"),
-            (PEER_RELAY, OBSERVED_DIRECT, "promote"),
-            (OBSERVED_DIRECT, LAN_DIRECT, "promote"),
+            (PEER_RELAY, PUBLIC_DIRECT, "promote"),
+            (PUBLIC_DIRECT, OBSERVED_DIRECT, "promote"),
+            (OBSERVED_DIRECT, LAN_DIRECT, "promote"),   # hold 0 s on LAN
         ]
         assert pm.state_snapshot()["b"]["state"] == LAN_DIRECT
         assert pm.aims() == {"b": LAN_EP}
@@ -304,7 +393,7 @@ class TestPromotion:
         wg, clock, pm = self._full()
         events = []
         drive(wg, pm, clock, ALL_ALIVE, events, ticks=90)
-        ladder = [LAN_DIRECT, OBSERVED_DIRECT, PEER_RELAY, RELAY_TLS]
+        ladder = [LAN_DIRECT, OBSERVED_DIRECT, PUBLIC_DIRECT, PEER_RELAY]
         for t in events:
             if t["kind"] == "promote":
                 assert ladder.index(t["from"]) - ladder.index(t["to"]) == 1
@@ -320,20 +409,21 @@ class TestPromotion:
             peer_relay=True)
         pm.sync(contexts)
         drive(wg, pm, clock, {PR_EP, REL_EP}, events, ticks=40)
-        assert pm.state_snapshot()["b"]["state"] == PEER_RELAY
+        # climbed from the bottom rung to the top of what was ALIVE then
+        assert pm.state_snapshot()["b"]["state"] == PUBLIC_DIRECT
         # the LAN + WAN candidates appear in a later get_peers payload:
         contexts = pm.peer_contexts(
             full_ctx(), local_subnet="192.168.35.0/24", local_ip="192.168.35.5",
             my_nat="eim", exclude_name="me", peer_relay=True)
         retier = pm.sync(contexts)
         assert retier == []      # adding rungs is not a state change
-        assert pm.state_snapshot()["b"]["state"] == PEER_RELAY  # not reset
+        assert pm.state_snapshot()["b"]["state"] == PUBLIC_DIRECT  # not reset
         events.clear()
         drive(wg, pm, clock, ALL_ALIVE, events, ticks=30)
         promotes = [(t["from"], t["to"]) for t in events
                     if t["kind"] == "promote"]
-        assert (PEER_RELAY, OBSERVED_DIRECT) in promotes
-        assert (RELAY_TLS, OBSERVED_DIRECT) not in promotes   # no skip
+        assert (PUBLIC_DIRECT, OBSERVED_DIRECT) in promotes
+        assert (PEER_RELAY, OBSERVED_DIRECT) not in promotes   # no skip
         assert pm.state_snapshot()["b"]["state"] in (OBSERVED_DIRECT, LAN_DIRECT)
 
     def test_dead_lower_rung_never_demotes_better_settled_state(self):
@@ -371,7 +461,7 @@ class TestPromotionEvidenceInsufficient:
             wg.handshake[PUB] = int(clock.t)  # fresh handshakes, NO rx growth
             events.extend(pm.tick())
         assert [t["kind"] for t in events] == []
-        assert pm.state_snapshot()["b"]["state"] == RELAY_TLS
+        assert pm.state_snapshot()["b"]["state"] == PEER_RELAY
 
     def test_transfer_without_handshake_never_promotes(self):
         wg, clock, pm = self._full()
@@ -383,7 +473,7 @@ class TestPromotionEvidenceInsufficient:
             wg.endpoint[PUB] = pm.aims().get("b")
             events.extend(pm.tick())
         real = [(t["from"], t["to"]) for t in events if t["from"] != t["to"]]
-        assert real == [(RELAY_TLS, BLOCKED)]   # exhausted, not promoted
+        assert real == [(PEER_RELAY, BLOCKED)]   # exhausted, not promoted
         assert "promote" not in {t["kind"] for t in events}
 
     def test_hold_below_threshold_does_not_commit(self):
@@ -405,24 +495,25 @@ class TestPromotionEvidenceInsufficient:
             feed(wg, pm, clock, alive)
             events.extend(pm.tick())
 
-        # 1) settle on PEER_RELAY with WAN dead
-        for _ in range(60):
-            step({PR_EP, REL_EP})
-            if pm.state_snapshot()["b"]["state"] == PEER_RELAY:
-                break
-        assert pm.state_snapshot()["b"]["state"] == PEER_RELAY
-        events.clear()
-        # 2) WAN briefly alive: attempt starts, then WAN dies before the
-        #    hold completes -> the probe collapses (retry_failed, x2 cooldown)
-        step(ALL_ALIVE)
-        for _ in range(20):
-            step({PR_EP, REL_EP})
-            if any(t["kind"] == "retry_failed" for t in events):
-                break
+        # 1) settled on the bottom rung (PEER_RELAY) with everything above
+        #    dead: the first upward attempt collapses (retry_failed) and
+        #    doubles the attempt cooldown 10 -> 20.
+        for _ in range(6):
+            step({PR_EP})
         assert any(t["kind"] == "retry_failed" for t in events)
         assert pm.state_snapshot()["b"]["state"] == PEER_RELAY
-        # 3) WAN comes back at once: the retry must WAIT the doubled
-        #    cooldown — one probe interval later nothing has been aimed
+        events.clear()
+        # 2) PUBLIC_DIRECT alive for one probe, dead before the 30 s hold
+        #    completes: the aim collapses again (retry_failed, cooldown
+        #    20 -> 40) and the STATE never moved.
+        step(ALL_ALIVE)
+        for _ in range(6):
+            step({PR_EP})
+        assert any(t["kind"] == "retry_failed" for t in events)
+        assert pm.state_snapshot()["b"]["state"] == PEER_RELAY
+        # 3) PUBLIC_DIRECT comes back at once: the retry must WAIT the
+        #    doubled (now 40 s) cooldown — one probe interval later
+        #    nothing has been aimed above the settled rung.
         step(ALL_ALIVE)
         assert pm.aims() == {"b": PR_EP}
         assert [t for t in events if t["kind"] == "promote"] == []
@@ -431,7 +522,7 @@ class TestPromotionEvidenceInsufficient:
             step(ALL_ALIVE)
             if any(t["kind"] == "promote" for t in events):
                 break
-        assert (PEER_RELAY, OBSERVED_DIRECT) in [
+        assert (PEER_RELAY, PUBLIC_DIRECT) in [
             (t["from"], t["to"]) for t in events if t["kind"] == "promote"]
 
     def test_demote_needs_demote_after_consecutive_failures(self):
@@ -448,8 +539,10 @@ class TestPromotionEvidenceInsufficient:
         events.extend(pm.tick())
         assert len(events) == 1
         assert (events[0]["from"], events[0]["to"], events[0]["kind"]) == \
-            (RELAY_TLS, BLOCKED, "exhausted")
+            (PEER_RELAY, BLOCKED, "exhausted")
         assert events[0]["evidence"]["consecutive_failures"] == DEMOTE_AFTER
+        # R10 D1: terminal BLOCKED always carries an honest reason
+        assert pm.state_snapshot()["b"]["blocked_reason"] == "all_rungs_dead"
 
 
 # ---------------------------------------------------------------------------
@@ -461,7 +554,7 @@ class TestDemotion:
         wg = FakeWG()
         clock = Clock(1000.0)
         pm = mgr(wg, clock, **FAST)
-        sync_full(pm)
+        sync_full(pm, lan_ctx=True)      # R10: LOCAL-FIRST starts at the top
         events = []
         drive(wg, pm, clock, ALL_ALIVE, events, ticks=80)
         assert pm.state_snapshot()["b"]["state"] == LAN_DIRECT
@@ -501,9 +594,9 @@ class TestDemotion:
         real = [(t["from"], t["to"]) for t in events if t["from"] != t["to"]]
         # down the ladder rung by rung, then terminal — each pair once
         assert real == [(LAN_DIRECT, OBSERVED_DIRECT),
-                        (OBSERVED_DIRECT, PEER_RELAY),
-                        (PEER_RELAY, RELAY_TLS),
-                        (RELAY_TLS, BLOCKED)]
+                        (OBSERVED_DIRECT, PUBLIC_DIRECT),
+                        (PUBLIC_DIRECT, PEER_RELAY),
+                        (PEER_RELAY, BLOCKED)]
         assert pm.state_snapshot()["b"]["state"] == BLOCKED
         # further 10 min fully dead: NO more events (no rung<->blocked sawtooth)
         events.clear()
@@ -513,22 +606,22 @@ class TestDemotion:
         rec = []
         for _ in range(30):
             clock.advance(10)
-            feed(wg, pm, clock, {REL_EP})
+            feed(wg, pm, clock, {PR_EP})
             rec.extend(pm.tick())
             if [t for t in rec if t["from"] != t["to"]]:
                 break
         assert [(t["from"], t["to"], t["kind"]) for t in rec
                 if t["from"] != t["to"]] == \
-            [(BLOCKED, RELAY_TLS, "recover")]
-        assert pm.state_snapshot()["b"]["state"] == RELAY_TLS
+            [(BLOCKED, PEER_RELAY, "recover")]
+        assert pm.state_snapshot()["b"]["state"] == PEER_RELAY
 
     def test_stable_direct_no_transitions_1h_soak(self):
         wg = FakeWG()
         clock = Clock(1000.0)
         pm = mgr(wg, clock, **FAST)
-        sync_full(pm)
+        sync_full(pm, lan_ctx=True)      # R10: starts at LAN_DIRECT
         events = []
-        drive(wg, pm, clock, ALL_ALIVE, events, ticks=100)   # climb
+        drive(wg, pm, clock, ALL_ALIVE, events, ticks=100)   # stay at top
         pm.take_transitions()
         total = 0
         for _ in range(360):                                  # 1 h at 10 s
@@ -559,12 +652,15 @@ class TestFlapSuppression:
         for i in range(360):
             clock.advance(10)
             phase = i % 9                                      # 40/50 s cycle
-            alive = {PR_EP, REL_EP} if phase < 4 else {REL_EP}
+            # bottom rung (PEER_RELAY) always alive; the rung above
+            # (PUBLIC_DIRECT) alive in 40 s windows — far too short for
+            # the 500 s hold
+            alive = {PR_EP, REL_EP} if phase < 4 else {PR_EP}
             feed(wg, pm, clock, alive)
             events.extend(pm.tick())
         real = [t for t in events if t["from"] != t["to"]]
         assert real == [], "pre-hold flapping must never move state"
-        assert pm.state_snapshot()["b"]["state"] == RELAY_TLS
+        assert pm.state_snapshot()["b"]["state"] == PEER_RELAY
         retry = [t for t in events if t["kind"] == "retry_failed"]
         assert retry, "failed promotion attempts must be evidenced"
         cooldowns = sorted({t["evidence"]["cooldown"] for t in retry})
@@ -597,9 +693,10 @@ class TestFlapSuppression:
             % (len(real), 2 * max_cycles))
         gaps = [b[2] - a[2] for a, b in zip(real, real[1:])]
         assert all(g >= 20 for g in gaps), "transitions closer than cooldown"
-        # never entered BLOCKED while RELAY was alive, never skipped a rung
+        # never entered BLOCKED while the bottom rungs were alive, never
+        # skipped a rung
         assert all(t["to"] != BLOCKED for t in events)
-        ladder = [LAN_DIRECT, OBSERVED_DIRECT, PEER_RELAY, RELAY_TLS]
+        ladder = [LAN_DIRECT, OBSERVED_DIRECT, PUBLIC_DIRECT, PEER_RELAY]
         for t in events:
             if t["kind"] in ("promote", "demote"):
                 assert abs(ladder.index(t["from"]) - ladder.index(t["to"])) == 1
@@ -628,21 +725,22 @@ def _all_scenarios():
     sync_full(pm)
     drive(wg, pm, clock, set(), [], ticks=360)
     drain(pm)
-    # 3) climb then watch the world die rung by rung, recover, die again
+    # 3) LOCAL-FIRST from the top, then watch the world die rung by rung,
+    #    recover and climb all the way back, then die again
     wg, clock = FakeWG(), Clock(1000.0)
     pm = mgr(wg, clock, **FAST)
-    sync_full(pm)
-    drive(wg, pm, clock, ALL_ALIVE, [], ticks=90)
+    sync_full(pm, lan_ctx=True)
+    drive(wg, pm, clock, ALL_ALIVE, [], ticks=30)
     for alive in ({WAN_EP, PR_EP, REL_EP}, {PR_EP, REL_EP}, {REL_EP}, set()):
         drive(wg, pm, clock, alive, [], ticks=60)
     drain(pm)
-    drive(wg, pm, clock, ALL_ALIVE, [], ticks=10)
-    drive(wg, pm, clock, set(), [], ticks=100)
+    drive(wg, pm, clock, ALL_ALIVE, [], ticks=60)    # recover + climb back
+    drive(wg, pm, clock, set(), [], ticks=100)       # and exhaust again
     drain(pm)
-    # 4) flapping top rung 1 h
+    # 4) flapping top rung 1 h (down from the local-first top)
     wg, clock = FakeWG(), Clock(1000.0)
     pm = mgr(wg, clock, **FAST)
-    sync_full(pm)
+    sync_full(pm, lan_ctx=True)
     for i in range(360):
         clock.advance(10)
         alive = ALL_ALIVE if (i // 6) % 2 == 0 else {PR_EP, REL_EP}
@@ -672,10 +770,11 @@ class TestFullMatrix:
             "illegal ladder jumps observed: %s" % sorted(seen & set(DENIED_PAIRS))
 
     def test_denied_matrix_is_complete(self):
-        # sanity: the two halves really partition all 36 pairs (6-rung ladder;
-        # these scenarios never surface a RELAY_UDP rung, so all RELAY_UDP
-        # pairs fall on the denied side of the partition by construction)
-        assert len(ALLOWED_PAIRS) + len(DENIED_PAIRS) == len(all_pairs()) == 36
+        # sanity: the two halves really partition all 49 pairs (7-entry
+        # ladder; these scenarios never surface RELAY_UDP/RELAY_TLS rungs,
+        # so all their pairs fall on the denied side of the partition by
+        # construction)
+        assert len(ALLOWED_PAIRS) + len(DENIED_PAIRS) == len(all_pairs()) == 49
 
 
 # ---------------------------------------------------------------------------
@@ -688,17 +787,17 @@ class TestRetier:
         pm = mgr(wg, clock, **FAST)
         sync_full(pm)
         drive(wg, pm, clock, {PR_EP, REL_EP}, [], ticks=40)
-        assert pm.state_snapshot()["b"]["state"] == PEER_RELAY
+        assert pm.state_snapshot()["b"]["state"] == PUBLIC_DIRECT
         pm.take_transitions()
-        # LAN + peer_relay endpoints disappear from the payload
+        # the PUBLIC + OBSERVED endpoints disappear from the payload
         p = full_ctx()
-        p[0].pop("peer_relay_endpoint")
-        p[0].pop("local_endpoint")
+        p[0].pop("endpoint")            # PUBLIC_DIRECT vanishes
+        p[0].pop("observed_endpoint")   # ...and so does OBSERVED_DIRECT
         pm.sync(pm.peer_contexts(p, my_nat="eim", exclude_name="me",
                                  peer_relay=True))
         real = [(t["from"], t["to"], t["kind"]) for t in pm.take_transitions()]
-        assert real == [(PEER_RELAY, RELAY_TLS, "retier")]
-        assert pm.state_snapshot()["b"]["aim_endpoint"] == REL_EP
+        assert real == [(PUBLIC_DIRECT, PEER_RELAY, "retier")]
+        assert pm.state_snapshot()["b"]["aim_endpoint"] == PR_EP
 
     def test_all_endpoints_vanishing_exhausts_once(self):
         wg, clock = FakeWG(), Clock(1000.0)
@@ -707,7 +806,7 @@ class TestRetier:
         pm.sync(pm.peer_contexts([{"name": "b", "pubkey": PUB}],
                                  exclude_name="me"))
         real = [(t["from"], t["to"], t["kind"]) for t in pm.take_transitions()]
-        assert real == [(RELAY_TLS, BLOCKED, "exhausted")]
+        assert real == [(PEER_RELAY, BLOCKED, "exhausted")]
 
 
 class TestTickSpacing:
@@ -732,19 +831,19 @@ class TestReporting:
     def test_snapshot_carries_tier_ladder_evidence_for_dashboard(self):
         wg, clock = FakeWG(), Clock(1000.0)
         pm = mgr(wg, clock, **FAST)
-        # two-rung ladder (DERP + PEER_RELAY): after the climb the state is
-        # settled at the top, so last_transition remains the promote
+        # two-rung ladder (PUBLIC + PEER_RELAY): after the climb the state
+        # is settled at the top, so last_transition remains the promote
         pm.sync(pm.peer_contexts(full_ctx(lan=None, wan=None), my_nat="eim",
                                  exclude_name="me", peer_relay=True))
         drive(wg, pm, clock, {PR_EP, REL_EP}, [], ticks=40)
         snap = pm.state_snapshot()["b"]
-        assert snap["state"] == PEER_RELAY
+        assert snap["state"] == PUBLIC_DIRECT
         assert snap["last_transition"]["kind"] == "promote"
         ev = snap["evidence"]
-        assert ev["tier"] == PEER_RELAY
+        assert ev["tier"] == PUBLIC_DIRECT
         assert ev["last_handshake_age"] is not None
         assert ev["rx_bytes"] is not None
-        assert ev["endpoint"] == PR_EP
+        assert ev["endpoint"] == REL_EP
         assert snap["netcheck"] is None      # S4c fills this in
         # JSON-serialisable end to end (report_path ships it over the wire)
         import json

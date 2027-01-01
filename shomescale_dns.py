@@ -21,6 +21,7 @@ import ipaddress
 import logging
 import selectors
 import socket
+import typing
 import struct
 import time
 
@@ -447,9 +448,12 @@ class DNSServer:
         try:
             while self.running:
                 for key, _ in sel.select(0.5):
+                    # R11-Q5: selectors types fileobj as int|HasFileno;
+                    # these are the sockets registered above.
+                    sock = typing.cast("socket.socket", key.fileobj)
                     if key.data == "udp":
                         try:
-                            data, addr = key.fileobj.recvfrom(65535)
+                            data, addr = sock.recvfrom(65535)
                         except OSError:
                             continue
                         try:
@@ -459,12 +463,12 @@ class DNSServer:
                             continue
                         if response:
                             try:
-                                key.fileobj.sendto(response, addr)
+                                sock.sendto(response, addr)
                             except OSError:
                                 pass
                     elif key.data == "tcp":
                         try:
-                            conn, addr = key.fileobj.accept()
+                            conn, addr = sock.accept()
                         except OSError:
                             continue
                         # Short-lived queries; handled inline (one

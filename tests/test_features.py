@@ -54,7 +54,13 @@ class TestEffectiveString:
         port_mapping — a dict repr inside the comma-separated contract
         breaks the split(",")-sorted invariant (full-suite red at t_41fd6347)."""
         s = effective_feature_set(load_features(None))
-        assert "port_spray=off" in s            # default OFF
+        # R10 D3: defaults are no longer all-off. adaptive_path is the
+        # first default-on dataplane feature; port_spray rides with it
+        # (still inert without nat_traversal, clamps unchanged). The
+        # rendering contract itself (comma-safe scalar flattening) is
+        # what this test pins.
+        assert "port_spray=on" in s             # default ON as of R10
+        assert "adaptive_path=on" in s
         assert "{" not in s and "}" not in s    # no dict-repr leakage
         f = load_features(None)
         f["port_spray"]["enabled"] = True

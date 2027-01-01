@@ -15,10 +15,14 @@ import pytest
 REPO = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 NS = "sh-r8ep"
 
-pytestmark = pytest.mark.skipif(
+pytestmark = [
+    pytest.mark.netns,
+    pytest.mark.skipif(
     not (os.geteuid() == 0 and shutil.which("ip")
          and os.environ.get("SHOMESCALE_NETNS_TESTS") == "1"),
-    reason="needs root + iproute2 + SHOMESCALE_NETNS_TESTS=1")
+    reason="needs root + iproute2 + SHOMESCALE_NETNS_TESTS=1"
+    )
+]
 
 
 def _ip(*args, check=True):

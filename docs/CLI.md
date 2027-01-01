@@ -36,10 +36,10 @@ are scoped under their parent (`lock status` ≠ `dns status` ≠
 | `rotate` | Client-driven node-key rotation proving BOTH keys | — | Routine churn + expired-key re-auth (R2.2) |
 | `start` | Start the mesh client (`--bg` daemonizes) | — | `--safe-mode`, `--encrypt-state` (TPM), `--ephemeral` |
 | `stop` | Stop the client daemon | — | Idempotent |
-| `status` | Node/daemon state + health array | `--json` | Offline-capable; shows lock-locked-out peers |
+| `status` | Node/daemon state + health array | `--json` | Offline-capable; shows lock-locked-out peers; **R10-DIAG:** `--json` carries the `paths` block (per-peer rung, endpoint, handshake/transfer ages, reasons, bounded transition history, per-rung thresholds) and text mode prints a one-line ladder posture — see [PATH-DIAGNOSTICS.md](PATH-DIAGNOSTICS.md) |
 | `metrics` | P7 metrics snapshot: `print`, `write` a node-exporter textfile | textfile | Prometheus node-exporter textfile collector |
 | `flows` | P8 opt-in local flow visibility (off by default) | `--json` | `--export/--ingest/--reconcile` peer reports |
-| `diag` | Read-only dataplane diagnostics | — | Features, netcheck cache, port-map posture, route diff, route-HA |
+| `diag` | Read-only dataplane diagnostics | — | Features, netcheck cache, port-map posture, route diff, route-HA, connection ladder with per-peer `why:`/`history:`/`kick:` lines (R10-DIAG; see [PATH-DIAGNOSTICS.md](PATH-DIAGNOSTICS.md)) |
 | `lock` | R2.6 tailnet lock: `init`, `status`, `sign`, `add`, `remove`, `disable`, `local-disable`, `local-enable`, `verify` | — | `verify` exits 1 on divergence; `init` prints disablement secrets ONCE |
 | `serve` | Publish a LOCAL service to the tailnet over HTTPS (R2.8) | — | Target: `serve <port>` or `serve status`; remove via `--remove NAME` |
 | `ssh` | SSH to a mesh host with a short-lived coordinator-signed cert (R5.1) | — | Pass extra ssh args after `--`; `--print-cert`, `--request-only` |

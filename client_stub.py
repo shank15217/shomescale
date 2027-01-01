@@ -33,7 +33,6 @@ import json
 import logging
 import os
 import shutil
-import subprocess
 
 import shared
 
@@ -51,13 +50,12 @@ def default_runner(argv):
 
     Deliberately narrow: this module only ever shells out to ``ip`` for
     address placement on loopback. Tests inject their own runner (P3
-    fake-world pattern) and assert the exact command sequence.
+    fake-world pattern) and assert the exact command sequence. The
+    shared facade bounds every call (R11-Q1): a hung ``ip`` returns
+    (124, msg) instead of wedging the apply loop.
     """
-    try:
-        proc = subprocess.run(argv, capture_output=True, text=True)
-    except OSError as e:                     # ip missing
-        return 127, str(e)
-    return proc.returncode, (proc.stdout + proc.stderr)
+    return shared.tool_runner(argv, timeout=shared.TOOL_TIMEOUT_DEFAULT,
+                              stderr="always")
 
 
 def _load_state(path=None):

@@ -31,3 +31,20 @@ This produces the combined client + coordinator package for the current version:
 
 The reference deployment is a Debian coordinator (directory service) plus Debian clients.
 See [PACKAGING.md](PACKAGING.md) for service lifecycle, state durability, upgrade, and restore.
+
+## Merge-blocking quality gates (R11-Q5/Q6/Q7)
+
+A release candidate must have CI green on **all** of the following; each is
+mechanical and requires no judgement at release time:
+
+| Gate | Command | Blocks merge when |
+| --- | --- | --- |
+| Ruff (style + security subset) | `ruff check .` | any violation of `E,F,W,B` or the enabled `S` subset — includes **S202** (tarfile.extractall), S108 (/tmp literals), S110/S112 (silent handlers), S324, S608. Triaged sites carry `# noqa: Snnn reason="…"`; a *new* violation of an allowlisted line is still reported. |
+| mypy baseline | `mypy .` | any error under the shipped `[tool.mypy]` config |
+| mypy ratchet | `pytest tests/test_type_gate.py` | `mypy --check-untyped-defs` exceeds `ci/type_ratchet.json` (per file + error code, shrink-only). Regenerate only to record reductions. |
+| grep gates | `bash ci/grep_gates.sh` | G1b/G5/G7 regressions (G1 is a schema-walk tripwire by design) |
+
+S202 policy: extraction of operator-supplied archives must go through
+`shomescale_lifecycle._safe_extract` (traversal + non-regular-member
+refusal + `filter="data"`); a raw `tarfile.extractall` outside it is a
+release blocker.

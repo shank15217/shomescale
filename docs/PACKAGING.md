@@ -112,3 +112,19 @@ not applied" instead of the daemon exiting.
   same uuid is detected server-side on the next authenticated heartbeat,
   not here (no server call in the restore path by design — restore must
   work during a control-plane outage).
+
+## WireGuard bootstrap on RHEL-8-family (R10-M8)
+
+`shomescale` client install can bootstrap WireGuard on RHEL/Rocky/CentOS/
+Alma 8 by adding the EPEL-8 and elrepo-8 release packages. That path is a
+**convenience, not a supported production channel**:
+
+* Both release RPMs are downloaded to a temp dir, the vendor GPG key is
+  imported, and `rpm --checksig` must report `digests signatures OK`
+  before the verified **local** copy is installed (fail-closed; nothing
+  is installed on any verification failure). This is trust-on-first-use
+  on the key material — stricter hosts should provision the repos out of
+  band.
+* Fleet/production installs should pre-provision `wireguard-tools` +
+  `kmod-wireguard` through their own repo management and treat this
+  bootstrap as unsupported. EL9+ needs no third-party repo at all.

@@ -47,11 +47,12 @@ import hashlib
 import json
 import os
 import secrets
-import tempfile
 import threading
 import time
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
+
+from shared import atomic_write as shared_atomic_write
 
 AUDIT_FILE = "audit.jsonl"
 ANCHOR_FILE = "audit.anchor.json"
@@ -285,17 +286,6 @@ resolve_time = _resolve_time
 # Low-level file helpers
 # ---------------------------------------------------------------------------
 
-def _fsync_dir(path: str) -> None:
-    try:
-        fd = os.open(os.path.dirname(os.path.abspath(path)) or ".", os.O_RDONLY)
-        try:
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-    except OSError:
-        pass
-
-
 def _read_lines(path: str) -> List[str]:
     if not os.path.exists(path):
         return []
@@ -320,21 +310,9 @@ def _tail_line(path: str) -> Optional[str]:
 
 
 def _atomic_write(path: str, data: str) -> None:
-    d = os.path.dirname(os.path.abspath(path)) or "."
-    fd, tmp = tempfile.mkstemp(dir=d, prefix=".tmp-audit-")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(data)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp, path)
-    except BaseException:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        raise
-    _fsync_dir(path)
+    # R11-Q4: single shared atomic writer (temp was already mkstemp +
+    # fsync + dir fsync; now also 0600-before-rename like everything else).
+    shared_atomic_write(path, data, mode=0o600, fsync_dir=True)
 
 
 # ---------------------------------------------------------------------------

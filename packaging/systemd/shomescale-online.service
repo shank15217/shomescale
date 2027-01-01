@@ -7,7 +7,14 @@ Before=shomescale-online.target
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-ExecStart=/usr/bin/shomescale wait --timeout 300
+# R10-M10 (audit t_1122cfc9 §1/M10): the online wait is 300 s by default
+# but OVERRIDABLE without editing this unit: drop in
+#   /etc/systemd/system/shomescale-online.service.d/timeout.conf
+#   [Service]
+#   Environment=SHOMESCALE_WAIT_TIMEOUT=600
+# (read by `shomescale wait` when --timeout is not given on the line).
+Environment=SHOMESCALE_WAIT_TIMEOUT=300
+ExecStart=/usr/bin/shomescale wait
 
 [Install]
 WantedBy=multi-user.target

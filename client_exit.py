@@ -116,16 +116,37 @@ _PROBE_SRC = (
 
 
 def default_runner(cmd: Sequence[str]) -> "subprocess.CompletedProcess":
-    return subprocess.run([str(c) for c in cmd], capture_output=True,
-                          text=True)
+    """Bounded one-shot runner (R11-Q1).
+
+    Keeps the CompletedProcess contract (callers read .returncode/.stdout/
+    .stderr): a timed-out tool is reaped by shared.run_tool and mapped to
+    a synthetic rc=124 result instead of raising, so no apply loop can
+    wedge on a stuck iproute2/wg command.
+    """
+    import shared
+    try:
+        return shared.run_tool(cmd, timeout=shared.TOOL_TIMEOUT_DEFAULT,
+                               capture_output=True, text=True)
+    except shared.ToolTimeout as e:
+        return subprocess.CompletedProcess(list(cmd), 124, "", str(e))
 
 
-def netns_runner(ns: str) -> Runner:
-    """A runner that executes every command inside network namespace ``ns``."""
+def netns_runner(ns: str,
+                 timeout: float = 20.0) -> Runner:
+    """A runner that executes every command inside network namespace ``ns``.
+
+    Every command is bounded (R11-Q1); a timed-out command comes back as
+    rc=124 (child killed), mirroring default_runner's failure contract.
+    """
     def run(cmd: Sequence[str]) -> "subprocess.CompletedProcess":
-        return subprocess.run(["ip", "netns", "exec", ns]
-                              + [str(c) for c in cmd],
-                              capture_output=True, text=True)
+        import shared
+        try:
+            return shared.run_tool(["ip", "netns", "exec", ns]
+                                   + [str(c) for c in cmd],
+                                   timeout=timeout,
+                                   capture_output=True, text=True)
+        except shared.ToolTimeout as e:
+            return subprocess.CompletedProcess(list(cmd), 124, "", str(e))
     return run
 
 
@@ -1422,6 +1443,23 @@ def enable_exit_serving(*, privkey: str, exit_ip: str,
                              "re-apply)"
                              % (EXIT_INTERFACE, live_port, listen_port)]}
 
+    # R10-M3 (audit t_1122cfc9): two WireGuard interfaces in one network
+    # namespace cannot bind the same UDP listen port — with both defaults
+    # (51820) a co-located mesh member + exit server dies inside
+    # wg-quick-up. Refuse LOUDLY before touching anything, with the
+    # documented split recipe (the mesh keeps the well-known port; the
+    # exit moves off it).
+    mesh_port = _mesh_listen_port(run)
+    if mesh_port is not None and mesh_port == int(listen_port):
+        return {"ok": False, "refused": True,
+                "failures": [
+                    "mesh interface %s already binds UDP %d — one host "
+                    "cannot serve the exit on the same listen port; "
+                    "re-run serve enable with a different port "
+                    "(e.g. --listen-port %d, docs/EXIT-NODES.md "
+                    "'Co-located mesh + exit')"
+                    % (MESH_INTERFACE, mesh_port, int(listen_port) + 1)]}
+
     # Remember the sysctls the contract will change, so teardown restores
     # THIS node's prior values instead of guessing. RE-APPLY POISONING
     # GUARD (S4-D-2): after the first apply the CURRENT value of a GLOBAL
@@ -1558,6 +1596,22 @@ def enable_exit_serving(*, privkey: str, exit_ip: str,
 
 def _serve_listen_port(run: Runner) -> Optional[int]:
     out = run(["wg", "show", EXIT_INTERFACE]).stdout or ""
+    m = re.search(r"listening port:\s*(\d+)", out)
+    return int(m.group(1)) if m else None
+
+
+#: The mesh interface name the client daemon programs (docs convention).
+MESH_INTERFACE = "wg0"
+
+
+def _mesh_listen_port(run: Runner, iface: str = MESH_INTERFACE) -> Optional[int]:
+    """Live UDP listen port of the MESH interface, or None when wg0 is
+    absent. The reported ``interface:`` name is verified before trusting
+    the port line — ``wg show`` output for another interface (or a
+    harness echo) must never be read as mesh state (R10-M3)."""
+    out = run(["wg", "show", iface]).stdout or ""
+    if not re.search(r"^interface:\s*%s$" % re.escape(iface), out, re.M):
+        return None
     m = re.search(r"listening port:\s*(\d+)", out)
     return int(m.group(1)) if m else None
 

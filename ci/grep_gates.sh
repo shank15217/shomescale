@@ -66,15 +66,48 @@ else
   echo "G1 PASS (tripwire clear)"; echo "G1 schema-walk required"
 fi
 
-echo "== G7: atomic state writes (live state paths only via os.replace) =="
+echo "== G7: atomic state writes (R11-Q4: keyed on the shared helper) =="
 # Tripwire on the known live-state writers (client.py _save_config,
 # client_daemon.py _persist_config + revocation wipe — all three QA-L DEP
 # sites). If a destination variable is renamed, the authoritative check is
-# the pytest static gate, not this grep.
+# the pytest static gate (tests/test_atomic_write_policy.py + the
+# inspect-based row in tests/test_p9_service_lifecycle.py), not this grep.
 if grep -nE 'open\([[:space:]]*(path|config_file|st|state_path)[[:space:]]*,[[:space:]]*"w"' client.py client_daemon.py shomescaled.py; then
   echo "G7 FAIL (direct write to a live state path)"; fail=1
 else
   echo "G7 PASS (no direct live-path state writes found)"
+fi
+# G7b (R11-Q4): the four consolidated writers MUST go through
+# shared.atomic_write[_json] — no O_TRUNC on a predictable ".tmp", no
+# hand-rolled mkstemp copies in the server state modules. (client_exit.py
+# keeps its fixed ".tmp" names ON PURPOSE: they are sweep-orchestration
+# orphans, see R8-P1C; not in this gate's scope.)
+if grep -nE 'O_TRUNC|mkstemp' shomescale_state.py shomescale_api.py shomescale_audit.py | grep -vE ':[0-9]+:[[:space:]]*(#|def |""")'; then
+  echo "G7b FAIL (hand-rolled atomic write in a consolidated module — use shared.atomic_write)"; fail=1
+else
+  echo "G7b PASS (consolidated writers delegate to shared.atomic_write)"
+fi
+# G7c: the helper itself must exist and be used by all four callers.
+for f in shared.py shomescale_state.py shomescale_api.py shomescale_audit.py; do
+  grep -q "atomic_write" "$f" || { echo "G7c FAIL: $f no longer references shared atomic_write"; fail=1; }
+done
+[ $fail -eq 0 ] && echo "G7c PASS (helper present in all consolidated writers)"
+
+echo "== G8: no operator-LAN IP literals in runtime defaults (R10-M7) =="
+# Tripwire against baked RFC1918 (192.168/16, 172.16/12) literals in VALUE
+# position (assignment/argument) in top-level runtime modules: a private-
+# network default is a deployment assumption that black-holes elsewhere
+# (FALLBACK_UPSTREAM class, audit t_1122cfc9). Comments and docstring
+# examples are fine. The AUTHORITATIVE check is the docstring-aware AST
+# gate tests/test_hardcoded_ip_literals_gate.py (allowlists with reasons).
+# Known grep blind spots (acceptable for a tripwire): continuation lines
+# with no = or ( on the line, and 10/8 (the netns-harness underlay
+# scaffolding uses 10.240/16 by design — audit §5 hygiene backlog).
+G8_PAT='[=(][[:space:]]*\[?[[:space:]]*["'\''](192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.)'
+if grep -nE "$G8_PAT" ./*.py; then
+  echo "G8 FAIL (operator-LAN literal in a runtime default — derive from config/route table or gate via the AST allowlist)"; fail=1
+else
+  echo "G8 PASS (no operator-LAN literals in runtime value position)"
 fi
 
 exit $fail

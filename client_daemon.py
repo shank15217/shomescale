@@ -5,7 +5,9 @@ import json
 import logging
 import os
 import signal
+import subprocess
 import sys
+import threading
 import time
 
 import shared
@@ -24,7 +26,9 @@ from client_features import load_features, log_effective_features
 from client_routes import RouteManager
 from client_router import RouterApplier, enumerate_interfaces, \
     candidate_routes, filter_local_overlaps
-from client_path import HYSTERESIS, PathManager, spray_config
+from client_path import (HYSTERESIS, REFETCH_BURST, REFETCH_MIN_GAP,
+                         RELAY_TIERS, PathManager, spray_config)
+import client_candidates
 import client_nat
 import client_telemetry
 import shomescale_lock as lockmod
@@ -43,6 +47,10 @@ STUB_UI_SHUTDOWN = client_settings_ui.shutdown
 # P3: how often the applied resolver state is re-asserted (DHCP-renew /
 # manager-restart drift recovery).
 DNS_RESYNC_INTERVAL = 60
+
+# R10 (audit t_1122cfc9 §2): single source for the responder-probe wait
+# (was two inline 1.5 s literals on the hello and netcheck-resync paths).
+DNS_PROBE_TIMEOUT = 1.5
 
 
 class PeerRevokedError(RuntimeError):
@@ -440,6 +448,36 @@ def _write_path_state(nat_mgr, config_file, force=False):
         logger.warning("path_state write failed: %s", e)
 
 
+class _RefetchBucket:
+    """R10 decision 7: coalesce transition/roam-driven FORCED netmap
+    refetches per node (audit risk 2: every demote yanking the netmap is
+    a self-inflicted control-plane flap).
+
+    Token bucket: burst ``REFETCH_BURST`` immediate refetches, then at
+    most one per ``REFETCH_MIN_GAP``. A denied take is NOT lost — the
+    natural peer-check cadence re-fetches anyway, and the ladder's own
+    ``wg set`` re-aim already moved the data plane; only a conf rebuild
+    (AllowedIPs changes) waits for the next fetch.
+    """
+
+    def __init__(self, burst=REFETCH_BURST, gap=REFETCH_MIN_GAP,
+                 clock=time.monotonic):
+        self.burst = max(1, int(burst))
+        self.gap = max(1.0, float(gap))
+        self.clock = clock
+        self.tokens = float(self.burst)
+        self.last = self.clock()
+
+    def take(self):
+        now = self.clock()
+        self.tokens = min(self.burst, self.tokens + (now - self.last) / self.gap)
+        self.last = now
+        if self.tokens >= 1.0:
+            self.tokens -= 1.0
+            return True
+        return False
+
+
 def _write_diagnostics(diag, config_file, force=False):
     """R7-T7: persist counters + error ring for ``shomescale diag``.
 
@@ -605,12 +643,47 @@ def _init_observability(config, config_file):
     return metrics, health, paths, flows
 
 
+def _path_metrics(metrics, nat_mgr):
+    """R10-DIAG: bridge the connection ladder into the P7 registry.
+
+    Rebuild pattern: RESET the peer-labelled families, then set from the
+    COMPLETE snapshot — a peer that disappears (or changes rung) never
+    strands a stale series. Runs on the observability tick only; any
+    failure is swallowed (metrics never gate the ladder or the loop)."""
+    if metrics is None or nat_mgr is None:
+        return
+    try:
+        import client_path
+        snap = nat_mgr.state_snapshot()
+        metrics.reset("shomescaled_peer_path_rung")
+        metrics.reset("shomescaled_peer_path_blocked")
+        metrics.reset("shomescaled_peer_handshake_age_seconds")
+        for name, p in snap.items():
+            rung = p.get("state")
+            metrics.set("shomescaled_peer_path_rung",
+                        float(client_path.RUNG_RANK.get(rung, 0)),
+                        {"peer": name})
+            if rung == client_path.BLOCKED:
+                metrics.set("shomescaled_peer_path_blocked", 1.0,
+                            {"peer": name,
+                             "blocked_reason": p.get("blocked_reason")
+                            or "no_path"})
+            age = p.get("handshake_age_s")
+            if isinstance(age, (int, float)):
+                metrics.set("shomescaled_peer_handshake_age_seconds",
+                            float(age), {"peer": name})
+    except Exception as e:
+        logger.debug("path metrics bridge failed: %s", e)
+
+
 def _obs_tick(metrics, health, paths, nat_mgr, apply_state, flows=None,
               diag=None):
     """One observability refresh: gauges, health sync, snapshot files."""
     import shomescale_metrics
     # R7-T7: diagnostic counters ride the same tick as the wg gauges.
     _diag_metrics(metrics, diag)
+    # R10-DIAG: per-peer ladder gauges (rung rank, blocked, hs age).
+    _path_metrics(metrics, nat_mgr)
     if is_up():
         health.clear_code("interface_down")
     else:
@@ -629,9 +702,11 @@ def _obs_tick(metrics, health, paths, nat_mgr, apply_state, flows=None,
         blocked = 0
         if nat_mgr is not None:
             try:
+                # R10-DIAG fix: rung names are UPPERCASE (client_path.
+                # BLOCKED); the old lowercase compare counted nothing.
                 blocked = sum(
                     1 for s in nat_mgr.state_snapshot().values()
-                    if s.get("state") == "blocked")
+                    if s.get("state") == "BLOCKED")
             except Exception:
                 blocked = 0
         online = max(0, len(peers) - blocked)
@@ -719,11 +794,13 @@ def _run_daemon(config, config_file, server_host=None, server_port=None):
     else:
         logger.warning("Local mesh: could not detect LAN IP")
 
-    # Derive subnet from local IP (assume /24 for now)
-    local_subnet = None
-    if local_ip:
-        parts = local_ip.split(".")
-        local_subnet = f"{parts[0]}.{parts[1]}.{parts[2]}.0/24"
+    # R10: derive the REAL interface prefix for the LAN path. The old
+    # "assume /24 for now" guess broke every non-/24 site (a /22 peer on
+    # the same VLAN was demoted to lan_routed at best); the /24 form
+    # survives only as the documented fallback when the netmask cannot be
+    # read (shared with the flap re-derive below via ONE function, so a
+    # DHCP renewal on a /22 can never resurrect the /24 guess).
+    local_subnet = client_candidates.derive_local_subnet(local_ip)
 
     # --- HA state -------------------------------------------------------
     state_dir = os.path.dirname(config_file) or "."
@@ -774,7 +851,10 @@ def _run_daemon(config, config_file, server_host=None, server_port=None):
                          zone_server=(servers_from_config(config) or
                                       [{"host": None}])[0]["host"])
 
-    def _server():
+    def _server() -> "tuple[str, int]":
+        # R11-Q5: the fixed 2-tuple annotation lets mypy verify the
+        # `fetch_my_keys(*_server(), node_id, ...)` unpacks below
+        # (untyped inference here read as variable-arity → call-arg).
         s = failover.active_server
         return s["host"], int(s.get("port", shared.DEFAULT_PORT))
 
@@ -794,7 +874,7 @@ def _run_daemon(config, config_file, server_host=None, server_port=None):
     # (QA-L DNS-14). resync re-asserts the resolver after network
     # changes (DHCP renew) via the active adapter.
     payload_proven = {"ok": False}
-    dns_gate = {"applied": None, "resync_at": 0.0}
+    dns_gate: "dict" = {"applied": None, "resync_at": 0.0}  # R11-Q5 heterogeneous gate state
 
     def _dns_apply_once():
         if dns_gate["applied"] is not None:
@@ -844,7 +924,8 @@ def _run_daemon(config, config_file, server_host=None, server_port=None):
     # declined accept_dns (the UI is where the flip happens). They still
     # ride the P3 connectivity gate — a daemon against an unreachable
     # control plane mutates NOTHING on the host.
-    stub_gate = {"placed": None, "ui": None, "ui_retry_at": 0.0}
+    # R11-Q5: values mix None/float/handle/dict — plain dict on purpose
+    stub_gate: "dict" = {"placed": None, "ui": None, "ui_retry_at": 0.0}
 
     def _stub_state():
         """State document for the settings UI (never raises)."""
@@ -1026,68 +1107,216 @@ def _run_daemon(config, config_file, server_host=None, server_port=None):
     if features.get("subnet_routing"):
         router_applier = RouterApplier(safe_mode=safe_mode)
 
-    # S4: NAT traversal. Off by default => no STUN, no beacon peer, no path
-    # manager; generated wg0.conf is byte-identical to pre-S4.
+    # S4: NAT traversal. nat_traversal off => no STUN, no beacon peer, no
+    # spray. R10 (decision D3): the PATH ENGINE itself is built when
+    # adaptive_path OR nat_traversal is on — adaptive_path defaults ON, so
+    # a stock node runs the local-first ladder with automatic fallback;
+    # the observed "byte-identical with flags off" era ends by contract
+    # (CHANGELOG). safe_mode does not disable the ladder: re-aiming
+    # per-peer endpoints never touches the default route or ip_forward.
     nat_mgr = None
     nat_type = None
     beacon_endpoint = None
     responders = []
-    if features.get("nat_traversal"):
-        responders = config.get("stun_responders") or []
-        if responders:
-            nat_type, evidence = client_nat.classify_nat(
-                responders, local_ip=local_ip)
-            logger.info("NAT classification: %s (%s)", nat_type,
-                        evidence.get("reason"))
-        else:
-            nat_type = client_nat.NAT_UNKNOWN
-            logger.info("nat_traversal on, no stun_responders configured: "
-                        "nat_type=unknown (observed-direct stays off)")
-        beacon_endpoint = (config.get("beacon_endpoint")
-                           or client_nat.beacon_endpoint_for(server_host))
-        # Config trust boundary: an operator typo (or worse) in
-        # beacon_endpoint must never reach wg0.conf raw. Refuse + log and
-        # fall back to the derived server endpoint.
-        canon_beacon = client_nat.canonical_beacon_endpoint(beacon_endpoint)
-        if canon_beacon is None:
-            logger.warning("Ignoring non-canonical beacon_endpoint %r in "
-                           "config; falling back to %s", beacon_endpoint,
-                           client_nat.beacon_endpoint_for(server_host))
-            canon_beacon = client_nat.canonical_beacon_endpoint(
-                client_nat.beacon_endpoint_for(server_host))
-        beacon_endpoint = canon_beacon
-        # D8b: birthday-attack port spraying behind the bounded port_spray
-        # feature (OFF by default). The ladder only marks a DIRECT_WAN
-        # attempt spray-due; client_punch.SprayRunner is the sole sender.
-        # Promotion evidence stays 100% WireGuard handshakes, so spraying
-        # can never fake a direct claim (AC4's guarantee).
-        spray_cfg = spray_config(features.get("port_spray"))
-        nat_mgr = PathManager(interface=shared.WG_INTERFACE, spray=spray_cfg)
+    spray_cfg = None
+    adaptive_on = bool(features.get("adaptive_path"))
+    if adaptive_on or features.get("nat_traversal"):
+        if features.get("nat_traversal"):
+            responders = config.get("stun_responders") or []
+            if responders:
+                nat_type, evidence = client_nat.classify_nat(
+                    responders, local_ip=local_ip)
+                logger.info("NAT classification: %s (%s)", nat_type,
+                            evidence.get("reason"))
+            else:
+                nat_type = client_nat.NAT_UNKNOWN
+                logger.info("nat_traversal on, no stun_responders configured: "
+                            "nat_type=unknown (observed-direct stays off)")
+            beacon_endpoint = (config.get("beacon_endpoint")
+                               or client_nat.beacon_endpoint_for(server_host))
+            # Config trust boundary: an operator typo (or worse) in
+            # beacon_endpoint must never reach wg0.conf raw. Refuse + log and
+            # fall back to the derived server endpoint.
+            canon_beacon = client_nat.canonical_beacon_endpoint(beacon_endpoint)
+            if canon_beacon is None:
+                logger.warning("Ignoring non-canonical beacon_endpoint %r in "
+                               "config; falling back to %s", beacon_endpoint,
+                               client_nat.beacon_endpoint_for(server_host))
+                canon_beacon = client_nat.canonical_beacon_endpoint(
+                    client_nat.beacon_endpoint_for(server_host))
+            beacon_endpoint = canon_beacon
+            # D8b: birthday-attack port spraying behind the bounded
+            # port_spray feature (default ON as of R10, but still requires
+            # nat_traversal to be on — no observed candidates, no spray).
+            # The ladder only marks a DIRECT_WAN attempt spray-due;
+            # client_punch.SprayRunner is the sole sender. Promotion
+            # evidence stays 100% WireGuard handshakes, so spraying can
+            # never fake a direct claim (AC4's guarantee).
+            spray_cfg = spray_config(features.get("port_spray"))
+        # R10 active handshake kick (audit M3a / decision 5): one ping
+        # packet per peer per probe tick toward the peer's MESH address to
+        # force a kernel handshake attempt; completion is then judged on
+        # the next wg-show read. It NEVER promotes anything (AC4) and it
+        # is skipped on relay rungs. No internal_ip in the netmap => no
+        # kick (the handshake_max_age backstop still detects death).
+        def _kick_peer(peer_name, internal_ip):
+            # Reply bool matters: real kernel WG does not re-handshake on
+            # pings, so a ping answer is the kick's live-path evidence.
+            try:
+                r = subprocess.run(
+                    ["ping", "-c", "1", "-W", "1", str(internal_ip)],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    timeout=2)
+                return r.returncode == 0
+            except Exception as e:  # noqa: BLE001 — kick is best-effort
+                logger.debug("handshake kick to %s failed: %s",
+                             internal_ip, e)
+                return False
+
+        nat_mgr = PathManager(interface=shared.WG_INTERFACE,
+                              spray=spray_cfg, kicker=_kick_peer,
+                              profile=config.get("path_profile") or "desktop")
+        logger.info("adaptive path engine ON (adaptive_path=%s, "
+                    "nat_traversal=%s, path_profile=%s) — local-first "
+                    "ladder with automatic fallback",
+                    adaptive_on, bool(features.get("nat_traversal")),
+                    config.get("path_profile") or "desktop")
         if spray_cfg:
             logger.info("port_spray on: bounded birthday spray "
                         "(budget=%d pps=%.1f max_peers=%d)",
                         spray_cfg["budget"], spray_cfg["rate"],
                         spray_cfg["max_peers"])
 
-    # R6.2b: option-B relay -> ladder bridge (RELAY_UDP candidates).
-    # Built ONLY when the node config carries relay_b = {"endpoint":
-    # "host:port"}; behaviour is otherwise identical to before. Bind
-    # challenges are fetched over the same authenticated peer-envelope
-    # RPC as every other node call; until the server side of
-    # `relayb_challenge` lands the fetcher returns None => binds are
-    # refused => the ladder never grows the rung (fail-closed, see
-    # client_relayb's module docstring).
+    # R6.2b/R10-IMPL-RELAY: option-B relay -> ladder bridge (RELAY_UDP
+    # candidates). R10 moved the endpoint source from "hand-edited
+    # config.json at startup" to the RelayBService precedence chain:
+    # netmap-distributed relay_b.endpoint (wins) > config.relay_b.endpoint
+    # (operator override) > cached last-known-good (directory outage must
+    # not kill the tier). The service is built unconditionally and stays
+    # inert until an endpoint exists; capability announcement and the
+    # ladder call sites keep their old shape. PATH-card note
+    # (t_622988db): ticking this OUTSIDE the nat_mgr gate (adaptive_path
+    # de-nesting, audit §4.4) is yours — the service itself is gate-free.
     relay_b_bridge = None
-    if nat_mgr and config.get("relay_b"):
+    try:
+        import client_relayb
+        relay_b_bridge = client_relayb.RelayBService(
+            config,
+            os.path.join(state_dir, client_relayb.RELAYB_CACHE_FILE),
+            lambda vni, my, peer: client_relayb.control_channel_challenge(
+                send_request, active_host, active_port, peer_auth,
+                vni, my, peer))
+    except Exception as e:
+        logger.error("relay_b service unusable: %s", e)
+
+    # --- R10 path engine thread + link watch (t_622988db) ------------------
+    # The production ladder cadence (PROBE_INTERVAL=10 s, plus an
+    # immediate wg-level re-aim the moment an aim changes) cannot ride the
+    # 30 s heartbeat loop — that mismatch is half of the measured
+    # 240-290 s mid-session detection. A dedicated daemon thread therefore
+    # owns ``tick()`` + ``sync_aims()``; the main loop keeps report_path
+    # (R7-T6 coalescing), diagnostics, and the BOUNDED forced refetch
+    # (decision 7). The thread touches nat_mgr only through its
+    # public methods (client_path documents the main-loop sync()/tick()
+    # interleaving; both iterate over copies).
+    path_q = {"events": [], "link": False, "lock": threading.Lock()}
+    path_stop = threading.Event()
+    refetch_bucket = _RefetchBucket()
+
+    def _path_wg_set_endpoint(pubkey, endpoint):
+        """Fast re-aim between netmap syncs: move the kernel peer to the
+        ladder's current aim WITHOUT rewriting wg0.conf. Auth is unchanged
+        (the peer is still keyed by PublicKey); re-aiming at a wrong
+        address yields no handshake, which is exactly the evidence the
+        ladder then acts on — no spoofing surface is added."""
         try:
-            import client_relayb
-            relay_b_bridge = client_relayb.RelayBBridge.from_config(
-                config,
-                lambda vni, my, peer: client_relayb.control_channel_challenge(
-                    send_request, active_host, active_port, peer_auth,
-                    vni, my, peer))
-        except ValueError as e:
-            logger.error("relay_b configured but unusable: %s", e)
+            subprocess.run(
+                ["wg", "set", shared.WG_INTERFACE, "peer", pubkey,
+                 "endpoint", endpoint],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                timeout=5)
+        except Exception as e:
+            logger.debug("path re-aim wg set peer failed (%s): %s",
+                         endpoint, e)
+
+    def _path_loop():
+        while not path_stop.is_set():
+            try:
+                transitions = nat_mgr.tick()
+            except Exception as e:
+                logger.error("Path manager tick failed: %s", e)
+                transitions = []
+            if transitions:
+                # publish FIRST: the main loop's report/diag drain must
+                # not sit behind the state-file write or the log pass
+                with path_q["lock"]:
+                    path_q["events"].extend(transitions)
+            try:
+                nat_mgr.sync_aims(_path_wg_set_endpoint)
+            except Exception as e:
+                logger.error("Path aim apply failed: %s", e)
+            try:
+                _write_path_state(nat_mgr, config_file,
+                                  force=bool(transitions))
+            except Exception as e:
+                logger.debug("path_state tick write failed: %s", e)
+            if transitions:
+                for t in transitions:
+                    logger.info("PATH %s: %s -> %s kind=%s evidence=%s",
+                                t["peer"], t["from"], t["to"], t["kind"],
+                                t["evidence"])
+            path_stop.wait(1.0)
+
+    def _link_watch():
+        """R10 decision 6 (audit M4): the 30 s/60 s cadences cannot meet
+        the <=5 s roam target, and pre-R10 an interface change only forced
+        a netcheck refresh — the ladder kept the OLD network's evidence
+        and cooldowns. This ~2 s poll of get_local_ip() + the interface
+        table re-derives the real prefix, exempts the ladder from
+        cooldowns with an immediate re-probe+kick (re-probes, never
+        promotes), and queues one bucketed forced refetch so the
+        new-subnet conf lands fast. Cooldown-exemption is scoped to the
+        link-change event only — the anti-flap floors still apply to
+        everything else."""
+        nonlocal local_ip, local_subnet
+        try:
+            last_sig = (get_local_ip(),
+                        tuple(sorted(client_candidates.iface_table().items())))
+        except Exception:
+            last_sig = None
+        while not path_stop.wait(2.0):
+            try:
+                cur = get_local_ip()
+                table = client_candidates.iface_table()
+            except Exception:  # noqa: S112 — next poll retries the read
+                continue
+            sig = (cur, tuple(sorted(table.items())))
+            if last_sig is None:
+                last_sig = sig
+                continue
+            if sig == last_sig:
+                continue
+            last_sig = sig
+            if not cur or cur == local_ip:
+                continue
+            logger.info("link change %s -> %s (watch <=5 s): re-derive "
+                        "prefix, re-arm ladder, bucketed refetch",
+                        local_ip, cur)
+            local_ip = cur
+            config["local_ip"] = cur
+            local_subnet = client_candidates.derive_local_subnet(cur)
+            try:
+                nat_mgr.link_change()
+            except Exception as e:
+                logger.debug("link_change on path manager failed: %s", e)
+            with path_q["lock"]:
+                path_q["link"] = True
+
+    if nat_mgr is not None:
+        threading.Thread(target=_path_loop, name="shomescale-path",
+                         daemon=True).start()
+        threading.Thread(target=_link_watch, name="shomescale-linkwatch",
+                         daemon=True).start()
 
     # --- R2.6 tailnet lock ------------------------------------------------
     # The TLK is ALWAYS load-or-create (LockEngine ctor does it even when
@@ -1181,7 +1410,8 @@ def _run_daemon(config, config_file, server_host=None, server_port=None):
         try:
             import shomescale_netcheck
             netcheck_report = shomescale_netcheck.netcheck(
-                servers=responders, timeout=1.5, source_ip=local_ip,
+                servers=responders, timeout=DNS_PROBE_TIMEOUT,
+                source_ip=local_ip,
                 port_mapper=port_mapper)
             _cache_netcheck(config_file, netcheck_report)
             netcheck_cadence.mark(time.time(), ok=True)
@@ -1218,7 +1448,7 @@ def _run_daemon(config, config_file, server_host=None, server_port=None):
     # R7-T7 attribution context: which control request was in flight when
     # a loop-level exception fired, so the connection-failure handler can
     # charge peer_fetch_failures vs control_request_failures precisely.
-    in_flight = [None]
+    in_flight: "list" = [None]  # R11-Q5: holds None or the in-flight action name
 
     while not _stop_requested:
         active_host, active_port = _server()
@@ -1251,10 +1481,28 @@ def _run_daemon(config, config_file, server_host=None, server_port=None):
                         "hello and netcheck will follow", local_ip, cur_ip)
             local_ip = cur_ip
             config["local_ip"] = cur_ip
-            octets = cur_ip.split(".")
-            if len(octets) == 4:
-                local_subnet = "%s.%s.%s.0/24" % tuple(octets[:3])
+            # R10: re-derive the REAL prefix from the NEW interface table
+            # (this is the flap path the audit flagged: the old /24 guess
+            # here silently regressed a /22 site on every DHCP renewal —
+            # same single function as startup, so both sites move together).
+            local_subnet = client_candidates.derive_local_subnet(cur_ip)
             endpoint_changed = True
+            # R10 (decision 6 / audit M4): an interface change is MORE than
+            # a netcheck trigger — the old network's evidence and attempt
+            # cooldowns are stale. Re-arm the ladder (cooldown-exempt
+            # re-probe + kick; never a promotion), and force a fresh peer
+            # fetch on this tick so the new-subnet conf lands. (The 2 s
+            # link watch normally beats this 30 s fallback here; both are
+            # idempotent.)
+            if nat_mgr is not None:
+                try:
+                    nat_mgr.link_change()
+                except Exception as e:
+                    logger.debug("link_change on path manager failed: %s", e)
+                with path_q["lock"]:
+                    path_q["link"] = True
+            last_peers_hash = None
+            last_peer_check = 0
         try:
             req = {"action": "hello", "uuid": node_id,
                    "port": config["listen_port"]}
@@ -1263,11 +1511,30 @@ def _run_daemon(config, config_file, server_host=None, server_port=None):
             # then projects pair allocations (relay_b_vni) into the
             # netmap; nodes without the field never see a RELAY_UDP
             # candidate (client_relayb keys the rung off that field).
-            if relay_b_bridge is not None:
+            # R10: the service only turns CAPABLE once it actually has a
+            # shim (endpoint from netmap/config/cache) — announcing a
+            # capability the node cannot serve would mint dead grants.
+            if relay_b_bridge is not None and relay_b_bridge.active:
                 req["relay_b"] = True
             # Include local endpoint for LAN-direct mesh
             if local_ip:
                 req["local_endpoint"] = f"{local_ip}:{config['listen_port']}"
+            # R10: additive multi-address advertisement. Every PHYSICAL
+            # RFC1918 interface address (not the 8.8.8.8 probe pick alone)
+            # so a peer on a routed-local subnet still gets a LAN_DIRECT
+            # candidate. Enumerated, not probed: an island LAN with no
+            # default route advertises too. The single local_endpoint
+            # above stays the primary for older servers/clients; the
+            # server fail-soft filters this list (invalid entry dropped,
+            # hello never sunk). Detection must never sink a heartbeat.
+            try:
+                local_eps = client_candidates.advertise_local_endpoints(
+                    config["listen_port"], primary_ip=local_ip)
+            except Exception as e:
+                logger.debug("local_endpoints enumeration failed: %s", e)
+                local_eps = []
+            if local_eps:
+                req["local_endpoints"] = local_eps
             # S2: advertise LAN prefixes as REQUESTS (T3: approval gates them).
             if router_applier is not None:
                 prefixes = [c["cidr"] for c in
@@ -1295,7 +1562,10 @@ def _run_daemon(config, config_file, server_host=None, server_port=None):
                     req["advertise_exit"] = bool(config["advertise_exit"])
                 if "exit_node" in config:
                     req["exit_node"] = config["exit_node"] or None
-            if nat_mgr:
+            if features.get("nat_traversal"):
+                # R10: nat_type is STUN-class evidence — it stays under
+                # nat_traversal so a default v1.1.0 hello keeps the exact
+                # pre-R10 key set (absent-not-null; R6 wire-compat).
                 req["nat_type"] = nat_type
             # S4c (R1 D6): diagnostic SELF-REPORT. The server records it;
             # path selection is driven by handshake evidence elsewhere.
@@ -1371,7 +1641,8 @@ def _run_daemon(config, config_file, server_host=None, server_port=None):
                 try:
                     import shomescale_netcheck
                     report = shomescale_netcheck.netcheck(
-                        servers=responders, timeout=1.5, source_ip=local_ip,
+                        servers=responders, timeout=DNS_PROBE_TIMEOUT,
+                        source_ip=local_ip,
                         port_mapper=port_mapper)
                     netcheck_report = report
                     _cache_netcheck(config_file, report)
@@ -1629,6 +1900,16 @@ def _run_daemon(config, config_file, server_host=None, server_port=None):
                             route_mgr.set_blackholes(
                                 route_ha.get("blackholes") or [])
 
+                        # R10-IMPL-RELAY: consume the response-level
+                        # relay_b endpoint BEFORE the tick that may bind
+                        # peers (netmap wins over config/cache; see
+                        # client_relayb.RelayBService). Outside the
+                        # nat_mgr gate on purpose: learning the endpoint
+                        # must not depend on nat_traversal.
+                        if relay_b_bridge is not None:
+                            relay_b_bridge.observe_netmap(
+                                peers_resp.get("relay_b"))
+
                         nat = None
                         if nat_mgr:
                             if relay_b_bridge:
@@ -1758,8 +2039,16 @@ def _run_daemon(config, config_file, server_host=None, server_port=None):
                     diag.bump("peer_fetch_failures")
                     diag.record_error("peer_fetch", peers_resp.get("msg"))
 
-            # S4b: per-peer connection ladder. Health evidence is read-only
-            # wg-show output; 10 s probe spacing is enforced inside tick().
+            # S4b/R10: per-peer connection ladder. The probe loop and the
+            # fast wg-level re-aim live in the dedicated path thread
+            # (production 10 s cadence + immediate `wg set` when an aim
+            # changes — a 30 s heartbeat cannot express either). This loop
+            # drains the thread's transition queue for reporting and
+            # diagnostics, and applies the BOUNDED forced refetch
+            # (decision 7: burst REFETCH_BURST then at most one per
+            # REFETCH_MIN_GAP; denied refetches ride the natural peer
+            # cadence — the data plane already moved via the thread's
+            # sync_aims, only the conf rebuild waits).
             if nat_mgr:
                 if nat_mgr.spray and spray_runner is None and \
                         config.get("pubkey") and peer_auth.get("privkey"):
@@ -1771,78 +2060,92 @@ def _run_daemon(config, config_file, server_host=None, server_port=None):
                              if p.get("name") == name), None),
                         log=logging.getLogger("shomescale-spray"))
                     spray_runner.start()
-                try:
-                    transitions = nat_mgr.tick()
-                    _write_path_state(nat_mgr, config_file,
-                                      force=bool(transitions))
-                    if transitions:
-                        for t in transitions:
-                            logger.info("PATH %s: %s -> %s kind=%s evidence=%s",
-                                        t["peer"], t["from"], t["to"],
-                                        t["kind"], t["evidence"])
-                            # R7-T7: ladder downgrades are the dataplane
-                            # failures an operator asks about first. Tier
-                            # names are the client_path ladder constants.
-                            to = t.get("to")
-                            if to == "BLOCKED":
-                                diag.bump("path_failures")
-                                diag.record_error(
-                                    "path_blocked",
-                                    "peer=%s from=%s" % (t.get("peer"),
-                                                         t.get("from")))
-                            elif (to in ("PEER_RELAY", "DERP_RELAY")
-                                  and t.get("from") not in
-                                  (None, "", "BLOCKED")):
-                                # Only a DOWNGRADE counts; recovery out of
-                                # BLOCKED through relay is the ladder doing
-                                # its job (reconnect_count covers the rest).
-                                diag.bump("relay_fallbacks")
-                                diag.record_error(
-                                    "relay_fallback",
-                                    "peer=%s from=%s" % (t.get("peer"),
-                                                         t.get("from")))
-                    # R7-T6: exactly ONE report_path per tick, COALESCED:
-                    # a transition report already carries the full snapshot,
-                    # so it counts as this period's snapshot; otherwise a
-                    # full snapshot goes out on the bounded cadence and
-                    # immediately after control reconnect/failover (even
-                    # with no transitions). Send failure only logs — the
-                    # data plane is never gated on reporting (and a failed
-                    # send leaves the snapshot due for the next tick).
-                    if transitions or snap_cadence.due(
-                            time.time(), force=control_recovered):
-                        try:
-                            send_request(active_host, active_port, {
-                                "action": "report_path",
-                                "uuid": node_id,
-                                "paths": nat_mgr.state_snapshot(),
-                                "changed": transitions,
-                            }, peer_auth=peer_auth)
-                            snap_cadence.mark(time.time())
-                        except (ConnectionRefusedError, ConnectionError,
-                                OSError, RuntimeError) as e:
-                            logger.warning("report_path failed: %s", e)
-                            # R7-T7: report_path is a control request too.
-                            diag.bump("control_request_failures")
-                            diag.record_error("report_path",
-                                              type(e).__name__)
-                    if transitions:
-                        # Re-aim takes effect on the next config sync: force
-                        # it (transition-driven only — periodic snapshots
-                        # must not force a peer refetch every interval).
-                        last_peers_hash = None
-                        last_peer_check = 0
-                    if spray_runner and \
-                            spray_runner.stats["hits"] > spray_hits_seen:
-                        # D8b: a fresh PONG-confirmed endpoint must reach
-                        # wg0.conf: force the same config-sync as a real
-                        # transition. The ladder itself still only promotes
-                        # on handshake evidence.
-                        spray_hits_seen = spray_runner.stats["hits"]
-                        last_peers_hash = None
-                        last_peer_check = 0
-                except Exception as e:
-                    logger.error("Path manager tick failed: %s", e)
+                with path_q["lock"]:
+                    transitions = list(path_q["events"])
+                    del path_q["events"][:]
+                    link_roamed = path_q["link"]
+                    path_q["link"] = False
+                for t in transitions:
+                    # R7-T7: ladder downgrades are the dataplane failures
+                    # an operator asks about first. Tier names are the
+                    # client_path ladder constants.
+                    to = t.get("to")
+                    if to == "BLOCKED":
+                        diag.bump("path_failures")
+                        diag.record_error(
+                            "path_blocked",
+                            "peer=%s from=%s" % (t.get("peer"),
+                                                 t.get("from")))
+                    elif (to in RELAY_TIERS and
+                          t.get("from") not in
+                          (None, "", "BLOCKED") and
+                          t.get("from") not in RELAY_TIERS):
+                        # Only a DOWNGRADE into the relay tier counts;
+                        # recovery out of BLOCKED through relay is the
+                        # ladder doing its job (reconnect_count covers the
+                        # rest). R10: RELAY_UDP/TLS join the set — and the
+                        # DIRECT rungs (LAN/OBSERVED/PUBLIC) explicitly do
+                        # NOT: falling back to the peer's public endpoint
+                        # is a direct path, not a relay fallback.
+                        diag.bump("relay_fallbacks")
+                        diag.record_error(
+                            "relay_fallback",
+                            "peer=%s from=%s" % (t.get("peer"),
+                                                 t.get("from")))
+                # R7-T6: exactly ONE report_path per tick, COALESCED:
+                # a transition report already carries the full snapshot,
+                # so it counts as this period's snapshot; otherwise a
+                # full snapshot goes out on the bounded cadence and
+                # immediately after control reconnect/failover (even
+                # with no transitions). Send failure only logs — the
+                # data plane is never gated on reporting (and a failed
+                # send leaves the snapshot due for the next tick).
+                if transitions or snap_cadence.due(
+                        time.time(), force=control_recovered):
+                    try:
+                        send_request(active_host, active_port, {
+                            "action": "report_path",
+                            "uuid": node_id,
+                            # R10-DIAG privacy bound: rung/sub-label/
+                            # timings/reasons ONLY (shared sanitizer
+                            # whitelist). Send-side sanitize so the wire
+                            # itself never carries more than metadata;
+                            # the coordinator re-sanitizes regardless.
+                            "paths": shared.sanitize_path_report(
+                                nat_mgr.state_snapshot()),
+                            "changed": shared.sanitize_path_transitions(
+                                transitions),
+                        }, peer_auth=peer_auth)
+                        snap_cadence.mark(time.time())
+                    except (ConnectionRefusedError, ConnectionError,
+                            OSError, RuntimeError) as e:
+                        logger.warning("report_path failed: %s", e)
+                        # R7-T7: report_path is a control request too.
+                        diag.bump("control_request_failures")
+                        diag.record_error("report_path", type(e).__name__)
+                if transitions and refetch_bucket.take():
+                    # R10 decision 7: the transition-driven conf-rebuild
+                    # refetch is now bounded per node (was: every tick
+                    # with transitions yanked the netmap — a control-plane
+                    # flap amplifier when a flapping peer flaps the ladder).
+                    last_peers_hash = None
+                    last_peer_check = 0
+                if link_roamed and refetch_bucket.take():
+                    # R10 decision 6: roam re-fetch (new-subnet AllowedIPs
+                    # / pin in the conf), also bucketed; the ladder itself
+                    # was re-armed instantly by the link watch.
+                    last_peers_hash = None
+                    last_peer_check = 0
+                if spray_runner and \
+                        spray_runner.stats["hits"] > spray_hits_seen:
+                    # D8b: a fresh PONG-confirmed endpoint must reach
+                    # wg0.conf: force the same config-sync as a real
+                    # transition (rare by construction — at most one per
+                    # spray attempt). The ladder itself still only
+                    # promotes on handshake evidence.
+                    spray_hits_seen = spray_runner.stats["hits"]
+                    last_peers_hash = None
+                    last_peer_check = 0
 
         except PeerRevokedError as e:
             handle_revocation(config_file, wg_conf_file=wg_conf_file)
@@ -1892,6 +2195,9 @@ def _run_daemon(config, config_file, server_host=None, server_port=None):
 
         time.sleep(shared.HEARTBEAT_INTERVAL)
 
+    # R10: stop the path + link-watch threads (daemon threads: a hard exit
+    # still dies with the process; this is the clean shutdown path).
+    path_stop.set()
     if port_mapper is not None:
         try:
             port_mapper.close()

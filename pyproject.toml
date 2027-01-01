@@ -18,9 +18,19 @@ dependencies = []
 [project.optional-dependencies]
 dev = [
     "pytest>=7.0",
+    "pytest-timeout>=2.1",
     "dnspython>=2.0",
     "ruff>=0.6",
-    "mypy>=1.8",
+    # R11-Q5 type gate is version-stable by construction (R10-PR-FIX-CI):
+    # the mypy error set is typeshed/version-dependent, so the gate's mypy
+    # is pinned EXACTLY to the version ci/type_ratchet.json was recorded
+    # with (tests/test_type_gate.py skips, never reddens, on any other
+    # mypy). mypy 2.x cannot run on py3.9 (needs >=3.10), so the 3.9 leg
+    # resolves the last 1.x line and the gate self-skips there — the
+    # canonical lint job (py3.12) plus legs 3.10-3.13 enforce it.
+    # Bump the pin and regenerate ci/type_ratchet.json in ONE commit.
+    "mypy==2.5.0; python_version >= '3.10'",
+    "mypy>=1.8,<2; python_version < '3.10'",
     "psycopg[binary]>=3.1",
 ]
 pg = [
@@ -42,6 +52,7 @@ shomescale-server = "server:main"
 # packaging/install-tree.sh's staged tree.
 py-modules = [
     "client",
+    "client_candidates",
     "client_daemon",
     "client_dns",
     "client_exit",
@@ -109,6 +120,15 @@ py-modules = [
 minversion = "7.0"
 testpaths = ["tests"]
 addopts = "-ra"
+# R10-AUDIT-CODE Q2 (t_0e29f46d): the suite must never hang. Every test gets
+# a hard 120 s budget; netns-tier rows are boosted to 900 s by the shared
+# hook in tests/time_budget.py (NAT-04 legitimately waits up to 900 s).
+# timeout_method=thread because the reproduced wedge (client_path._ns_run ->
+# subprocess.run with no timeout) sits in a non-main thread where SIGALRM
+# cannot land; the thread method aborts the whole run with the offending
+# test named — fail-fast, no silent 360-minute job.
+timeout = 120
+timeout_method = "thread"
 
 # ---------------------------------------------------------------------------
 # Lint / type-check baseline
@@ -120,8 +140,22 @@ extend-exclude = [".worktrees", ".venv"]
 
 [tool.ruff.lint]
 # Deliberate starting baseline: pyflakes + pycodestyle errors + common bugs.
-# Expand select list over time (see ROADMAP technical debt).
-select = ["E", "F", "W", "B"]
+# R11-Q6/Q7 (audit t_5afb1831): the security (S) subset below is enabled with
+# every runtime finding triaged in-tree via `# noqa: Snnn reason="..."` —
+# the allowlist IS the review; new violations of these classes fail CI.
+# Deferred S classes (documented, revisit in ROADMAP):
+#   S101 assert        — 10 runtime asserts tracked separately (audit P3)
+#   S103/S104          — bind-all is the server contract; perms sites are tests
+#   S311 random        — all uses are non-security (jitter/backoff)
+#   S603/S606/S607     — subprocess hygiene rides the Q1 timeout card
+select = ["E", "F", "W", "B",
+          "S105", "S106", "S107",  # hardcoded-password literals
+          "S108",                  # predictable /tmp paths
+          "S110", "S112",          # silent try/except-pass/continue
+          "S202",                  # tarfile.extractall
+          "S310",                  # urlopen audit
+          "S324",                  # insecure hashes
+          "S608"]                  # SQL string construction
 ignore = [
     "E501",  # line-too-long — baseline debt; re-enable when long lines are wrapped
     "E731",  # lambda assignment — used in a few callbacks
@@ -129,7 +163,11 @@ ignore = [
 ]
 
 [tool.ruff.lint.per-file-ignores]
-"tests/*" = ["B011"]
+# Tests deliberately use asserts, fake tokens, /tmp scratch paths,
+# localhost urlopen and best-effort cleanup swallows.
+"tests/*" = ["B011", "S101", "S105", "S106", "S107", "S108", "S110", "S112", "S310"]
+# experiments/ is archived lab scaffolding (not shipped by packaging).
+"experiments/*" = ["S101", "S108", "S110"]
 
 [tool.mypy]
 python_version = "3.10"  # mypy 2.x requires >=3.10; runtime floor stays 3.9

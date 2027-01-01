@@ -158,7 +158,12 @@ class TestLadderSprayWiring:
             tnp_feed(wg, clock, pm, {REL_EP})
             pm.tick()
         assert pm.state_snapshot()["b"]["state"] != client_path.DIRECT_WAN
-        assert pm.path_labels().get(PUB) == "relay"   # never direct_ipv4
+        # R10 honesty: the rung it collapses back to is the peer's PUBLIC
+        # endpoint — labelled direct because it IS direct. The AC4
+        # guarantee is that the PUNCHED endpoint never becomes the
+        # settled path without a WireGuard handshake:
+        assert pm.state_snapshot()["b"]["state"] == client_path.PUBLIC_DIRECT
+        assert pm.aims()["b"] != "71.1.1.1:50002"
         # the stale override never survives the collapse (a fresh attempt
         # may be due/running again, but with no punch endpoint)
         assert pm.state_snapshot()["b"]["spray"]["punch_endpoint"] is None
@@ -190,7 +195,8 @@ class TestLadderSprayWiring:
             tnp_feed(wg, clock, pm, {REL_EP})
             pm.tick()
         assert pm.spray_requests() == {}
-        assert pm.state_snapshot()["b"]["ladder"] == [client_path.DERP_RELAY]
+        # R10: the single rung from the directory endpoint is PUBLIC_DIRECT
+        assert pm.state_snapshot()["b"]["ladder"] == [client_path.PUBLIC_DIRECT]
 
     def test_snapshot_exposes_spray_state(self):
         wg, clock, pm = self._settle()

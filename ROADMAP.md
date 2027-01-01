@@ -39,7 +39,7 @@ not new surface area.
 |---|---|---|
 | Subnet routers | ✅ | Advertised routes with auto-approvers, HA route election, withdraw-on-down failover |
 | NAT traversal | ✅ | STUN/netcheck classification, observed endpoints, PCP/NAT-PMP port mapping, birthday-spray direct-path ladder, variance-NAT acceptance |
-| Relay fallback | ✅ | Option-B UDP relay with framed fallback ladder; control-plane grant/challenge RPC; spoof counters, bounded source buckets, atomic persistence, lock split/save debounce, per-destination writer notify; re-arm/deadline fixes; 1k pkt/s × 10 min endurance flat RSS |
+| Relay fallback | ⚠️→✅ | v1.0.0 shipped the option-B UDP relay CODE but the adaptive ladder was off/unwired by default, so a default v1.0.0 deployment had no working relay fallback. Wired as the default ladder's bottom rung in **v1.1.0**. UDP-blocked networks have no relay path until the Option-C TLS shim |
 | Exit nodes | ✅ | Policy `autogroup:internet` grant, admin approval (UUID/epoch bound), server contract, client `wg-exit0` with kill switch/DNS/IPv6 policy/armed revert, serving-side apply with table `exit`/100 and zero-orphan teardown; IPv4 service live end to end |
 | DNS | ✅ | Server DNS, versioned `dns.policy` in netmap, MagicDNS-style names, resolver adapters, Quad100 stub surface, DNS policy/exit interaction |
 | Serve | ✅ | Tailnet-only HTTPS publishing with identity headers and edge ACL checks |

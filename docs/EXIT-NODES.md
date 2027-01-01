@@ -150,5 +150,29 @@ rows with:
 SHOMESCALE_NETNS_TESTS=1 uv run pytest tests/test_netns_exit_s3c.py -q
 ```
 
+## Co-located mesh + exit (listen-port split)
+
+A node that **joins the mesh AND serves exit clients** runs two
+WireGuard interfaces (`wg0` + `wg-exit0`) in one network namespace. Two
+interfaces cannot bind the same UDP port, and both shipped defaults are
+51820 — so on a co-located host the **mesh keeps 51820 and the exit
+moves**:
+
+```bash
+shomescale exit serve enable --listen-port 51821 ...
+```
+
+`enable` now refuses up front (no partial state) when the live `wg0`
+already holds the requested port; pick any free UDP port. Verify with:
+
+```bash
+wg show wg0        # listening port: 51820
+wg show wg-exit0   # listening port: 51821
+```
+
+Real-kernel proof rows: `tests/test_netns_colocated_ports.py`
+(root + `SHOMESCALE_NETNS_TESTS=1`); refusal semantics:
+`tests/test_exit_serve_colocated.py` (always-on unit lane).
+
 Related: [POLICY.md](POLICY.md), [CLI.md](CLI.md),
 [tests/acceptance/runbooks/exit-node-l2-runbook.md](../tests/acceptance/runbooks/exit-node-l2-runbook.md).
