@@ -598,7 +598,8 @@ def cmd_flows(args, paths):
 def cmd_diag(paths):
     """Read-only dataplane snapshot (§7.5): features, route diff, sysctl, wg."""
     import subprocess
-    from client_features import load_features, effective_feature_set
+    from client_features import (load_features, effective_feature_set,
+                                 feature_warnings)
     from client_routes import route_diff
 
     config = _load_config(paths["config"])
@@ -606,6 +607,11 @@ def cmd_diag(paths):
     features = load_features(os.path.join(os.path.dirname(paths["config"]),
                                           "features.json"))
     print("features: %s" % effective_feature_set(features, safe_mode))
+    # R11-Q3: surface feature-file validation warnings (mistyped values,
+    # unknown keys, clamped bounds) right on the diag snapshot — a typo
+    # in features.json must be visible, not silently inert.
+    for w in feature_warnings():
+        print("features warning: %s" % w)
 
     # S4c: netcheck-equivalent report (daemon-cached; read-only here) and
     # the port-mapping posture. The report is a SELF-REPORT for diagnosis.

@@ -66,15 +66,31 @@ else
   echo "G1 PASS (tripwire clear)"; echo "G1 schema-walk required"
 fi
 
-echo "== G7: atomic state writes (live state paths only via os.replace) =="
+echo "== G7: atomic state writes (R11-Q4: keyed on the shared helper) =="
 # Tripwire on the known live-state writers (client.py _save_config,
 # client_daemon.py _persist_config + revocation wipe — all three QA-L DEP
 # sites). If a destination variable is renamed, the authoritative check is
-# the pytest static gate, not this grep.
+# the pytest static gate (tests/test_atomic_write_policy.py + the
+# inspect-based row in tests/test_p9_service_lifecycle.py), not this grep.
 if grep -nE 'open\([[:space:]]*(path|config_file|st|state_path)[[:space:]]*,[[:space:]]*"w"' client.py client_daemon.py shomescaled.py; then
   echo "G7 FAIL (direct write to a live state path)"; fail=1
 else
   echo "G7 PASS (no direct live-path state writes found)"
 fi
+# G7b (R11-Q4): the four consolidated writers MUST go through
+# shared.atomic_write[_json] — no O_TRUNC on a predictable ".tmp", no
+# hand-rolled mkstemp copies in the server state modules. (client_exit.py
+# keeps its fixed ".tmp" names ON PURPOSE: they are sweep-orchestration
+# orphans, see R8-P1C; not in this gate's scope.)
+if grep -nE 'O_TRUNC|mkstemp' shomescale_state.py shomescale_api.py shomescale_audit.py | grep -vE ':[0-9]+:[[:space:]]*(#|def |""")'; then
+  echo "G7b FAIL (hand-rolled atomic write in a consolidated module — use shared.atomic_write)"; fail=1
+else
+  echo "G7b PASS (consolidated writers delegate to shared.atomic_write)"
+fi
+# G7c: the helper itself must exist and be used by all four callers.
+for f in shared.py shomescale_state.py shomescale_api.py shomescale_audit.py; do
+  grep -q "atomic_write" "$f" || { echo "G7c FAIL: $f no longer references shared atomic_write"; fail=1; }
+done
+[ $fail -eq 0 ] && echo "G7c PASS (helper present in all consolidated writers)"
 
 exit $fail

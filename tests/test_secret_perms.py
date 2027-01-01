@@ -37,21 +37,39 @@ class TestWritePrivateJson(unittest.TestCase):
             self.assertEqual(json.load(f), {"k": "v"})
 
     def test_temp_file_is_0600_DURING_write(self):
-        # Hook os.fsync: at that instant the tmp file exists and its mode
-        # is whatever O_EXCL created it with. Anything group/other-readable
-        # here re-introduces the leak window.
+        # Hook os.fsync: at that instant the temp file exists and its mode
+        # is whatever mkstemp created it with. Anything group/other-readable
+        # here re-introduces the leak window. R11-Q4: the temp name is now
+        # UNPREDICTABLE (mkstemp `.tmp-<name>.XXXXXX`) — the old predictable
+        # "<path>.tmp" is exactly the symlink/clobber target O_EXCL guarded
+        # against one step at a time; discover the temp through the
+        # directory instead of assuming its name.
         seen = {}
         real_fsync = os.fsync
         path = self.path
+        d = os.path.dirname(path)
 
         def spy_fsync(fd):
-            seen["mode"] = mode(path + ".tmp")
+            # R11-Q4 fires os.fsync twice: the temp fd (durability of
+            # content — what this probe guards) and the containing dir
+            # AFTER the rename (durability of the publish — nothing to
+            # sample there). Sample the first call only.
+            if seen:
+                return real_fsync(fd)
+            temps = [n for n in os.listdir(d) if n.startswith(".tmp-")]
+            self.assertEqual(len(temps), 1, "exactly one in-flight temp")
+            self.assertNotEqual(temps[0], os.path.basename(path) + ".tmp",
+                                "temp name must be unpredictable")
+            seen["mode"] = mode(os.path.join(d, temps[0]))
             return real_fsync(fd)
 
         with unittest.mock.patch("os.fsync", spy_fsync):
             shared.write_private_json(path, {"secret": "x"})
         self.assertIn("mode", seen, "fsync never called - write path changed?")
         self.assertEqual(seen["mode"], 0o600)
+        # and no temp stray survives the successful write
+        self.assertEqual([n for n in os.listdir(d) if n.startswith(".tmp-")],
+                         [])
 
     def test_stale_tmp_does_not_break_save(self):
         tmp = self.path + ".tmp"

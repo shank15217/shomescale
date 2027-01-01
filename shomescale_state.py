@@ -28,6 +28,8 @@ import subprocess
 import tempfile
 from typing import Any
 
+from shared import atomic_write_json as shared_atomic_write_json
+
 MAX_BACKUPS = 5
 
 #: Production state directory (systemd ``StateDirectory=shomescale``).
@@ -66,14 +68,6 @@ def is_ephemeral() -> bool:
 # Atomic write / rotation / fallback read
 # ---------------------------------------------------------------------------
 
-def _fsync_dir(path: str) -> None:
-    fd = os.open(path, os.O_RDONLY)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-
-
 def backup_paths(path: str) -> list[str]:
     """Existing backups, most-recent first: .bak1 .. .bakN."""
     out = []
@@ -84,22 +78,14 @@ def backup_paths(path: str) -> list[str]:
     return out
 
 
-def _rotate(path: str) -> None:
-    """path->.bak1, .bak{i}->.bak{i+1}; anything beyond MAX_BACKUPS dies."""
-    newest = f"{path}.bak{MAX_BACKUPS}"
-    if os.path.exists(newest):
-        os.remove(newest)
-    for i in range(MAX_BACKUPS - 1, 0, -1):
-        src = f"{path}.bak{i}"
-        if os.path.exists(src):
-            os.replace(src, f"{path}.bak{i + 1}")
-    os.replace(path, f"{path}.bak1")
-
-
 def write_json_atomic(path: str, obj: object, rotate: bool = True,
                       mode: int = 0o600) -> None:
     """Durably write ``obj`` as JSON to ``path`` (os.replace success).
 
+    R11-Q4: delegates to :func:`shared.atomic_write_json` — the single
+    shared writer — keeping this module's contract: ephemeral mode short
+    circuits to memory, parents are created 0700, ``rotate`` chains
+    ``.bak1..bak{MAX_BACKUPS}``, payload is indent=2 sort_keys JSON.
     Torn-write immune: the destination is only ever created/replaced by a
     single ``os.replace`` of a fully fsynced temp file, never opened ``"w"``.
     """
@@ -108,26 +94,9 @@ def write_json_atomic(path: str, obj: object, rotate: bool = True,
         return
     d = os.path.dirname(os.path.abspath(path)) or "."
     os.makedirs(d, 0o700, exist_ok=True)
-    payload = json.dumps(obj, indent=2, sort_keys=True).encode("utf-8")
-    fd, tmp = tempfile.mkstemp(dir=d, prefix=".tmp-" +
-                               os.path.basename(path) + ".")
-    try:
-        with os.fdopen(fd, "wb") as f:
-            f.write(payload)
-            f.flush()
-            os.fsync(f.fileno())
-        os.chmod(tmp, mode)
-        if rotate and os.path.exists(path):
-            _rotate(path)
-        os.replace(tmp, path)
-        _fsync_dir(d)
-    except BaseException:
-        if os.path.exists(tmp):
-            try:
-                os.remove(tmp)
-            except OSError:
-                pass
-        raise
+    shared_atomic_write_json(path, obj, mode=mode, fsync_dir=True,
+                             rotate=MAX_BACKUPS if rotate else None,
+                             sort_keys=True)
 
 
 def read_json(path: str) -> Any:
