@@ -40,6 +40,43 @@
   backs idle probes off to 30 s and never sprays while idle.
 - `safe_mode` semantics unchanged; the ladder still runs in safe mode.
 
+### Path observability & operator diagnostics (v1.1.0)
+
+- **"Why is this pair local/public/relayed/blocked?" is now answerable
+  from the node alone** (`shomescale status --json` → `paths` block;
+  `shomescale diag` → per-peer `why:` / `history:` / `kick:` lines;
+  both are local file reads that work during a control-plane outage).
+  See [docs/PATH-DIAGNOSTICS.md](docs/PATH-DIAGNOSTICS.md).
+- Per-peer diag fields: active rung + sub-label, endpoint, last
+  handshake/transfer ages, rx/tx bytes, candidate ladder, blocked
+  reason (`no_path` | `all_rungs_dead`), bounded transition history
+  (ring of 8 real rung changes that survives the report drain), kick
+  activity (last kick age + reply), and a plain-language `reason`.
+- `HYSTERESIS["per_rung"]` gains entries keyed by EVERY ladder rung
+  name (`LAN_DIRECT`, `OBSERVED_DIRECT`, `PUBLIC_DIRECT`, `PEER_RELAY`,
+  `RELAY_UDP`, `RELAY_TLS`) so timings are quotable by the same names
+  the ladder prints.
+- Prometheus (node textfile): `shomescaled_peer_path_rung` (numeric
+  rank 6=LAN … 0=BLOCKED), `shomescaled_peer_path_blocked{blocked_reason}`
+  and `shomescaled_peer_handshake_age_seconds`, rebuilt from the full
+  snapshot each observability tick (no stale series). Fixed:
+  `peer_connections{state="offline"}` now actually counts BLOCKED peers
+  (rung names are uppercase; the old compare matched nothing).
+- **Privacy bound (acceptance-tested):** `report_path` is metadata-only
+  — rung/sub-label/ladder/timings/reasons, ≤64 peers, ≤8 transitions
+  per peer, single-line bounded strings — sanitized at the daemon AND
+  re-sanitized by the coordinator (client input is untrusted). Payloads,
+  DNS names and key material cannot pass the whitelist. Telemetry
+  failure never gates path selection or mesh sync.
+- **Honesty (audit risk 7):** README/ROADMAP no longer claim relay
+  fallback shipped working in v1.0.0 (the code existed but the default
+  ladder was off/unwired). **v1.1.0 release note: UDP-blocked networks
+  (networks that block UDP outright) have NO relay path until the
+  Option-C TLS shim** —
+  `RELAY_TLS` is reserved-empty and diagnostics render it as such,
+  never a fake rung. IPv6-only pairs have no rung in v1.1.0 and land in
+  `BLOCKED` with `blocked_reason=no_path` (matrix row R22).
+
 ## v1.0.0 — 2026-12-31
 
 First versioned shomescale release.

@@ -393,9 +393,10 @@ HYSTERESIS = {
 RUNG_CLASSES = {LAN_DIRECT: "LAN_DIRECT", OBSERVED_DIRECT: "WAN",
                 PUBLIC_DIRECT: "WAN", PEER_RELAY: "RELAY",
                 RELAY_UDP: "RELAY", RELAY_TLS: "RELAY"}
+_PER_RUNG = HYSTERESIS["per_rung"]
+assert isinstance(_PER_RUNG, dict)   # typing alias (mypy) — same object
 for _rung, _cls in RUNG_CLASSES.items():
-    HYSTERESIS["per_rung"].setdefault(_rung,
-                                      dict(HYSTERESIS["per_rung"][_cls]))
+    _PER_RUNG.setdefault(_rung, dict(_PER_RUNG[_cls]))
 del _rung, _cls
 
 #: Ladder-rank encoding for the ``shomescaled_peer_path_rung`` gauge:
@@ -405,8 +406,8 @@ RUNG_RANK = {LAN_DIRECT: 6, OBSERVED_DIRECT: 5, PUBLIC_DIRECT: 4,
              PEER_RELAY: 3, RELAY_UDP: 2, RELAY_TLS: 1, BLOCKED: 0}
 
 #: Honest ladder footnotes (audit rule: never render a fake rung).
-RUNG_NOTES = {RELAY_TLS: "reserved-empty: no TLS relay tier in this "
-                         "release; RELAY_UDP is the bottom rung"}
+RUNG_NOTES = {RELAY_TLS: "no TLS relay tier in this release; RELAY_UDP "
+                         "is the bottom rung"}
 
 #: Closed set of blocked_reason codes (docs + metrics label set).
 BLOCKED_REASONS = ("no_path", "all_rungs_dead")
