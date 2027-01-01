@@ -20,6 +20,28 @@ from shomescale_protocol import send_json, recv_json
 logger = logging.getLogger("shomescale-client")
 
 
+def _wait_timeout_default(fallback=10.0, env=None):
+    """R10-M10: ``shomescale wait --timeout`` default from the environment.
+
+    The ``shomescale-online`` unit sets ``SHOMESCALE_WAIT_TIMEOUT`` (300 s
+    shipped) so operators can retune the boot wait with a systemd drop-in
+    instead of editing the unit. An explicit ``--timeout`` on the command
+    line still wins (argparse default is only consulted when the flag is
+    absent); a non-numeric value warns on stderr and falls back — the CLI
+    must never die on a typo'd env value.
+    """
+    env = os.environ if env is None else env
+    raw = (env.get("SHOMESCALE_WAIT_TIMEOUT") or "").strip()
+    if not raw:
+        return fallback
+    try:
+        return float(raw)
+    except ValueError:
+        print("warning: ignoring non-numeric SHOMESCALE_WAIT_TIMEOUT=%r"
+              % raw, file=sys.stderr)
+        return fallback
+
+
 def _resolve_paths():
     """Resolve file paths to absolute.
 
@@ -2445,7 +2467,8 @@ def build_client_parser() -> argparse.ArgumentParser:
     # --- P9: service lifecycle -------------------------------------------
     p_wait = subparsers.add_parser(
         "wait", help="block until this node is online (exit 0) or timeout")
-    p_wait.add_argument("--timeout", type=float, default=10.0)
+    p_wait.add_argument("--timeout", type=float,
+                        default=_wait_timeout_default())
     p_wait.add_argument("--interval", type=float, default=0.25)
 
     p_state = subparsers.add_parser("state", help="export/import device state")

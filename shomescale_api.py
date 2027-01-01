@@ -49,6 +49,8 @@ import urllib.request
 from urllib.parse import parse_qs, urlsplit
 from typing import Callable, Dict, List, Optional, Tuple
 
+import shared
+
 import shomescale_audit
 from shared import atomic_write_json
 from shomescale_identity import (SERVER_IDENTITY_FILE, ServerSigningKey,
@@ -860,7 +862,11 @@ class ApiContext:
         self.version = API_VERSION
 
 
-API_VERSION = "0.6.0-dev"
+# R10-V1 (audit t_1122cfc9 §4): the wire API version TRACKS the release
+# version — one source of truth (shared.VERSION), enforced by
+# tests/test_release_versioning.py. A future deliberate fork must replace
+# BOTH this line and that test with a documented compatibility matrix.
+API_VERSION = shared.VERSION
 
 
 def authenticate(req: Request, ctx: ApiContext) -> dict:

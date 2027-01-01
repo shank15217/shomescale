@@ -115,3 +115,20 @@ our own pidfile after verifying its cmdline contains our config path
   real resolved host showing the tailnet domain/nameserver on the
   shomescale link, and a mesh name resolving through the *real* system
   resolver end-to-end.
+
+## Last-resort upstream (R10-M7)
+
+When *nothing* usable was captured (empty resolv.conf, or an orphaned
+managed file that strips to zero nameservers), the fallback upstream is
+resolved in this order — it is **never** a baked-in operator LAN address:
+
+1. `SHOMESCALE_DNS_FALLBACK_UPSTREAM="10.1.2.3,10.1.2.4"` — validated
+   comma-separated IP literals (required config for island networks where
+   no public resolver is reachable; invalid entries are dropped loudly).
+2. The **default-route gateway** read from `/proc/net/route` (lowest
+   metric) — the home-router-runs-DNS case without baking its address in.
+3. Public anchors `1.1.1.1`, `8.8.8.8` as the documented final resort.
+
+Gate: `tests/test_hardcoded_ip_literals_gate.py` (AST, authoritative) +
+`ci/grep_gates.sh` G8 (tripwire) fail any new RFC1918 default literal in
+runtime modules.

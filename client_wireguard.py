@@ -30,6 +30,57 @@ WG_CONF_MODE = 0o600
 
 logger = logging.getLogger("shomescale-wg")
 
+# R10-M8 (audit t_1122cfc9 §M8): the RHEL-8-family WireGuard bootstrap
+# pulls THIRD-PARTY repo release packages (EPEL + elrepo). A blind
+# `dnf install <url>` is a supply-chain assumption, so this path now:
+#   * pins the EL8 major-version URLs (EL9+ needs no third-party repo),
+#   * downloads into a temp dir and requires `rpm --checksig` to report
+#     "digests signatures OK" against the vendor GPG key BEFORE install
+#     (trust-on-first-use on the key material — strictly stronger than
+#     the previous unverified install; operators wanting web-of-trust
+#     verification should provision the repos out of band).
+# This stays a BOOTSTRAP convenience, NOT a supported production channel:
+# fleet installs should pre-provision wireguard-tools/kmod via their own
+# repo management (docs/PACKAGING.md).
+ELREPO_RELEASE_RPM = ("https://www.elrepo.org/"
+                      "elrepo-release-8.el8.elrepo.noarch.rpm")
+ELREPO_GPG_KEY = "https://www.elrepo.org/RPM-GPG-KEY-elrepo.org"
+
+
+def _install_verified_rpm(rpm_url, key_url, label):
+    """Fetch a third-party release RPM, verify its RPM signature against
+    ``key_url``, and only then install the verified local copy.
+
+    Fail-closed: any fetch, key-import or signature failure aborts with
+    exit(1) BEFORE anything is installed, and the operator gets the exact
+    manual path instead of a half-configured repo.
+    """
+    with tempfile.TemporaryDirectory(prefix="shomescale-bootstrap-") as tmp:
+        rpm_path = os.path.join(tmp, "release.rpm")
+        key_path = os.path.join(tmp, "RPM-GPG-KEY")
+        # R11-Q1: every bootstrap child is bounded like the rest of the
+        # module (fetch budget = the install budget; rpm ops on the CERT
+        # budget). A hung curl can no longer hold the bring-up path open.
+        _tool(["curl", "-fsSL", "-o", rpm_path, rpm_url],
+              timeout=shared.TOOL_TIMEOUT_INSTALL)
+        _tool(["curl", "-fsSL", "-o", key_path, key_url],
+              timeout=shared.TOOL_TIMEOUT_INSTALL)
+        _tool(["rpm", "--import", key_path],
+              timeout=shared.TOOL_TIMEOUT_CERT)
+        check = shared.run_tool(["rpm", "--checksig", rpm_path],
+                                timeout=shared.TOOL_TIMEOUT_CERT,
+                                capture_output=True, text=True)
+        report = ((check.stdout or "") + (check.stderr or "")).strip()
+        if check.returncode != 0 or "digests signatures OK" not in report:
+            logger.error(
+                "%s RPM failed signature verification — refusing to "
+                "install an unverified third-party package. "
+                "rpm --checksig said: %s. Provision the repos manually "
+                "if this host must take this path.", label, report)
+            sys.exit(1)
+        _tool(["dnf", "install", "-y", rpm_path],
+              timeout=shared.TOOL_TIMEOUT_INSTALL)
+
 
 def _tool(argv, timeout=shared.TOOL_TIMEOUT_QUICK, **kwargs):
     """check_call/check_output shape on the shared bounded runner (R11-Q1).
@@ -65,17 +116,17 @@ def ensure():
                 _tool(["dnf", "install", "-y", "wireguard-tools"],
                       timeout=shared.TOOL_TIMEOUT_INSTALL)
             else:
-                _tool([
-                    "dnf", "install", "-y",
+                _install_verified_rpm(
                     "https://dl.fedoraproject.org/pub/epel/epel-release-latest-8.noarch.rpm",
-                ], timeout=shared.TOOL_TIMEOUT_INSTALL)
-                _tool([
-                    "dnf", "install", "-y",
-                    "https://www.elrepo.org/elrepo-release-8.el8.elrepo.noarch.rpm",
-                ], timeout=shared.TOOL_TIMEOUT_INSTALL)
+                    "https://dl.fedoraproject.org/pub/epel/RPM-GPG-KEY-EPEL-8",
+                    "EPEL 8 release")
+                _install_verified_rpm(
+                    ELREPO_RELEASE_RPM, ELREPO_GPG_KEY,
+                    "elrepo 8 release")
                 _tool(["dnf", "install", "-y", "kmod-wireguard", "wireguard-tools"],
                       timeout=shared.TOOL_TIMEOUT_INSTALL)
-        except (subprocess.CalledProcessError, shared.ToolTimeout) as e:
+        except (subprocess.CalledProcessError, shared.ToolTimeout,
+                FileNotFoundError) as e:
             logger.error("Failed to install WireGuard: %s", e)
             sys.exit(1)
     else:
@@ -141,7 +192,8 @@ _TUNNEL_PREFIXES = ("wg", "tun", "tap")
 _VIRTUAL_PREFIXES = _TUNNEL_PREFIXES + ("docker", "veth", "br-", "virbr",
                                         "kube", "flannel", "cni", "dummy",
                                         "tap")
-_CGNAT = ipaddress.ip_network("100.64.0.0/10")   # mesh range
+# R10-M1: single source shared.MESH_SECURITY_CIDR (full RFC 6598 space).
+_CGNAT = ipaddress.ip_network(shared.MESH_SECURITY_CIDR)   # mesh range
 _SIOCGIFADDR = 0x8915
 
 

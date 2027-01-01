@@ -40,10 +40,13 @@ Documented single configuration surface (see docs/DNS-RESOLVERS.md):
   adapter state   /var/lib/shomescale/dns-adapter.json (this module)
 """
 
+import ipaddress
 import json
 import logging
 import os
 import shutil
+import socket
+import struct
 import subprocess
 from dataclasses import dataclass, field
 
@@ -52,9 +55,75 @@ logger = logging.getLogger("shomescale-resolvers")
 # The one documented adapter-state path (besides client_dns's conf/pidfile).
 ADAPTER_STATE = "/var/lib/shomescale/dns-adapter.json"
 
-# Upstream used only when a stripped orphan leaves zero usable nameservers
-# and nothing was captured from the live file (documented last resort).
-FALLBACK_UPSTREAM = ["192.168.35.1"]
+# R10-M7 (audit t_1122cfc9 §M7): the last-resort upstream used to be ONE
+# operator-home gateway IP (an RFC1918 literal) — a black hole on every
+# other network. Resolution order (documented in docs/DNS-RESOLVERS.md):
+#   1. SHOMESCALE_DNS_FALLBACK_UPSTREAM="a.b.c.d[,e.f.g.h]" — required and
+#      validated config for island networks where no public resolver is
+#      reachable; invalid literals are dropped with a warning.
+#   2. the default-route GATEWAY read from the kernel route table (the
+#      common home-router-runs-DNS case, without baking in its address).
+#   3. documented public anchors as the final last resort.
+FALLBACK_ENV_VAR = "SHOMESCALE_DNS_FALLBACK_UPSTREAM"
+PUBLIC_FALLBACK_UPSTREAM = ("1.1.1.1", "8.8.8.8")
+
+
+def default_gateway_ip(route_file="/proc/net/route"):
+    """Default-route gateway IPv4 from the kernel route table (Linux).
+
+    Returns None when there is no default route with a gateway (island
+    LAN, non-Linux, unit-test world). Prefers the lowest-metric default
+    route. Reads procfs directly — no subprocess, and crucially no probe
+    packet to a foreign host (contrast client_wireguard.get_local_ip).
+    """
+    try:
+        with open(route_file) as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return None
+    best = None  # (metric, gateway)
+    for line in lines[1:]:
+        fields = line.split()
+        if len(fields) < 8 or fields[1] != "00000000":
+            continue
+        gw_hex = fields[2]
+        if gw_hex == "00000000":
+            continue
+        try:
+            gw = socket.inet_ntoa(struct.pack("<I", int(gw_hex, 16)))
+            metric = int(fields[6])
+        except (ValueError, OSError, struct.error):
+            continue
+        if best is None or metric < best[0]:
+            best = (metric, gw)
+    return best[1] if best else None
+
+
+def _validated_ns(values):
+    ok = []
+    for v in values:
+        try:
+            ipaddress.ip_address(v)
+        except ValueError:
+            logger.warning("%s: ignoring invalid nameserver literal %r",
+                           FALLBACK_ENV_VAR, v)
+            continue
+        ok.append(v)
+    return ok
+
+
+def fallback_upstream(route_file="/proc/net/route", env=None):
+    """Last-resort upstream nameservers — never a baked-in operator LAN."""
+    env = os.environ if env is None else env
+    raw = (env.get(FALLBACK_ENV_VAR) or "").strip()
+    if raw:
+        vals = _validated_ns([v.strip() for v in raw.split(",") if v.strip()])
+        if vals:
+            return vals
+    gw = default_gateway_ip(route_file)
+    if gw:
+        return [gw]
+    return list(PUBLIC_FALLBACK_UPSTREAM)
 
 
 @dataclass
@@ -482,7 +551,7 @@ class ResolvConfAdapter(ResolverAdapter):
                 stripped = self._strip_managed(live)
                 if not stripped:
                     stripped = "\n".join(
-                        f"nameserver {ns}" for ns in FALLBACK_UPSTREAM)
+                        f"nameserver {ns}" for ns in fallback_upstream())
                 self._write_baseline(paths, stripped + "\n")
                 logger.info("rebuilt a non-managed baseline from orphaned "
                             "managed state (self-reference rule)")

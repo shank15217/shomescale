@@ -39,7 +39,6 @@ warning is logged at WARNING level so it lands in the daemon log and in
 hard limits ``client_path.spray_config`` enforces at the use site, with a
 warning; the effective string is rendered FROM THE VALIDATED SCHEMA
 (:class:`EffectiveFeatures`), so what is reported is what runs.
->>>>>>> origin/fix/feature-schema-atomic-writer-r10
 """
 
 import copy

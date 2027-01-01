@@ -48,6 +48,10 @@ STUB_UI_SHUTDOWN = client_settings_ui.shutdown
 # manager-restart drift recovery).
 DNS_RESYNC_INTERVAL = 60
 
+# R10 (audit t_1122cfc9 §2): single source for the responder-probe wait
+# (was two inline 1.5 s literals on the hello and netcheck-resync paths).
+DNS_PROBE_TIMEOUT = 1.5
+
 
 class PeerRevokedError(RuntimeError):
     """The server reports this node's credentials revoked."""
@@ -1402,7 +1406,8 @@ def _run_daemon(config, config_file, server_host=None, server_port=None):
         try:
             import shomescale_netcheck
             netcheck_report = shomescale_netcheck.netcheck(
-                servers=responders, timeout=1.5, source_ip=local_ip,
+                servers=responders, timeout=DNS_PROBE_TIMEOUT,
+                source_ip=local_ip,
                 port_mapper=port_mapper)
             _cache_netcheck(config_file, netcheck_report)
             netcheck_cadence.mark(time.time(), ok=True)
@@ -1632,7 +1637,8 @@ def _run_daemon(config, config_file, server_host=None, server_port=None):
                 try:
                     import shomescale_netcheck
                     report = shomescale_netcheck.netcheck(
-                        servers=responders, timeout=1.5, source_ip=local_ip,
+                        servers=responders, timeout=DNS_PROBE_TIMEOUT,
+                        source_ip=local_ip,
                         port_mapper=port_mapper)
                     netcheck_report = report
                     _cache_netcheck(config_file, report)
