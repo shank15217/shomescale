@@ -372,7 +372,12 @@ def peer_local_candidates(peer, local_ip, local_subnet,
 
     Ordering = ranking hint (same real prefix first, then the remaining
     provable private candidates lowest-address first). Every candidate
-    passes the aim guard; nothing unprovable is ever returned.
+    passes the aim guard; nothing unprovable is ever returned. The
+    returned list is capped at ``shared.MAX_LOCAL_ENDPOINTS``: upstream
+    sanitization already caps the advertised list (server hello, both
+    stores, netmap output), so this is defence-in-depth at the seam
+    itself — the cap can only ever bite if an upstream gate regresses
+    (QA N1).
     """
     if not local_ip:
         return []
@@ -397,6 +402,7 @@ def peer_local_candidates(peer, local_ip, local_subnet,
         return (0 if same else 1, ipaddress.IPv4Address(ip))
 
     provable.sort(key=_rank)
+    provable = provable[:shared.MAX_LOCAL_ENDPOINTS]
     out = []
     for ep in provable:
         ip = ep.rpartition(":")[0]

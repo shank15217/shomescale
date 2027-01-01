@@ -294,6 +294,43 @@ class TestOwnInterfaceAimGuard:
         assert len(calls) == 1  # second read served from the 30 s cache
 
 
+# --------------------------------------------------------------------------
+# A3 (QA N1, t_292b7da9): defence-in-depth — the seam itself never returns
+# more than shared.MAX_LOCAL_ENDPOINTS, even if an upstream cap regressed.
+# --------------------------------------------------------------------------
+class TestSeamCap:
+    def _eps(self, n):
+        return ["10.7.7.%d:51820" % i for i in range(1, n + 1)]
+
+    def _seam(self, eps):
+        return cc.peer_local_candidates(
+            {"local_endpoints": eps}, local_ip="192.168.1.10",
+            local_subnet="192.168.1.0/24", gateway_ip="192.168.1.1")
+
+    def test_over_cap_returns_at_most_cap(self):
+        cap = shared.MAX_LOCAL_ENDPOINTS
+        eps = self._eps(cap + 4)
+        cands = self._seam(eps)
+        assert len(cands) == cap
+        # The cap keeps the RANKED head, never an arbitrary slice
+        # (all lan_routed here => lowest address first).
+        assert [c.endpoint for c in cands] == eps[:cap]
+
+    def test_exactly_cap_unaffected(self):
+        cap = shared.MAX_LOCAL_ENDPOINTS
+        cands = self._seam(self._eps(cap))
+        assert len(cands) == cap
+
+    def test_cap_applies_after_aim_guard(self):
+        # Over-cap input where the head is guard-filtered: the cap counts
+        # PROVABLE entries, so junk never starves the list.
+        cap = shared.MAX_LOCAL_ENDPOINTS
+        eps = ["192.168.1.10:51820", "8.8.8.8:53"] + self._eps(cap)
+        cands = self._seam(eps)
+        assert len(cands) == cap
+        assert cands[0].endpoint == "10.7.7.1:51820"
+
+
 class TestSeamContract:
     PEER = {
         "name": "nas",
