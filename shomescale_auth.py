@@ -559,7 +559,8 @@ def authed_request(host, port, req, peer=None, admin=None,
                    sha256 cert pin (hard reject on mismatch), None is
                    trust-on-first-use (warned loudly).
       insecure_plaintext=True -> explicit, loudly-logged plaintext
-                   (one-release migration hatch only).
+                   (migration hatch only; removed at
+                   shared.PLAINTEXT_HATCH_REMOVAL).
       tls=None + server_fingerprint -> TLS with that pin.
       tls=None + no pin -> legacy plaintext WITHOUT warning: reserved for
                    embedded test harnesses that drive handle_client over a
@@ -596,7 +597,8 @@ def authed_request(host, port, req, peer=None, admin=None,
         _plog = logging.getLogger("shomescale-auth")
         _plog.error(
             "!! INSECURE PLAINTEXT admin/peer request to %s:%d "
-            "(insecure_plaintext explicitly set). DEPRECATED hatch.",
+            "(insecure_plaintext explicitly set). DEPRECATED hatch, "
+            "removed at shared.PLAINTEXT_HATCH_REMOVAL.",
             host, port)
         sock = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
         sock.settimeout(timeout)

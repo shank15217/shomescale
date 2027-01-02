@@ -268,29 +268,29 @@ class DaemonWiringTests(unittest.TestCase):
         self.assertIn("report_path failed", block)  # logs only
 
     def test_netcheck_refresh_on_cadence_and_endpoint_change(self):
-        block = _between(self.src, "netcheck_cadence.due(time.time(),",
+        block = _between(self.src, "netcheck_cadence.due(shared.CLOCK.now(),",
                          "R7-T5: control-plane health facts")
         self.assertIn("force=endpoint_changed", self.src)
         self.assertIn("shomescale_netcheck.netcheck(", block)
         self.assertIn("source_ip=local_ip", block)      # probes from CURRENT
         self.assertIn("_cache_netcheck(config_file, report)", block)
         self.assertIn("netcheck_report = report", block)  # hello carries it
-        self.assertIn("netcheck_cadence.mark(time.time(), ok=True)", block)
+        self.assertIn("netcheck_cadence.mark(shared.CLOCK.now(), ok=True)", block)
 
     def test_refresh_block_cannot_break_heartbeat(self):
-        block = _between(self.src, "netcheck_cadence.due(time.time(),",
+        block = _between(self.src, "netcheck_cadence.due(shared.CLOCK.now(),",
                          "R7-T5: control-plane health facts")
         self.assertIn("except Exception as e:", block)
         self.assertIn("netcheck refresh failed", block)
-        self.assertIn("netcheck_cadence.mark(time.time(), ok=False)",
+        self.assertIn("netcheck_cadence.mark(shared.CLOCK.now(), ok=False)",
                       block)  # failure => short backoff, loop survives
 
     def test_startup_netcheck_marks_cadence(self):
         block = _between(self.src,
                          "netcheck_report = shomescale_netcheck.netcheck(",
                          "R7-T5: hello telemetry state")
-        self.assertIn("netcheck_cadence.mark(time.time(), ok=True)", block)
-        self.assertIn("netcheck_cadence.mark(time.time(), ok=False)",
+        self.assertIn("netcheck_cadence.mark(shared.CLOCK.now(), ok=True)", block)
+        self.assertIn("netcheck_cadence.mark(shared.CLOCK.now(), ok=False)",
                       block)
 
     def test_endpoint_watch_updates_hello_and_forces_refresh(self):

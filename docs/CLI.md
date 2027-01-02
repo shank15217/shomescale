@@ -27,6 +27,45 @@ are scoped under their parent (`lock status` ≠ `dns status` ≠
   `tests/test_cli_parity.py` tripwires stdout for key/token shapes.
 - `shomescale --version` prints the client version; unknown verbs exit 2.
 
+## Configuration precedence (R11-Q9)
+
+Three layers exist. The general resolution order is **flag > environment
+> file/default**: an explicit command-line flag always wins; the
+environment variable is the documented default of that flag (or the only
+source for env-only knobs below); the on-disk state/config file supplies
+values when neither is present. Exceptions are listed per row — they
+exist where the file is *runtime state* rather than configuration.
+
+| Variable | Surface | Precedence | Notes |
+|---|---|---|---|
+| `SHOMESCALE_STATE_DIR` | client state location | `--config` flag > `$SHOMESCALE_STATE_DIR`/state.json > script-dir `config.json` (dev layout) | packaged units set it via `StateDirectory=shomescale` |
+| `SHOMESCALED_ARGS` | extra argv for `shomescaled` (systemd `EnvironmentFile`) | appended argv — a literal flag later on the command line wins (argparse last-wins) | `/etc/default/shomescaled` |
+| `SHOMESCALE_LOG` | `shomescaled` log level | env only; default `INFO` | no flag exists |
+| `SHOMESCALE_ENROLL_TOKEN` | `register` bootstrap credential | `--auth-key` > env token > server policy | R2.4: an auth key REPLACES the shared token; never persisted |
+| `SHOMESCALE_SERVER_FINGERPRINT` | TLS cert pin for CLI/admin requests | `--server-fingerprint` > env | the running daemon uses the pin stored in its state file, not env |
+| `SHOMESCALE_WEB_TOKEN` | dashboard access token | `--web-token` > env | mandatory for public binds |
+| `SHOMESCALE_ADMIN_ID`, `SHOMESCALE_ADMIN_SECRET` | admin credentials for admin CLI | flag > env | credentials authenticate against the admin store — the store, not the env, is the identity authority |
+| `SHOMESCALE_REQUIRE_DEVICE_APPROVAL` | coordinator approval gate | **settings.json > env > default** — the env var seeds the gate only once, when settings.json is absent; afterwards the admin toggle is the state | corrupt settings file forces the gate ON (fail closed) |
+| `SHOMESCALE_RELAY_MAP` | coordinator relay map path | env only (the map FILE is the object; `set_relay_map()` for embedded use) | R11-Q9: validated at startup — a broken map REFUSES boot; at runtime `get_relay_map` distinguishes broken from absent and clients fall back to their cached map |
+| `SHOMESCALE_WAIT_TIMEOUT` | `shomescale wait` boot budget | `--timeout` > env > built-in default | the `shomescale-online` unit ships 300 s |
+| `SHOMESCALE_DNS_FALLBACK_UPSTREAM` | resolver-adapter fallback upstreams | env only | see [DNS-RESOLVERS.md](DNS-RESOLVERS.md) |
+| `SHOMESCALE_SSH_DIR` | `shomescale ssh` key/cert dir | env > `~/.ssh/shomescale` | deliberately not `~/.ssh` (auto-offer hazard) |
+| `SHOMESCALE_S2B_FABRIC_DIR` | S2b subnet-router fabric dir | env only | |
+| `SHOMESCALE_INSTALL_ROOT`, `SHOMESCALE_UPDATE_DIR` | update lifecycle roots | env only | `shomescale update` |
+| `SHOMESCALE_UPDATE_HOOK` | update pause points | env only | test/diagnostic seam |
+| `SHOMESCALE_ALLOW_DOWNGRADE` | update downgrade guard | env only (`=1`) | |
+| `SHOMESCALE_SNAP_BASE` | `shomescale-net` snapshot base | `--base` > env | |
+| `SHOMESCALE_RELAY_DEBUG` | relay dataplane debug logging | env only | |
+| `SHOMESCALE_COMMIT` | build provenance stamp in telemetry | env only | |
+
+Removed: `SHOMESCALE_ADMIN_TOKEN` (legacy shared admin secret) no longer
+exists as an input — see `shared.ADMIN_SECRET_ENV` history.
+
+Client state file (state.json): unknown top-level keys are **warned
+about** at daemon start (R11-Q9) — a typo'd key has no effect and the
+warning names it; the node still starts (warnings never brick an
+enrolled node). The known set is `client_daemon.KNOWN_CONFIG_KEYS`.
+
 ## Client — `shomescale` (console script → `client:main`)
 
 | Verb | Summary | JSON | Notes |

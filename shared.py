@@ -10,6 +10,7 @@ import os
 import re as _re
 import subprocess as _subprocess
 import tempfile as _tempfile
+import time as _time
 
 # ---------------------------------------------------------------------------
 # Release identity (P9: shomescale --version, update downgrade guard)
@@ -19,6 +20,52 @@ VERSION = "1.1.0"
 # Lowest release that ships `shomescale update` itself. A downgrade target
 # below this can never run update afterwards, so the guard must refuse it.
 UPDATE_MIN_VERSION = "0.1.0"
+
+# R11-Q10: deprecation bookkeeping for the plaintext coordination hatch
+# (--allow-plaintext server side, --insecure-plaintext client side). The
+# vague single-release announcement of v1.0.0 survived all of v1.1.0 — a
+# promise CI could not falsify. This constant is
+# the single source of truth for when it disappears; every deprecation
+# comment names THIS CONSTANT, never a hardcoded release, so the promise
+# can move exactly once (here). tests/test_plaintext_hatch_deprecation.py
+# FAILS the build the moment shared.VERSION reaches this release: the
+# train must then either remove the hatch (client.py, server.py,
+# shomescale_transport.py, shomescale_auth.py plaintext paths) or
+# consciously rewrite this constant with an operator-approved reason.
+# Target v1.2.0 per docs/V1.2-PLAN.md V12-04.
+PLAINTEXT_HATCH_REMOVAL = "1.2.0"
+
+# ---------------------------------------------------------------------------
+# R11-Q8 clock contract (R10-AUDIT-CODE §3.8)
+# ---------------------------------------------------------------------------
+
+
+class Clock:
+    """The single timekeeping contract: monotonic for DEADLINES, wall only
+    for timestamps.
+
+    ``now()`` — deadline/cadence arithmetic. Monotonic: an NTP step (Pi
+    boxes without RTC step BACKWARD routinely) can neither stall a cadence
+    until wall time catches up nor storm one on a forward jump.
+
+    ``wall()`` — ONLY for timestamps that are persisted to disk, sent on
+    the wire, or logged, where cross-host/reboot comparability matters and
+    a deadline decision must never be derived from the value.
+
+    Modules read the default ``CLOCK`` (or take a Clock parameter); tests
+    inject a fake clock object instead of patching the stdlib ``time``
+    module. ``tests/test_clock_discipline.py`` gates the migrated modules:
+    no deadline variable may be fed by ``time.time()`` again.
+    """
+
+    def now(self) -> float:
+        return _time.monotonic()
+
+    def wall(self) -> float:
+        return _time.time()
+
+
+CLOCK = Clock()
 
 # ---------------------------------------------------------------------------
 # Network

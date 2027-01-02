@@ -89,12 +89,49 @@ def _write_route_ha_diag(path, route_mgr, route_ha):
         logger.warning("could not persist route-HA diag: %s", e)
 
 
+# R11-Q9: every top-level key a client state file may legitimately carry —
+# the union of what client.py register/enroll WRITES and what the
+# client*/daemon modules READ. Adding a config key means adding it here in
+# the same change as the reader; load_config() warns on everything else.
+# Grouped by origin, comments carry release context.
+KNOWN_CONFIG_KEYS = frozenset({
+    # identity / registration (client.py)
+    "name", "uuid", "device_id", "key_schema", "key_generation",
+    "pubkey", "privkey",                      # privkey: legacy escrow
+    "pending_approval",
+    # addressing
+    "internal_ip", "internal_ip6", "local_ip", "listen_port",
+    # coordinator pin
+    "server_host", "server_port", "server_fingerprint", "server_pub",
+    "server_plaintext",                       # DEPRECATED hatch marker
+    # operator knobs read by the daemon / feature modules
+    "safe_mode", "accept_dns", "beacon_endpoint", "stun_responders",
+    "peer_cache_ttl_seconds", "path_profile", "relay_b",
+    "advertise_exit", "exit_node",
+    "flows_enabled", "flows_exit_fields",
+    "metrics_bind", "metrics_port",
+    # daemon-maintained state living in the same file
+    "last_good_epoch", "lock_no_state",
+})
+
+
 def load_config(config_file):
     import shomescale_state
     obj, recovered = shomescale_state.read_json_with_fallback(config_file)
     if recovered:
         logger.warning("config %s missing/corrupt; recovered from %s",
                        config_file, recovered)
+    # R11-Q9 (R10-AUDIT-CODE §3.9): a typo'd top-level key silently
+    # becomes default behaviour — the invisible half-configured node.
+    # WARN, never refuse: state files written by older releases must
+    # still boot (V1.2-PLAN risk note for this card).
+    if obj:
+        unknown = sorted(set(obj) - KNOWN_CONFIG_KEYS)
+        if unknown:
+            logger.warning(
+                "config %s carries unknown key(s): %s — they have NO "
+                "effect; check the spelling (known set: client_daemon."
+                "KNOWN_CONFIG_KEYS)", config_file, ", ".join(unknown))
     # v2 identity (R2.2): the WireGuard private key lives ONLY in state/node.key,
     # never in state.json. Attach it to the in-memory config for the WG config
     # renderer/paths that expect config["privkey"]; persistence strips it again.
@@ -353,7 +390,7 @@ def lock_filter_peers(engine, peers, state_dir):
                   for p in dropped]
     shared.write_private_json(
         os.path.join(state_dir, lockmod.LOCKED_OUT_FILE),
-        {"updated": time.time(), "head": engine.head(),
+        {"updated": shared.CLOCK.wall(), "head": engine.head(),
          "peers": locked_out})
     return kept, locked_out
 
@@ -385,7 +422,9 @@ class _Cadence:
     """Deadline scheduler for one periodic self-report (R7-T6).
 
     The clock is a parameter, never read here: the daemon passes
-    time.time(), tests pass a fake clock. ``due()`` answers whether a
+    ``shared.CLOCK.now()`` — the monotonic deadline clock (R11-Q8: an NTP
+    step must not stall or storm a self-report cadence); tests pass a fake
+    clock. ``due()`` answers whether a
     report is owed now; ``mark()`` records that one went out and sets the
     next deadline ``interval_s`` out (``retry_s`` out when ``ok`` is
     False, so a failed diagnostic probe retries sooner than the full
@@ -425,7 +464,7 @@ def _write_path_state(nat_mgr, config_file, force=False):
     R7-T6 adds content dedup: an unchanged peer snapshot is NOT rewritten
     (the ``updated`` stamp alone must not drive periodic file churn).
     """
-    now = time.time()
+    now = shared.CLOCK.now()  # R11-Q8: throttle is a DEADLINE, monotonic
     if not force and now - getattr(nat_mgr, "_s4b_last_write", 0.0) < 5.0:
         return
     nat_mgr._s4b_last_write = now
@@ -436,7 +475,10 @@ def _write_path_state(nat_mgr, config_file, force=False):
         if not force and key == getattr(nat_mgr, "_s4b_last_key", None):
             return
         nat_mgr._s4b_last_key = key
-        payload = {"thresholds": dict(HYSTERESIS), "updated": now,
+        # R11-Q8: ``updated`` is a PERSISTED timestamp — wall is correct
+        # here (diag readers compare it across restarts), never a deadline.
+        payload = {"thresholds": dict(HYSTERESIS),
+                   "updated": shared.CLOCK.wall(),
                    "peers": peers}
         dst = os.path.join(os.path.dirname(config_file), "path_state.json")
         tmp = dst + ".tmp"
@@ -910,7 +952,7 @@ def _run_daemon(config, config_file, server_host=None, server_port=None):
             logger.warning("DNS not applied: %s", st.get("reason"))
 
     def _dns_resync():
-        now = time.time()
+        now = shared.CLOCK.now()  # R11-Q8 deadline clock
         if dns_gate["applied"] and now >= dns_gate["resync_at"]:
             dns_gate["resync_at"] = now + DNS_RESYNC_INTERVAL
             try:
@@ -976,7 +1018,7 @@ def _run_daemon(config, config_file, server_host=None, server_port=None):
             stub_gate["placed"] = bool(
                 STUB_PLACER().get("ok"))
         if stub_gate["placed"] and stub_gate["ui"] is None:
-            now = time.time()
+            now = shared.CLOCK.now()  # R11-Q8 deadline clock
             if now >= stub_gate["ui_retry_at"]:
                 stub_gate["ui_retry_at"] = now + DNS_RESYNC_INTERVAL
                 handle = STUB_UI_START(_stub_state, config_file)
@@ -1085,7 +1127,7 @@ def _run_daemon(config, config_file, server_host=None, server_port=None):
                         config_ttl=config.get("peer_cache_ttl_seconds"))
         if apply_epoch:
             _persist_epoch()
-        last_peer_check = time.time()
+        last_peer_check = shared.CLOCK.now()  # R11-Q8 deadline clock
 
     logger.info("Starting daemon loop for %s (%s) ID=%s",
                 config["name"], config["internal_ip"], node_id)
@@ -1414,10 +1456,10 @@ def _run_daemon(config, config_file, server_host=None, server_port=None):
                 source_ip=local_ip,
                 port_mapper=port_mapper)
             _cache_netcheck(config_file, netcheck_report)
-            netcheck_cadence.mark(time.time(), ok=True)
+            netcheck_cadence.mark(shared.CLOCK.now(), ok=True)
             logger.info("netcheck: %s", netcheck_report)
         except Exception as e:  # diagnostics must never gate the daemon
-            netcheck_cadence.mark(time.time(), ok=False)
+            netcheck_cadence.mark(shared.CLOCK.now(), ok=False)
             logger.warning("netcheck failed: %s", e)
 
     # R7-T5: hello telemetry state (diagnosis only, v1 schema). Built from
@@ -1578,7 +1620,7 @@ def _run_daemon(config, config_file, server_host=None, server_port=None):
             # regressed: telemetry must never affect a heartbeat.
             try:
                 client_telemetry.attach_telemetry(
-                    req, telemetry, now=time.time(),
+                    req, telemetry, now=shared.CLOCK.wall(),
                     coordinator=(active_host, active_port))
             except Exception as e:
                 logger.debug("telemetry attach skipped: %s", e)
@@ -1636,7 +1678,7 @@ def _run_daemon(config, config_file, server_host=None, server_port=None):
             # probe keeps the last good report and retries after the short
             # backoff. Never allowed to disturb the heartbeat.
             if (responders or port_mapper is not None) and \
-                    netcheck_cadence.due(time.time(),
+                    netcheck_cadence.due(shared.CLOCK.now(),
                                          force=endpoint_changed):
                 try:
                     import shomescale_netcheck
@@ -1646,10 +1688,10 @@ def _run_daemon(config, config_file, server_host=None, server_port=None):
                         port_mapper=port_mapper)
                     netcheck_report = report
                     _cache_netcheck(config_file, report)
-                    netcheck_cadence.mark(time.time(), ok=True)
+                    netcheck_cadence.mark(shared.CLOCK.now(), ok=True)
                     logger.info("netcheck refresh: %s", report)
                 except Exception as e:
-                    netcheck_cadence.mark(time.time(), ok=False)
+                    netcheck_cadence.mark(shared.CLOCK.now(), ok=False)
                     logger.warning("netcheck refresh failed: %s", e)
             # R7-T5: control-plane health facts. A success that follows any
             # failed exchange is one reconnect (recovery event).
@@ -1683,7 +1725,7 @@ def _run_daemon(config, config_file, server_host=None, server_port=None):
             except Exception as e:
                 logger.warning("Serve cert renewal failed: %s", e)
 
-            now = time.time()
+            now = shared.CLOCK.now()  # R11-Q8 deadline clock
             if now - last_peer_check > shared.PEER_CHECK_INTERVAL:
                 # Reconcile our keys with the server: legacy escrowed
                 # peers FETCH the server-minted keypair; v2 peers answer
@@ -2101,7 +2143,7 @@ def _run_daemon(config, config_file, server_host=None, server_port=None):
                 # data plane is never gated on reporting (and a failed
                 # send leaves the snapshot due for the next tick).
                 if transitions or snap_cadence.due(
-                        time.time(), force=control_recovered):
+                        shared.CLOCK.now(), force=control_recovered):
                     try:
                         send_request(active_host, active_port, {
                             "action": "report_path",
@@ -2116,7 +2158,7 @@ def _run_daemon(config, config_file, server_host=None, server_port=None):
                             "changed": shared.sanitize_path_transitions(
                                 transitions),
                         }, peer_auth=peer_auth)
-                        snap_cadence.mark(time.time())
+                        snap_cadence.mark(shared.CLOCK.now())
                     except (ConnectionRefusedError, ConnectionError,
                             OSError, RuntimeError) as e:
                         logger.warning("report_path failed: %s", e)
