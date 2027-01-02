@@ -1,11 +1,10 @@
 # Changelog
 
-## Unreleased — v1.1.0
+## v1.1.0 — 2027-01-01
 
 ### Adaptive path engine is now the default (contract change)
 
-- **`adaptive_path: true` is a new default-on feature key** (decision
-  t_3c1ed27c D3). A default client now runs the connection ladder with
+- **`adaptive_path: true` is a new default-on feature key** (product decision). A default client now runs the connection ladder with
   **local-first bring-up**: same-VLAN and routed-local candidates
   advertised via `local_endpoints[]` are preferred; on handshake/probe
   failure the client automatically re-aims to the next rung — including
@@ -68,18 +67,18 @@
   re-sanitized by the coordinator (client input is untrusted). Payloads,
   DNS names and key material cannot pass the whitelist. Telemetry
   failure never gates path selection or mesh sync.
-- **Honesty (audit risk 7):** README/ROADMAP no longer claim relay
+- **Honesty:** README/ROADMAP no longer claim relay
   fallback shipped working in v1.0.0 (the code existed but the default
   ladder was off/unwired). **v1.1.0 release note: UDP-blocked networks
   (networks that block UDP outright) have NO relay path until the
   Option-C TLS shim** —
   `RELAY_TLS` is reserved-empty and diagnostics render it as such,
   never a fake rung. IPv6-only pairs have no rung in v1.1.0 and land in
-  `BLOCKED` with `blocked_reason=no_path` (matrix row R22).
+  `BLOCKED` with `blocked_reason=no_path`.
 
 ### Fixed (v1.1.0 review follow-ups)
 
-- **Total-partition descent sawtooth (A1, R10-REVIEW t_99bcfa97):** with
+- **Total-partition descent sawtooth:** with
   EVERY rung blackholed mid-session and a frozen `latest-handshakes`
   from the just-live session, the ladder could re-promote off the next
   rung back onto the just-condemned one (LAN promote hold 0 s; the
@@ -87,8 +86,27 @@
   Promotion back ONTO a rung condemned during this lifetime now
   requires a handshake completed after the condemnation — mirroring the
   existing `blocked_since` guard. Descent is exactly one transition per
-  rung, zero promotes, terminating in BLOCKED. The live-leg case (R0)
+  rung, zero promotes, terminating in BLOCKED. The live-leg case
   is unchanged: real recovery there completes a new handshake.
+- **RELAY_UDP pin — no auto-recovery after relay fallback:** relayed keepalives roamed the kernel WG endpoint off
+  the aimed direct endpoint, so the aim-evidence gate vetoed every
+  upward promotion while the relay binding was alive (daemon restart
+  was the only way back). Upward promotion now rides attributed
+  evidence (strike-ledger rung rotation, windowed evidence clock,
+  rx-flat gap tolerance up to 3 probe ticks); the commit path still
+  requires healthy + hold + on-aim attribution + not-condemned.
+  Live-verified recovery RELAY_UDP → PUBLIC_DIRECT in 311 s and
+  RELAY_UDP → LAN_DIRECT, one transition each, cooldown ladder intact.
+- **Aim-guard own-address rejection and candidate-seam cap:**
+  the aim guard now rejects ALL own physical-interface addresses as
+  promotion evidence, and `peer_local_candidates()` is capped at
+  `MAX_LOCAL_ENDPOINTS` (defence-in-depth).
+- **NAT observer/STUN port hygiene:** `--observe-port` help and
+  `PassiveObserver` now agree with the documented 3479 default, and the
+  server rejects equal non-zero STUN/observer ports at startup instead of
+  failing later with `EADDRINUSE`.
+- **Coordinator slowloris:** every accepted socket read is now bounded;
+  a slow client could previously pin handler threads indefinitely.
 
 ## v1.0.0 — 2026-12-31
 

@@ -235,3 +235,16 @@ def test_beacon_constants_locked():
     assert len(base64.b64decode(client_nat.BEACON_PUBKEY)) == 32
     reloaded = importlib.reload(client_nat)
     assert reloaded.BEACON_PUBKEY == client_nat.BEACON_PUBKEY
+
+
+def test_start_server_rejects_same_stun_and_observe_port():
+    """D2: following the old '--observe-port ... use 3478' help used to bind
+    two UDP sockets on 3478 and fail late with EADDRINUSE. Validation now
+    refuses the collision up front with exit code 2."""
+    try:
+        server.start_server("127.0.0.1", 1, False, "", "", "", 0, 0, None,
+                            observe_port=3478, stun_port=3478)
+    except SystemExit as exc:
+        assert exc.code == 2
+    else:
+        raise AssertionError("expected start_server to reject equal ports")

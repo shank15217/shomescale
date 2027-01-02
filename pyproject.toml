@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "shomescale"
-version = "1.0.0"
+version = "1.1.0"
 description = "From-scratch WireGuard mesh VPN: central directory server, DNS (*.shomescale), web dashboard, ACLs, key rotation"
 readme = "README.md"
 requires-python = ">=3.9"
