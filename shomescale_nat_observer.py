@@ -122,7 +122,7 @@ class ObservationLedger:
 class PassiveObserver:
     """UDP listener that records and never replies."""
 
-    def __init__(self, ledger, host="0.0.0.0", port=3478,
+    def __init__(self, ledger, host="0.0.0.0", port=3479,
                  on_observation=None):
         self.ledger = ledger
         self.host = host

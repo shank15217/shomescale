@@ -1,12 +1,12 @@
 # shomescale roadmap and status
 
-**Updated:** 2027-01-01 · reflects `main` at `ad0bc42` (PRs #5–#14, #20, and the #19 adaptive-connectivity merge).
+**Updated:** 2027-01-01 · reflects `main` at the v1.1.0 release (`docs/RELEASING.md`).
 
-**v1.1.0 is merged but not yet released.** The adaptive-connectivity train (LAN-first ladder,
-`local_endpoints[]`, Option-B relay wiring, path diagnostics) is on `main` as of `ad0bc42`
-(PR #19); `shared.VERSION` is still `1.0.0`, and deploy + tag are still ahead and gated on the
-operator port checklist. Forward-looking work — including everything in the next-steps table
-below and the v1.2 slots — is tracked in [docs/V1.2-PLAN.md](docs/V1.2-PLAN.md).
+**v1.1.0 is released.** The adaptive-connectivity train (LAN-first ladder,
+`local_endpoints[]`, Option-B relay wiring, path diagnostics) plus the RELAY_UDP
+upward-recovery fix are on `main`; `shared.VERSION` is `1.1.0`. Forward-looking
+work — including everything in the next-steps table below and the v1.2 slots — is
+tracked in [docs/V1.2-PLAN.md](docs/V1.2-PLAN.md).
 
 shomescale has moved from the early "WireGuard mesh + dashboard" prototype
 to a feature-complete home/lab tailnet implementation. The core feature set
@@ -63,16 +63,16 @@ tracker is the board-linked record and is what gets updated as cards land.
 | Item | Status | Why it matters |
 |---|---|---|
 | **WAN phase: cross-network testing** | 🔜 Active | Validate NAT traversal, relay fallback, exit nodes, and DNS under real WAN conditions (Hetzner VPS + pi-cluster10 dual-WAN testbed); operator has a second-network decision pending |
-| **v1.1.0 release** | ⏳ Pending tag | PR #19 has merged to `main` (`ad0bc42`); what remains is the lab deploy (`t_5398efdd`), the operator port checklist, and the version bump/packages/tag (`t_ef6a58e1`, `docs/RELEASING.md`). Forward items below start from `main` but must not fork that release train |
+| **v1.1.0 release** | ✅ Released | Adaptive-connectivity train + RELAY_UDP upward-recovery fix merged to `main`; v1.1.0 version bump, packages, tag, release branch and final lab deploy per `docs/RELEASING.md`. Forward items below start from `main` and must not fork `release/v1.1.0` |
 | **Exit-node IPv6 end-to-end** — `V12-05` | ⚠️ Partial | Client refuses half-tunnels and can route v6, but coordinator still issues IPv4-only service addresses and peer `AllowedIPs`; needs server-side v6 allocation/issuance + end-to-end v6 netns row |
 | **Exit apply on boot** — `V12-06` | ⚠️ Partial | `exit enable` persists flags/config; daemon restart does not automatically re-apply an enabled exit. Wire explicit boot-time reapply or document as operator action |
 | **`dns.policy` `use_with_exit_node`** — `V12-08` | ⚠️ Reserved | Field round-trips through validation but is not wired as a behavior; the live control is `exit.dns_through_exit` (explicit opt-in). Decide to wire it or retire it |
 | **PostgreSQL DNS policy parity** — `V12-07` | ⚠️ Partial | `dns.policy` is carried by the JSON PeersStore; `PgStore` does not implement the DNS policy mixin yet and serves policy-less (`docs/DNS-POLICY.md`) |
-| **Option-C TLS relay (`RELAY_TLS`)** — `V12-01` | 🅿️ Parked | Option-B UDP relay ships in v1.1.0; UDP-blocked networks have no relay path until the TLS shim materializes the reserved rung. Card `t_78be214a`, parked by decision D4 until v1.1.0 is released |
+| **Option-C TLS relay (`RELAY_TLS`)** — `V12-01` | 🅿️ Parked | Option-B UDP relay ships in v1.1.0; UDP-blocked networks have no relay path until the TLS shim materializes the reserved rung. Parked by decision D4 until v1.1.0 is released and deployed |
 | **Port-count reduction** — `V12-02` | ✅ Research closed | Verdict (`t_4082db1e`, `R10-PORT-REDUCTION.md`): STUN + observer can share one UDP socket by first-byte demux (v1.2 default); relay-B joins only as opt-in `--udp-compact` until measured; control+`/api/v1` already share one TLS/ALPN listener so `10000→443` is a number change (server dual-listen v1.2, client default v1.3); WireGuard's port is never shared. Target: TCP 443 + UDP 3478 (STUN+observer) + UDP 42042 (opt-in relay) — TCP only on default deployments |
-| **v1.1.0 listener defects D1/D2/D3** — `V12-10` | ⚠️ Found pre-tag | D1 `docs/RELAY-B-DEPLOY.md` falsely claims STUN and observer cannot share a socket; D2 `--observe-port` help/`PassiveObserver` default say 3478 while docs/packaging use 3479 ⇒ late `EADDRINUSE` instead of a startup error; D3 packaging enables STUN+observer by default while clients default `nat_traversal` off ⇒ two unused public UDP responders. D2+D1 are worth fixing before the tag |
+| **v1.1.0 listener defects** — `V12-10` | ⚠️ D1/D2 fixed; D3 partial | D1 `docs/RELAY-B-DEPLOY.md` now describes the two separate listeners accurately; D2 `--observe-port` help/default now agree on 3479 and the server rejects equal STUN/observer ports at startup. D3 was evaluated and deferred: packaged STUN+observer defaults stay enabled while clients default `nat_traversal` off — gate listeners on capability in v1.2 |
 | **Android client** — `V12-09` | 📝 Unscoped | Largest remaining parity gap; no card and no toolchain decision yet. `path_profile` mobile constants shipped in v1.1.0 as preparation only |
-| **Code review and next-milestone cards** | ✅ Done → see tracker | The review happened (R10 decisions `t_3c1ed27c`, code-quality audit `t_5afb1831`, review `t_99bcfa97`); its output is the v1.2 tracker rows and the post-review hardening cards (`V12-03`, `V12-04`) |
+| **Code review and next-milestone cards** | ✅ Done → see tracker | The review happened (R10 decisions, code-quality audit, security review); its output is the v1.2 tracker rows and the post-review hardening cards (`V12-03`, `V12-04`). `V12-03` shipped in v1.1.0 |
 
 ## Deliberately out of scope / frozen
 

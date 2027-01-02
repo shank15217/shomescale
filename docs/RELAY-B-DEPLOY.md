@@ -57,11 +57,13 @@ firewall port) or `RELAY_UDP tier DISABLED ...` in the journal.
 | **3478** | **udp** | inbound | STUN binding responder (`--stun-port`) | recommended (`OBSERVED_DIRECT`) |
 | **3479** | **udp** | inbound | NAT observer ledger (`--observe-port`) | recommended (`OBSERVED_DIRECT`) |
 
-STUN and the observer **cannot share one UDP socket**: they are two
-independent protocol listeners (a Binding-reply responder vs. the
-beacon-tuple ledger), each bound separately in `start_server`
-(`run_stun_responder` / `start_observer`). Sharing would require a
-demultiplexer neither protocol has. Recommended split: **3478 STUN,
+STUN and the observer are **two separate UDP listeners in v1.1.0**:
+`start_server` binds `run_stun_responder` and `start_observer` on their
+own sockets (`--stun-port` / `--observe-port`). They therefore need
+distinct ports; the server rejects equal non-zero values at startup
+instead of failing later with `EADDRINUSE`. Sharing one socket via a
+one-byte demultiplexer is possible and tracked for v1.2 (V12-02), but is
+not implemented in this release. Recommended split: **3478 STUN,
 3479 observer** (3478 is the IANA STUN port; the observer is a
 proprietary beacon listener and takes the neighbor port).
 

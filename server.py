@@ -2639,8 +2639,8 @@ def run_stun_responder(port, host="0.0.0.0"):
     """Tiny RFC 5389 binding responder (classification helper, S4).
 
     NOT the beacon observer: this one answers, on its own port, so clients
-    can classify their NAT against >= 2 independent responders. Never runs
-    on the observer's 3478 by default.
+    can classify their NAT against >= 2 independent responders. Recommended
+    split: --stun-port 3478, --observe-port 3479.
     """
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -2728,6 +2728,10 @@ def start_server(host, port, bg, log_file, pid_file, peers_file, web_port, dns_p
                  metrics_port=0, metrics_bind="127.0.0.1",
                  relay_b=False, relay_b_port=42042, relay_b_state=None,
                  relay_b_advertise=None):
+    if stun_port > 0 and observe_port > 0 and stun_port == observe_port:
+        print("--stun-port and --observe-port cannot use the same UDP port "
+              "(recommended: --stun-port 3478 --observe-port 3479)")
+        sys.exit(2)
     if backend == "pg":
         if not dsn:
             print("--pg requires --dsn")
@@ -3079,7 +3083,8 @@ def build_server_parser() -> argparse.ArgumentParser:
                          "only; a public address is refused at startup (G4)")
     sp.add_argument("--acls", default=None, help="Path to acls.json")
     sp.add_argument("--observe-port", type=int, default=0,
-                    help="Passive NAT tuple recorder (UDP, 0=disabled; use 3478)")
+                    help="Passive NAT tuple recorder (UDP, 0=disabled; "
+                         "recommended 3479 when STUN uses 3478)")
     sp.add_argument("--observer-token", default=None,
                     help="Shared token for out-of-process relays posting report_observed")
     sp.add_argument("--stun-port", type=int, default=0,
