@@ -461,11 +461,11 @@ def _paths_status(config_file):
         peers[name] = entry
         rung = p.get("state") or "UNKNOWN"
         counts[rung] = counts.get(rung, 0) + 1
+    from client_path import RELAY_TLS, RUNG_NOTES
     return {"updated": payload.get("updated"),
             "thresholds": payload.get("thresholds"),
             "counts": counts, "peers": peers,
-            "note": "RELAY_TLS reserved-empty: no TLS relay tier in "
-                    "this release"}
+            "note": RUNG_NOTES[RELAY_TLS]}
 
 
 def cmd_status(server_host, server_port, paths, as_json=False):
