@@ -1,10 +1,10 @@
 # Changelog
 
-## Unreleased — v1.2.0
+## v1.1.1 — 2027-01-02
 
 ### Added
 
-- **TLS relay (`RELAY_TLS` materialized, v1.1.x, t_78be214a).** The
+- **TLS relay (`RELAY_TLS` materialized, v1.1.1).** The
   bottom ladder rung now exists: the same framed relay role carried
   inside TLS over TCP 443, for networks that block UDP entirely (every
   UDP except DNS dropped) where the UDP relay cannot exist at all.

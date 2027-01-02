@@ -230,12 +230,13 @@ class RelayCBridge:
         revoke, node gone) has its injection socket CLOSED — the
         candidate disappears from ``ladder_endpoints`` and the ladder
         demotes it off RELAY_TLS (recheck-on-sync demotion)."""
-        want = set()
+        want = {}
         for p in peers:
             if p.get("relay_tls_alloc") and p.get("pubkey"):
-                want.add(str(p["pubkey"]))
+                want[str(p["pubkey"])] = str(p.get("name") or p["pubkey"])
         with self._lock:
-            for pub in want - set(self._peers):
+            for pub in set(want) - set(self._peers):
+                peer_name = want.get(pub, pub)
                 try:
                     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
                     sock.bind(("127.0.0.1", 0))
@@ -243,11 +244,11 @@ class RelayCBridge:
                     self._sel.register(sock, selectors.EVENT_READ, data=pub)
                     self._peers[pub] = sock
                     logger.info("relay_tls provisioned peer %s inject %s:%d",
-                                p.get("name"), *sock.getsockname())
+                                peer_name, *sock.getsockname())
                 except OSError as e:
                     logger.error("relay_tls inject socket for %s failed: %s",
-                                 p.get("name"), e)
-            for pub in set(self._peers) - want:
+                                 peer_name, e)
+            for pub in set(self._peers) - set(want):
                 self._drop_peer(pub)
 
     def _drop_peer(self, pub: str) -> None:
