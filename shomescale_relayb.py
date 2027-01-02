@@ -311,6 +311,8 @@ class Allocation:
         self.a = a
         self.b = b
         self.generation = generation
+        # R11-Q8: wall timestamp for bookkeeping/diagnostics ONLY; every
+        # relayb DEADLINE uses time.monotonic()/shared.CLOCK.now().
         self.granted_at = time.time()
 
     def covers(self, src: bytes, dst: bytes) -> bool:

@@ -10,6 +10,7 @@ import os
 import re as _re
 import subprocess as _subprocess
 import tempfile as _tempfile
+import time as _time
 
 # ---------------------------------------------------------------------------
 # Release identity (P9: shomescale --version, update downgrade guard)
@@ -33,6 +34,38 @@ UPDATE_MIN_VERSION = "0.1.0"
 # consciously rewrite this constant with an operator-approved reason.
 # Target v1.2.0 per docs/V1.2-PLAN.md V12-04.
 PLAINTEXT_HATCH_REMOVAL = "1.2.0"
+
+# ---------------------------------------------------------------------------
+# R11-Q8 clock contract (R10-AUDIT-CODE §3.8)
+# ---------------------------------------------------------------------------
+
+
+class Clock:
+    """The single timekeeping contract: monotonic for DEADLINES, wall only
+    for timestamps.
+
+    ``now()`` — deadline/cadence arithmetic. Monotonic: an NTP step (Pi
+    boxes without RTC step BACKWARD routinely) can neither stall a cadence
+    until wall time catches up nor storm one on a forward jump.
+
+    ``wall()`` — ONLY for timestamps that are persisted to disk, sent on
+    the wire, or logged, where cross-host/reboot comparability matters and
+    a deadline decision must never be derived from the value.
+
+    Modules read the default ``CLOCK`` (or take a Clock parameter); tests
+    inject a fake clock object instead of patching the stdlib ``time``
+    module. ``tests/test_clock_discipline.py`` gates the migrated modules:
+    no deadline variable may be fed by ``time.time()`` again.
+    """
+
+    def now(self) -> float:
+        return _time.monotonic()
+
+    def wall(self) -> float:
+        return _time.time()
+
+
+CLOCK = Clock()
 
 # ---------------------------------------------------------------------------
 # Network
