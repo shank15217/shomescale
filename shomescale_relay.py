@@ -133,6 +133,10 @@ PEER_GC_INTERVAL = 5.0
 CLIENTINFO_TIMEOUT = 10.0        # unauthenticated sockets die this old
 RESTART_DELAY_S = 0.5            # default Restarting reconnect delay
 RESTART_BUDGET_S = 30.0          # default Restarting total attempt budget
+TLS_HANDSHAKE_TIMEOUT = 10.0     # server-side TLS handshake deadline
+RECONNECT_MAX_S = 30.0           # RelayClient auto-reconnect backoff cap
+TCP_KEEPIDLE_S = 15              # half-open TCP detection: idle 15 s,
+TCP_KEEPINTVL_S = 5              # probe every 5 s, 3 misses -> error
 
 
 class FrameType(IntEnum):
@@ -166,6 +170,27 @@ class FrameTooLargeError(ValueError):
 
 class _ConnClosed(Exception):
     """Peer closed the connection (EOF mid-read)."""
+
+
+def _set_tcp_keepalive(sock):
+    """Aggressive-but-bounded TCP keepalive (Linux; fail-soft elsewhere).
+
+    The framed protocol is long-lived and can idle at the WG keepalive
+    cadence; a half-open TCP (silent NAT/peer death) must surface as a
+    socket error in ~15+3*5 = 30 s instead of the kernel default hours.
+    This is what lets both endpoints use BLOCKING reads (no per-recv
+    timeout racing the keepalive interval) without losing death
+    detection."""
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        if hasattr(socket, "TCP_KEEPIDLE"):
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE,
+                            TCP_KEEPIDLE_S)
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL,
+                            TCP_KEEPINTVL_S)
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT, 3)
+    except OSError:
+        pass    # platform without the knobs: kernel default keepalive
 
 
 class TokenBucket:
@@ -883,6 +908,27 @@ class RelayServer:
                     time.sleep(0.05)
                     continue
                 break
+            if self._ssl_ctx is not None:
+                # TLS is terminated HERE, at accept time — the listen
+                # socket stays plain (re-listen after a Restarting drain
+                # re-wraps per connection anyway). The handshake gets a
+                # bounded deadline: an authenticated session may take its
+                # time, a half-finished TLS handshake may not. (Before
+                # this, _ssl_ctx was built but never used: server-side
+                # TLS existed only in the constructor — the zero-caller
+                # dead path this module's first real client exposed.)
+                try:
+                    raw.settimeout(TLS_HANDSHAKE_TIMEOUT)
+                    raw = self._ssl_ctx.wrap_socket(raw, server_side=True)
+                    raw.settimeout(None)
+                except (OSError, ssl.SSLError):
+                    self.stats["tls_handshake_failed"] += 1
+                    try:
+                        raw.close()
+                    except OSError:
+                        pass
+                    continue
+            _set_tcp_keepalive(raw)
             conn = _Conn(raw, addr, self)
             if self._accept_paused:
                 # Drain window (Restarting): the address stays bound but new
@@ -1207,6 +1253,16 @@ class RelayClient:
                 "relay handshake failed: HTTP %s (an HTTP proxy in front of "
                 "the relay breaks the protocol switch — see module docs)"
                 % status)
+        # Session sockets read BLOCKING: the connect-phase timeout must
+        # not survive into the reader loop, where an idle period longer
+        # than ``timeout`` would raise TimeoutError and flap a perfectly
+        # healthy long-lived connection. Half-open detection is TCP
+        # keepalive's job (bounded ~30 s), not recv()'s.
+        try:
+            self.sock.settimeout(None)
+        except OSError:
+            pass
+        _set_tcp_keepalive(self.sock)
         self.connected.set()
         self._reader = threading.Thread(target=self._read_loop,
                                         name="shr-client", daemon=True)
@@ -1282,6 +1338,25 @@ class RelayClient:
 
     def close_peer(self, peer_id):
         self._write(FrameType.CLOSE_PEER, _encode_id(peer_id))
+
+    def poll_frames(self, timeout=0.0, max_frames=512):
+        """Drain up to ``max_frames`` frames in arrival order, blocking at
+        most ``timeout`` seconds for the FIRST one.
+
+        The shim/data-plane counterpart of :meth:`wait_for`: a long-lived
+        consumer must not scan-per-type (O(inbox) per frame type per
+        poll). Frames are removed, so the inbox cannot grow behind a slow
+        consumer. Returns ``[(FrameType|None, payload), ...]`` (a
+        ``FrameTooLargeError`` marker reads as ``(None, b"")``)."""
+        deadline = time.monotonic() + max(float(timeout), 0.0)
+        while True:
+            with self._mu:
+                if self.inbox:
+                    n = min(len(self.inbox), int(max_frames))
+                    return [self.inbox.popleft() for _ in range(n)]
+                if self.client_closed or time.monotonic() >= deadline:
+                    return []
+            time.sleep(0.01)
 
     def wait_for(self, ftype, timeout=2.0):
         """Pop the next inbox frame of ``ftype`` (payload) or None."""
@@ -1387,13 +1462,21 @@ class RelayClient:
             self._reconnect_loop()
 
     def _reconnect_loop(self):
+        # Bounded exponential backoff: the test-shaped original retried
+        # every ~0.1-0.25 s forever, which is fine against a server that
+        # comes back instantly and a self-DDoS against one that keeps
+        # refusing (revoked admission, drained tier). Failures double the
+        # delay up to RECONNECT_MAX_S; the first attempt keeps honoring
+        # the Restarting-supplied hint.
+        delay = min(self.reconnect_hint_s, 0.25) or 0.1
         while not self.client_closed:
-            time.sleep(min(self.reconnect_hint_s, 0.25) or 0.1)
+            time.sleep(delay)
             if self.client_closed:
                 return
             try:
                 self._open()
             except OSError:
+                delay = min(delay * 2, RECONNECT_MAX_S)
                 continue
             if self.peer_id:
                 try:
@@ -1402,6 +1485,7 @@ class RelayClient:
                          "protocol_version": PROTOCOL_VERSION}).encode())
                 except OSError:
                     self.connected.clear()
+                    delay = min(delay * 2, RECONNECT_MAX_S)
                     continue
             return
 

@@ -106,7 +106,7 @@ KNOWN_CONFIG_KEYS = frozenset({
     "server_plaintext",                       # DEPRECATED hatch marker
     # operator knobs read by the daemon / feature modules
     "safe_mode", "accept_dns", "beacon_endpoint", "stun_responders",
-    "peer_cache_ttl_seconds", "path_profile", "relay_b",
+    "peer_cache_ttl_seconds", "path_profile", "relay_b", "relay_tls",
     "advertise_exit", "exit_node",
     "flows_enabled", "flows_exit_fields",
     "metrics_bind", "metrics_port",
@@ -1251,6 +1251,24 @@ def _run_daemon(config, config_file, server_host=None, server_port=None):
     except Exception as e:
         logger.error("relay_b service unusable: %s", e)
 
+    # R10-FOLLOWUP-RELAYC (v1.1.x): TLS relay -> ladder bridge
+    # (RELAY_TLS candidates). Exact mirror of the service above with the
+    # TLS-relay sources: netmap relay_tls.endpoint/pin (wins) >
+    # config.relay_tls (operator override) > cached last-known-good. No
+    # challenge fetcher — possession on a TLS relay is the connection
+    # itself (admission is the revocable directory check; see
+    # client_relayc module docstring). Built unconditionally, inert until
+    # an endpoint exists; the capability announcement below stays honest
+    # (CAPABLE only with a live shim).
+    relay_tls_bridge = None
+    try:
+        import client_relayc
+        relay_tls_bridge = client_relayc.RelayCService(
+            config,
+            os.path.join(state_dir, client_relayc.RELAYC_CACHE_FILE))
+    except Exception as e:
+        logger.error("relay_tls service unusable: %s", e)
+
     # --- R10 path engine thread + link watch (t_622988db) ------------------
     # The production ladder cadence (PROBE_INTERVAL=10 s, plus an
     # immediate wg-level re-aim the moment an aim changes) cannot ride the
@@ -1558,6 +1576,12 @@ def _run_daemon(config, config_file, server_host=None, server_port=None):
             # capability the node cannot serve would mint dead grants.
             if relay_b_bridge is not None and relay_b_bridge.active:
                 req["relay_b"] = True
+            # R10-FOLLOWUP-RELAYC: same discipline for the TLS relay —
+            # only a node with a LIVE shim claims the capability, so the
+            # control plane never mints RELAY_TLS grants toward a node
+            # that cannot connect to its own relay.
+            if relay_tls_bridge is not None and relay_tls_bridge.active:
+                req["relay_tls"] = True
             # Include local endpoint for LAN-direct mesh
             if local_ip:
                 req["local_endpoint"] = f"{local_ip}:{config['listen_port']}"
@@ -1951,6 +1975,12 @@ def _run_daemon(config, config_file, server_host=None, server_port=None):
                         if relay_b_bridge is not None:
                             relay_b_bridge.observe_netmap(
                                 peers_resp.get("relay_b"))
+                        # R10-FOLLOWUP-RELAYC: TLS relay endpoint + pin
+                        # consumed before the tick that may grow the
+                        # rung (netmap wins; gate-free like relay B).
+                        if relay_tls_bridge is not None:
+                            relay_tls_bridge.observe_netmap(
+                                peers_resp.get("relay_tls"))
 
                         nat = None
                         if nat_mgr:
@@ -1960,13 +1990,22 @@ def _run_daemon(config, config_file, server_host=None, server_port=None):
                                 except Exception as e:
                                     logger.warning("relay_b bridge tick "
                                                    "failed: %s", e)
+                            if relay_tls_bridge:
+                                try:
+                                    relay_tls_bridge.sync_peers(peers)
+                                except Exception as e:
+                                    logger.warning("relay_tls bridge tick "
+                                                   "failed: %s", e)
                             contexts = nat_mgr.peer_contexts(
                                 peers, local_subnet=local_subnet,
                                 my_nat=nat_type, local_ip=local_ip,
                                 exclude_name=config["name"],
                                 peer_relay=bool(features.get("relay")),
                                 relay_b=(relay_b_bridge.ladder_endpoints()
-                                         if relay_b_bridge else None))
+                                         if relay_b_bridge else None),
+                                relay_tls=(relay_tls_bridge
+                                           .ladder_endpoints()
+                                           if relay_tls_bridge else None))
                             nat_mgr.sync(contexts)
                             nat = {"beacon_endpoint": beacon_endpoint,
                                    "aims": nat_mgr.aims()}

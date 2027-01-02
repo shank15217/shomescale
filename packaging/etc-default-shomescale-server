@@ -10,7 +10,7 @@
 # firewall exists, or drop the two flags to disable (the rung then simply
 # never materializes; everything else is unaffected).
 #
-# Option-B UDP relay (RELAY_UDP tier, docs/RELAY-B-DEPLOY.md). Off by
+# UDP relay (RELAY_UDP tier, docs/RELAYS.md + docs/RELAY-B-DEPLOY.md). Off by
 # default because it REQUIRES a client-facing advertise address; to
 # enable on a directory host with a public address, append to the args:
 #   --relay-b --relay-b-port 42042 \
@@ -18,4 +18,15 @@
 #   --relay-b-advertise relay.example.net:42042
 # ...and open inbound UDP 42042 to this host. Clients learn the address
 # from the netmap automatically (no client config needed).
+#
+# TLS relay (RELAY_TLS tier, docs/RELAYS.md). For networks that drop all
+# UDP except DNS: the same relay role inside TLS over TCP 443. Needs a
+# certificate + key; the directory publishes the cert's SPKI pin in the
+# netmap so clients verify the relay without trusting it:
+#   --relay-tls --relay-tls-port 443 \
+#   --relay-tls-cert /etc/shomescale-server/relay.crt \
+#   --relay-tls-key  /etc/shomescale-server/relay.key \
+#   --relay-tls-state /var/lib/shomescale-server/relaytls.json \
+#   --relay-tls-advertise relay.example.net:443
+# ...and open inbound TCP 443 to this host.
 SHOMESCALE_SERVER_ARGS="--port 10000 --web-port 8080 --web-host 127.0.0.1 --metrics-port 9101 --metrics-bind 127.0.0.1 --stun-port 3478 --observe-port 3479"

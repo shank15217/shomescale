@@ -147,11 +147,14 @@ audited. See [CLI.md](CLI.md) and `docs/audit-logging.md`.
 
 ### Relay and NAT traversal
 
-- Relay payloads remain WireGuard-encrypted end to end; the option-B UDP
-  relay and framed fallback carry opaque WG packets and cannot read them.
+- Relay payloads remain WireGuard-encrypted end to end; the UDP relay
+  (`RELAY_UDP`) and the TLS relay (`RELAY_TLS`) carry opaque WG packets and
+  cannot read them.
   The control plane authorizes per-connection grants through the
   authenticated `relayb_challenge` RPC; allocation headers are not
-  authorization.
+  authorization. The TLS relay authenticates the relay host by pinned
+  server certificate (SPKI pin, TOFU on first register like the control
+  plane) and shares the same grant/revocation path.
 - Spoofed-source traffic is counted/dropped; per-source token buckets are
   bounded (idle expiry, hard cap, global fallback) and persistence is atomic
   under a lock (F-1/F-3 fixes); writer/lock work is stress-tested.

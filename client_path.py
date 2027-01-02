@@ -11,11 +11,16 @@ Tiers, best to worst (R10 decision t_3c1ed27c D1):
                     (pre-R10 this sat in the RELAY_TLS slot; the decision
                     named it honestly and moved it)
     PEER_RELAY      relayed through another tailnet member (stub, below)
-    RELAY_UDP       option B: framed UDP relay (70 B header, R6.2a)
-    RELAY_TLS       option C: same framing over TCP/TLS — RESERVED for
-                    the real Option-C client (t_78be214a): NEVER
-                    materialises in v1.1.0, so the honest bottom is
-                    RELAY_UDP-or-BLOCKED with an explicit blocked_reason
+    RELAY_UDP       UDP relay: framed UDP 42042 (70 B header, R6.2a;
+                    dev shorthand 'Option B')
+    RELAY_TLS       TLS relay: same framing over TLS/TCP 443 (dev
+                    shorthand 'Option C'). Materialized in v1.1.x by
+                    t_78be214a (client_relayc shim + co-located
+                    --relay-tls relay): the bottom rung that exists for
+                    networks dropping every UDP except DNS; when the
+                    directory advertises no TLS relay the honest bottom
+                    stays RELAY_UDP-or-BLOCKED with an explicit
+                    blocked_reason
     BLOCKED         terminal — nothing reachable, always with a reason
 
 **Bring-up is LOCAL-FIRST (R10 D1, replaces relay-first)**: a peer with
@@ -30,12 +35,14 @@ observed. Promotion walks *up* on evidence; demotion walks *down*.
 ``safe_mode`` does not disable it — endpoint re-aim never touches the
 default route or ``ip_forward``, so the ladder runs in safe mode too.
 
-The relay tier split (R6.2b, t_6de6296b): option B (framed UDP through
-``shomescale_relayb``) sits directly above option C TLS: UDP beats TLS
-when it works, TLS is the always-available channel when UDP is blocked.
-R10 makes RELAY_TLS honest: it is the REAL option C, reserved until the
-client shim lands — the directory endpoint got its own rung
-(PUBLIC_DIRECT) instead of wearing a relay's clothes. Old name
+The relay tier split (R6.2b, t_6de6296b): the UDP relay (framed UDP
+through ``shomescale_relayb``) sits directly above the TLS relay: UDP
+beats TLS when it works, TLS is the always-available channel when UDP is
+blocked. R10 made RELAY_TLS honest: it is the REAL TLS relay rung, and
+v1.1.x (t_78be214a) materialized it — the client shim is
+``client_relayc`` toward the co-located ``--relay-tls`` server, and the
+directory endpoint keeps its own rung (PUBLIC_DIRECT) instead of wearing
+a relay's clothes. Old name
 ``DERP_RELAY`` and the v2 names stay importable as aliases carrying the
 new values.
 
@@ -261,17 +268,20 @@ OBSERVED_DIRECT = "OBSERVED_DIRECT"
 #: "relayed" label a lie and made relay-first mean public-endpoint-first.
 PUBLIC_DIRECT = "PUBLIC_DIRECT"
 PEER_RELAY = "PEER_RELAY"
-RELAY_UDP = "RELAY_UDP"        # option B: framed UDP relay (ADR §4, R6.2a)
-# RELAY_TLS = option C framing over TCP/TLS. RESERVED in v1.1.0: the real
-# Option-C client shim is follow-up card t_78be214a, so this rung never
-# materialises and the honest bottom of the ladder is RELAY_UDP or BLOCKED.
+RELAY_UDP = "RELAY_UDP"        # UDP relay (ADR §4, R6.2a; 'Option B')
+# RELAY_TLS = the TLS relay: framed payloads over TLS/TCP 443
+# (shomescale_relay core, client_relayc shim). Materialized in v1.1.x
+# (t_78be214a): the rung appears exactly when the control plane
+# provisioned the pair (netmap relay_tls_alloc) and this node's relay
+# connection is live; the honest bottom without a TLS relay stays
+# RELAY_UDP-or-BLOCKED.
 RELAY_TLS = "RELAY_TLS"
 BLOCKED = "BLOCKED"
 
 #: Ladder order, best -> worst. QA-N NAT-02 pins this exact export
 #: (R10 t_622988db: seven entries — PUBLIC_DIRECT split out of RELAY_TLS
-#: per decision D1; RELAY_TLS stays in the order as the reserved Option-C
-#: slot for wire stability, PEER_RELAY stays as the reserved stub).
+#: per decision D1; RELAY_TLS holds the real TLS relay rung since v1.1.x
+#: (t_78be214a), PEER_RELAY stays as the reserved stub).
 PATH_ORDER = (LAN_DIRECT, OBSERVED_DIRECT, PUBLIC_DIRECT,
               PEER_RELAY, RELAY_UDP, RELAY_TLS, BLOCKED)
 
@@ -421,8 +431,13 @@ RUNG_RANK = {LAN_DIRECT: 6, OBSERVED_DIRECT: 5, PUBLIC_DIRECT: 4,
              PEER_RELAY: 3, RELAY_UDP: 2, RELAY_TLS: 1, BLOCKED: 0}
 
 #: Honest ladder footnotes (audit rule: never render a fake rung).
-RUNG_NOTES = {RELAY_TLS: "no TLS relay tier in this release; RELAY_UDP "
-                         "is the bottom rung"}
+#: The v1.1.0 "no TLS relay tier" caveat retired when the TLS relay
+#: shipped (t_78be214a, v1.1.x); what stays honest is that the rung only
+#: exists where the directory actually advertises a TLS relay.
+RUNG_NOTES = {RELAY_TLS: "TLS relay ships since v1.1.x: the rung exists "
+                         "only when the directory advertises one "
+                         "(server --relay-tls); PEER_RELAY is still a "
+                         "reserved stub"}
 
 #: Closed set of blocked_reason codes (docs + metrics label set).
 BLOCKED_REASONS = ("no_path", "all_rungs_dead")
@@ -871,7 +886,7 @@ class PathManager:
 
     def peer_contexts(self, peers, local_subnet=None, my_nat=None,
                       local_ip=None, exclude_name=None, peer_relay=False,
-                      relay_b=None, gateway_ip=None):
+                      relay_b=None, relay_tls=None, gateway_ip=None):
         """Build per-peer contexts from a get_peers payload.
 
         LAN_DIRECT candidates (R10): the aim-guarded, ordered list from
@@ -900,12 +915,17 @@ class PathManager:
         grant that revokes or a bind that dies simply vanishes from the
         mapping, and the next ``sync`` demotes the peer off the rung
         (R6.2 "demotion on recheck").
-        RELAY_TLS candidate: RESERVED, never produced in v1.1.0 — the real
-        Option-C TLS relay (shomescale_relay client shim) is follow-up
-        card t_78be214a. Until it lands the slot stays empty and the
-        honest bottom of the ladder is RELAY_UDP-or-BLOCKED (D1: honest by
-        construction; the directory endpoint must never masquerade as a
-        relay again).
+        RELAY_TLS candidate (v1.1.x, t_78be214a): ``relay_tls`` — a mapping
+        ``{pubkey: "host:port"}`` of peers this node can reach through the
+        TLS relay (the daemon feeds it from
+        ``client_relayc.RelayCService.ladder_endpoints()``; the mapped
+        value is the peer's LOOPBACK INJECTION port, same R6.2c rule as
+        RELAY_UDP — only the shim socket speaks the framed protocol).
+        A pair the control plane de-provisioned (revoke, ACL change) or a
+        dropped relay connection makes the entry vanish and the next
+        ``sync`` demotes off the rung. Without a TLS-relay-enabled
+        directory the map is empty and the honest bottom of the ladder
+        stays RELAY_UDP-or-BLOCKED (honest by construction).
         """
         import client_candidates
         ctxs = []
@@ -930,6 +950,9 @@ class PathManager:
             rel_b = None
             if relay_b:
                 rel_b = relay_b.get(p.get("pubkey"))
+            rel_c = None
+            if relay_tls:
+                rel_c = relay_tls.get(p.get("pubkey"))
             # D8a spray seam: the control plane MAY publish a candidate
             # endpoint set (sized by the mapping-variance observation of
             # the S4c diagnostics module). When the field is absent
@@ -947,7 +970,7 @@ class PathManager:
                 OBSERVED_DIRECT: wan,
                 PUBLIC_DIRECT: p.get("endpoint"),
                 PEER_RELAY: relay, RELAY_UDP: rel_b,
-                RELAY_TLS: None,     # reserved for Option-C (t_78be214a)
+                RELAY_TLS: rel_c,       # TLS relay shim (t_78be214a)
                 "observed_candidates": cands,
             }
             ctxs.append(ctx)
@@ -2117,8 +2140,7 @@ def render_ladder(snapshot, thresholds=None):
             lines.append("    kick: last=%.0fs ago reply=%s"
                          % (float(kick.get("last_kick_age_s") or 0.0),
                             kick.get("last_reply")))
-    lines.append("  note: RELAY_TLS is reserved-empty — %s"
-                 % RUNG_NOTES[RELAY_TLS])
+    lines.append("  note: %s" % RUNG_NOTES[RELAY_TLS])
     return "\n".join(lines)
 
 

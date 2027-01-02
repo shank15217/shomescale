@@ -230,9 +230,10 @@ class TestBlockedHonesty:
         block = render_ladder(pm.state_snapshot())
         assert "ladder=BLOCKED" in block
         assert "blocked_reason=no_path" in block
-        # honesty: the renderer never fakes a TLS relay rung
-        assert "RELAY_TLS is reserved-empty" in block
-        assert "no TLS relay tier in this release" in block
+        # honesty: the shipped TLS relay is footnoted honestly (it exists
+        # only where the directory advertises one; PEER_RELAY stays a stub)
+        assert "TLS relay ships since v1.1.x" in block
+        assert "the rung exists only when the directory advertises one" in block
 
     def test_blocked_reason_closed_sets_match(self):
         assert BLOCKED_REASONS == shomescale_metrics.BLOCKED_REASONS
@@ -460,7 +461,7 @@ class TestStatusJson:
         assert b["reason"] == "LAN_DIRECT->RELAY_UDP via demote"
         assert b["endpoint"] == REL_EP
         assert out["paths"]["peers"]["peer-c"]["blocked_reason"] == "no_path"
-        assert "no TLS relay tier" in out["paths"]["note"]
+        assert "TLS relay ships since v1.1.x" in out["paths"]["note"]
 
     def test_status_without_ladder_state(self, tmp_path):
         out = self._status_json(self._paths(tmp_path))
@@ -490,14 +491,23 @@ class TestDocsHonesty:
         readme = self._read("README.md")
         # the shipped-today claim must belong to v1.1.0, not v1.0.0
         assert "falls back to an encrypted relay" in readme
-        assert "no relay path" in readme.lower()   # UDP-blocked honesty
+        # UDP-block honesty survives the TLS relay shipping: the UDP
+        # relay NEVER works on those networks; the TLS relay is the
+        # shipped answer, phrased so.
+        assert "no udp relay path" in readme.lower()
+        assert "TLS relay" in readme
 
     def test_path_diagnostics_doc_has_r22_and_why(self):
         doc = self._read("docs/PATH-DIAGNOSTICS.md")
         assert "R22" in doc and "IPv6" in doc
         assert "blackhole" in doc.lower()
         assert "blocked_reason" in doc
-        assert "RELAY_TLS" in doc and "reserved" in doc.lower()
+        # post-TLS-relay doc contract: user-facing names, the internal
+        # shorthand mapping kept once, and PEER_RELAY still honestly
+        # labelled reserved.
+        assert "RELAY_TLS" in doc and "TLS relay" in doc
+        assert "Option C" in doc          # internal-dev mapping line
+        assert "reserved" in doc.lower()  # PEER_RELAY stub
 
     def test_release_notes_state_udp_blocked_gap(self):
         notes = self._read("CHANGELOG.md")

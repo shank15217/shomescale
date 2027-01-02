@@ -39,6 +39,7 @@ import shomescale_identity as ident
 import shomescale_sshcert as sshcert_mod
 import shomescale_relaymap as relaymap
 import shomescale_relayb_cp as relayb_cp
+import shomescale_relayc_cp as relayc_cp
 
 logger = logging.getLogger("shomescale-server")
 
@@ -210,6 +211,152 @@ def _pub_b64_to_hex(value):
     except (binascii.Error, ValueError):
         return None
     return raw.hex() if len(raw) == 32 else None
+
+
+# ---------------------------------------------------------------------------
+# R10-FOLLOWUP-RELAYC (v1.1.x) — TLS relay ("Option C" dev shorthand)
+# ---------------------------------------------------------------------------
+# The RELAY_TLS rung: the framed relay in shomescale_relay (DERP-shaped
+# frames over TLS/TCP 443) co-located in shomescaled, exactly like the
+# UDP relay above. It exists for networks that drop all UDP except DNS:
+# RELAY_UDP cannot exist there, RELAY_TLS can. Control-plane authority is
+# shomescale_relayc_cp.RelayCControlPlane (capability marks via hello,
+# lazy pair allocations, instant revoke, hourly prune); admission is the
+# relay's revocable verify_client hook. FAIL-CLOSED everywhere: no CP =>
+# no rung, garbage netmap strings refused at BOTH ends.
+#
+# Certificate pin: clients must not have to trust the relay's word about
+# its own certificate over an unauthenticated path, so the server
+# publishes a SHA256 certificate pin (the pin form
+# shomescale_relay.RelayClient verifies — whole-DER SHA256, the module's
+# documented convention) inside the authenticated netmap. A client with
+# the pin verifies the pin only (private-CA certs work); a client with no
+# pin available (operator set a public-CA cert and no pin) falls back to
+# normal CA verification.
+
+_RELAYC_CP = None
+_RELAY_TLS_ADVERTISE = None
+_RELAY_TLS_PIN = None
+
+
+def set_relayc_control_plane(cp):
+    """Install (or with None, remove) the TLS-relay control plane."""
+    global _RELAYC_CP
+    _RELAYC_CP = cp
+
+
+def get_relayc_control_plane():
+    return _RELAYC_CP
+
+
+def set_relay_tls_advertise(endpoint, pin=None):
+    """Install the operator-configured TLS-relay dial address (or None)
+    plus the certificate pin clients should enforce (None = CA path)."""
+    global _RELAY_TLS_ADVERTISE, _RELAY_TLS_PIN
+    if endpoint is not None:
+        ep = str(endpoint).strip()
+        if not ep or len(ep) > 253 or any(c.isspace() or c < "\x20"
+                                          for c in ep):
+            raise ValueError("relay_tls advertise endpoint must be a "
+                             "whitespace-free host:port string")
+        endpoint = ep
+    if pin is not None:
+        p = str(pin).strip()
+        if not p.startswith("sha256/") or len(p) > 80 or \
+                any(c.isspace() or c < "\x20" for c in p):
+            raise ValueError("relay_tls pin must be a whitespace-free "
+                             "sha256/<base64> string")
+        pin = p
+    _RELAY_TLS_ADVERTISE = endpoint
+    _RELAY_TLS_PIN = pin
+    logger.info("TLS relay advertised endpoint: %s (pin %s)",
+                endpoint or "(not advertised)", pin or "(CA verification)")
+
+
+def relay_cert_pin(cert_path):
+    """Netmap pin for a PEM certificate: ``sha256/<b64(SHA256(DER))>`` —
+    the exact form RelayClient verifies against (single source of truth:
+    the helper lives in shomescale_relay next to the comparison)."""
+    import ssl  # noqa: F401  (import early to fail loud on odd envs)
+    from shomescale_relay import _spki_b64pin
+    with open(cert_path) as fh:
+        pem = fh.read()
+    body = "".join(line for line in pem.splitlines()
+                   if "-----" not in line)
+    if not body:
+        raise ValueError("relay_tls cert %s has no PEM certificate body"
+                         % cert_path)
+    der = base64.b64decode(body)
+    return "sha256/" + _spki_b64pin(der)
+
+
+def start_relay_tls(bind_host: str, port: int,
+                    cert_path=None, key_path=None,
+                    advertise=None, state_path=None,
+                    gc_interval: float = _RELAY_B_GC_INTERVAL):
+    """Build + start the co-located TLS relay and its control plane.
+
+    Returns ``(relay, cp)``. Raises ValueError on a config that cannot
+    carry the tier (missing/absent cert material, wildcard bind without
+    an advertise address, malformed advertise/pin) — all before any
+    socket or global is touched, same fail-loud discipline as
+    ``start_relay_b``.
+    """
+    if not cert_path or not key_path:
+        raise ValueError(
+            "--relay-tls needs --relay-tls-cert and --relay-tls-key "
+            "(the relay terminates TLS on this port; the client pins "
+            "the certificate or verifies it against a public CA)")
+    for what, path in (("cert", cert_path), ("key", key_path)):
+        if not os.path.exists(path):
+            raise ValueError("--relay-tls %s file not found: %s"
+                             % (what, path))
+    if advertise is None and bind_host in _WILDCARD_HOSTS:
+        raise ValueError(
+            "--relay-tls with a wildcard bind needs --relay-tls-advertise "
+            "host:port (the client-facing dial address; e.g. the public "
+            "FQDN of this host on the TLS relay port)")
+    pin = relay_cert_pin(cert_path)   # before bind: a broken cert must
+    if advertise is not None:         # never leave a half-started tier
+        set_relay_tls_advertise(advertise, pin)
+    relay, cp = relayc_cp.colocated(
+        host=bind_host, port=port, tls_cert=cert_path, tls_key=key_path,
+        cp_state_path=(state_path + ".cp" if state_path else None))
+    try:
+        relay.start()      # fail loud on EADDRINUSE, before any globals
+    except OSError:
+        set_relay_tls_advertise(None)
+        raise
+    set_relayc_control_plane(cp)
+    if advertise is None:
+        set_relay_tls_advertise("%s:%d" % (bind_host, relay.port), pin)
+    logger.warning(
+        "RELAY_TLS tier ENABLED: TLS relay on %s:%d (advertise %s, pin "
+        "%s, pair table %s). Firewall: inbound TCP %d must be open on "
+        "this host. Networks that block UDP now get a relay path at the "
+        "bottom of the ladder.",
+        bind_host, relay.port, _RELAY_TLS_ADVERTISE, pin,
+        state_path or "(none: pairs do not survive restart)", port)
+    return relay, cp
+
+
+def run_relayc_gc(cp, store_getter,
+                  interval: float = _RELAY_B_GC_INTERVAL) -> None:
+    """TLS-relay reaper body: hourly prune mirroring run_relay_b_gc —
+    drop allocations + capability marks for departed nodes, skip (never
+    prune) on any store-enumeration problem."""
+    while True:
+        time.sleep(interval)
+        try:
+            active = relay_b_active_peers(store_getter())
+            if active is None:
+                continue
+            dropped = cp.prune(active)
+            if dropped:
+                logger.info("TLS relay GC pruned %d stale allocation(s)",
+                            dropped)
+        except Exception:
+            logger.exception("TLS relay GC pass failed (will retry)")
 
 
 def _node_pub_hex(ident):
@@ -1633,6 +1780,27 @@ def _decorate_relayb_vnis(peers, ident):
             p["relay_b_vni"] = vni
 
 
+def _decorate_relayc_allocs(peers, ident):
+    """R10-FOLLOWUP-RELAYC get_peers projection: mark every relay-TLS
+    capable peer whose PAIR is allocated as ``relay_tls_alloc`` (the
+    option-C mirror of relay_b_vni — the framed relay has no vni, the
+    pair allocation is the grant). Lazy: allocation happens on first
+    mutual appearance of two capable, mutually visible nodes; a node
+    without the field never grows a RELAY_TLS candidate. Silent no-op
+    when the requesting node itself never announced capability."""
+    if _RELAYC_CP is None:
+        return
+    my = _node_pub_hex(ident)
+    if my is None or not _RELAYC_CP.is_capable(my):
+        return
+    for p in peers:
+        theirs = _pub_b64_to_hex(p.get("pubkey", ""))
+        if not theirs or theirs == my or not _RELAYC_CP.is_capable(theirs):
+            continue
+        if _RELAYC_CP.ensure_allocation(my, theirs) is not None:
+            p["relay_tls_alloc"] = True
+
+
 def _dispatch_peer(action, req, ident, addr, store, audit=None):
     """Peer actions; identity `ident['uuid']` is AUTHENTICATED, never
     client-claimed. `grace=True` means the peer authenticated with its
@@ -1661,6 +1829,14 @@ def _dispatch_peer(action, req, ident, addr, store, audit=None):
             _hb = _node_pub_hex(ident)
             if _hb:
                 _RELAYB_CP.mark_capable(_hb, uuid=uid)
+        # R10-FOLLOWUP-RELAYC: same capability discipline for the TLS
+        # relay (RELAY_TLS tier): the flag is a capability signal only,
+        # the AUTHENTICATED node key is the subject. Sticky until
+        # logout/revoke/rotate.
+        if _RELAYC_CP is not None and req.get("relay_tls"):
+            _hc = _node_pub_hex(ident)
+            if _hc:
+                _RELAYC_CP.mark_capable(_hc, uuid=uid)
         port = auth.require_port(req["port"])
         local_endpoint = req.get("local_endpoint")
         if local_endpoint is not None:
@@ -1784,6 +1960,13 @@ def _dispatch_peer(action, req, ident, addr, store, audit=None):
                 _old = _node_pub_hex(ident)
                 if _old:
                     _RELAYB_CP.drop_node(_old)
+            # R10-FOLLOWUP-RELAYC: same for the TLS relay plane — old-key
+            # allocations are revoked (live relay conns closed) and the
+            # fresh key re-marks on its next hello.
+            if _RELAYC_CP is not None:
+                _old = _node_pub_hex(ident)
+                if _old:
+                    _RELAYC_CP.drop_node(_old)
         # G8: rotate is a config change made by the peer itself; the
         # actor is the AUTHENTICATED uuid (ident), never a claimed id.
         rot_details = ({"ok": True,
@@ -1824,12 +2007,26 @@ def _dispatch_peer(action, req, ident, addr, store, audit=None):
         # the RELAY_UDP candidate off it).
         if _RELAYB_CP is not None:
             _decorate_relayb_vnis(peers, ident)
+        # R10-FOLLOWUP-RELAYC: same lazy projection for the TLS relay
+        # tier (RELAY_TLS candidates key off relay_tls_alloc).
+        if _RELAYC_CP is not None:
+            _decorate_relayc_allocs(peers, ident)
         # R10: relay-B dial address rides the netmap (pure data, set by
         # the RELAY card's startup flag via set_relay_b_advertise; absent
         # when not advertised). Client-side last-known-good caching and
         # RELAY_UDP consumption belong to R10-IMPL-RELAY.
         if _RELAY_B_ADVERTISE:
             resp["relay_b"] = {"endpoint": _RELAY_B_ADVERTISE}
+        # R10-FOLLOWUP-RELAYC: the TLS relay dial address + certificate
+        # pin ride the netmap (pure data, both installed at startup by
+        # start_relay_tls). The pin travels INSIDE the authenticated
+        # control channel, so the client never has to trust the relay
+        # about its own identity. Absent field = no tier (fail-closed).
+        if _RELAY_TLS_ADVERTISE:
+            rt = {"endpoint": _RELAY_TLS_ADVERTISE}
+            if _RELAY_TLS_PIN:
+                rt["pin"] = _RELAY_TLS_PIN
+            resp["relay_tls"] = rt
         # P2: the DNS policy document rides the netmap (design decision:
         # DNS is state delivered in the peer payload; the client renders
         # and materialises it locally, so a later directory outage cannot
@@ -1957,6 +2154,13 @@ def _dispatch_peer(action, req, ident, addr, store, audit=None):
             _lb = _node_pub_hex(ident)
             if _lb:
                 _RELAYB_CP.drop_node(_lb)
+        # R10-FOLLOWUP-RELAYC: departed node's TLS-relay pairs revoked
+        # instantly (unregister closes its relay connections; the
+        # surviving side's candidate vanishes and the ladder demotes).
+        if _RELAYC_CP is not None and resp.get("status") == "ok":
+            _lc = _node_pub_hex(ident)
+            if _lc:
+                _RELAYC_CP.drop_node(_lc)
         # G8 (t_52940d6f): exactly one device_logged_out per logout call,
         # success or refusal (a backend without a logout verb still
         # leaves evidence of the attempt). Actor is the AUTHENTICATED
@@ -2302,6 +2506,11 @@ def _dispatch_admin(action, req, store, admin_rec=None, ctx=None,
             # authority), and its bridge demotes off RELAY_UDP.
             if action == "revoke" and _RELAYB_CP is not None:
                 _RELAYB_CP.drop_uuid(str(resp.get("uuid")))
+            # R10-FOLLOWUP-RELAYC: revoke also tears down TLS-relay
+            # allocations and closes the revoked node's relay connections
+            # (unregister_key is the relay's instant-disconnect revoke).
+            if action == "revoke" and _RELAYC_CP is not None:
+                _RELAYC_CP.drop_uuid(str(resp.get("uuid")))
             logger.info("%s by admin: %s", action, resp.get("name"))
         return resp
     if action in ("keys_create", "keys_list", "keys_revoke", "approve",
@@ -2795,7 +3004,10 @@ def start_server(host, port, bg, log_file, pid_file, peers_file, web_port, dns_p
                  dns_bind="127.0.0.1", dns_allow="",
                  metrics_port=0, metrics_bind="127.0.0.1",
                  relay_b=False, relay_b_port=42042, relay_b_state=None,
-                 relay_b_advertise=None):
+                 relay_b_advertise=None,
+                 relay_tls=False, relay_tls_port=443, relay_tls_cert=None,
+                 relay_tls_key=None, relay_tls_state=None,
+                 relay_tls_advertise=None):
     if stun_port > 0 and observe_port > 0 and stun_port == observe_port:
         print("--stun-port and --observe-port cannot use the same UDP port "
               "(recommended: --stun-port 3478 --observe-port 3479)")
@@ -3057,6 +3269,28 @@ def start_server(host, port, bg, log_file, pid_file, peers_file, web_port, dns_p
                        "option-B relay (--relay-b). Peers that cannot "
                        "hole-punch settle on lower rungs or BLOCKED.")
 
+    # R10-FOLLOWUP-RELAYC (v1.1.x): co-located TLS relay (RELAY_TLS tier,
+    # the ladder's bottom rung, for networks that block UDP entirely).
+    # Loud either way; --relay-tls-cert/--relay-tls-key are mandatory.
+    relay_tls_server = None
+    if relay_tls:
+        try:
+            relay_tls_server, _rc_cp = start_relay_tls(
+                host, relay_tls_port, cert_path=relay_tls_cert,
+                key_path=relay_tls_key, state_path=relay_tls_state,
+                advertise=relay_tls_advertise)
+            threading.Thread(
+                target=run_relayc_gc,
+                args=(_rc_cp, lambda: api.get_store()),
+                name="relayc-gc", daemon=True).start()
+        except ValueError as e:
+            print(e)
+            sys.exit(2)
+    else:
+        logger.warning("RELAY_TLS tier DISABLED: this directory runs no "
+                       "TLS relay (--relay-tls). Networks that block UDP "
+                       "have no relay path and settle on BLOCKED.")
+
     try:
         # P1-5 wiring: the ONLY accept path is the bounded loop — capped
         # concurrent handler threads (ConnLimiter), the read deadline set
@@ -3076,6 +3310,13 @@ def start_server(host, port, bg, log_file, pid_file, peers_file, web_port, dns_p
             relay_b_server.stop()
             set_relayb_control_plane(None)
             set_relay_b_advertise(None)
+        if relay_tls_server is not None:
+            # Graceful drain: Restarting frames tell every connected node
+            # when/how long to retry (the tier may come back on restart).
+            relay_tls_server.restart(re_listen=False)
+            relay_tls_server.stop()
+            set_relayc_control_plane(None)
+            set_relay_tls_advertise(None)
         api_ctx.dispatcher.stop()
         server.close()
         if pid_file and os.path.exists(pid_file):
@@ -3182,6 +3423,31 @@ def build_server_parser() -> argparse.ArgumentParser:
                     help="Client-facing dial address distributed in the "
                          "netmap (public FQDN when bind != advertise; "
                          "REQUIRED with a wildcard bind)")
+    # R10-FOLLOWUP-RELAYC (v1.1.x): co-located TLS relay (RELAY_TLS tier).
+    sp.add_argument("--relay-tls", action="store_true",
+                    help="Run the co-located TLS relay (RELAY_TLS tier "
+                         "for UDP-blocked networks) in this process; "
+                         "requires --relay-tls-cert/--relay-tls-key")
+    sp.add_argument("--relay-tls-port", type=int, default=443,
+                    help="TCP port the TLS relay listens on (operator: "
+                         "open inbound TCP 443 to this host; the framed "
+                         "protocol switches INSIDE TLS like DERP)")
+    sp.add_argument("--relay-tls-cert", default=None,
+                    help="TLS certificate (PEM) the relay serves; its "
+                         "SHA256 pin is computed and published to clients "
+                         "in the netmap")
+    sp.add_argument("--relay-tls-key", default=None,
+                    help="TLS private key (PEM) for --relay-tls-cert")
+    sp.add_argument("--relay-tls-state", default=None,
+                    help="JSON file for the directory-side TLS-relay pair "
+                         "table (paired at <state>.cp layout; without it "
+                         "pairs do not survive a restart)")
+    sp.add_argument("--relay-tls-advertise", default=None,
+                    metavar="HOST:PORT",
+                    help="Client-facing TLS relay dial address distributed "
+                         "in the netmap with the certificate pin (public "
+                         "FQDN when bind != advertise; REQUIRED with a "
+                         "wildcard bind)")
     sp.add_argument("--pg", action="store_true",
                     help="Use the Postgres HA store (requires --dsn)")
     sp.add_argument("--dsn", default=None,
@@ -3656,6 +3922,12 @@ def main():
             relay_b_port=getattr(args, "relay_b_port", 42042),
             relay_b_state=getattr(args, "relay_b_state", None),
             relay_b_advertise=getattr(args, "relay_b_advertise", None),
+            relay_tls=getattr(args, "relay_tls", False),
+            relay_tls_port=getattr(args, "relay_tls_port", 443),
+            relay_tls_cert=getattr(args, "relay_tls_cert", None),
+            relay_tls_key=getattr(args, "relay_tls_key", None),
+            relay_tls_state=getattr(args, "relay_tls_state", None),
+            relay_tls_advertise=getattr(args, "relay_tls_advertise", None),
         )
     elif args.command == "cert":
         cert_path = args.cert or os.path.join(

@@ -15,4 +15,4 @@ connection ladder (tier per peer; bring-up is LOCAL-FIRST, R10):
     ladder=RELAY_TLS
     evidence: last_handshake_age=None rx_bytes=0 endpoint=None consecutive_failures=3 assumed=False
     last_transition: exhausted RELAY_TLS->BLOCKED @1797000240.0
-  note: RELAY_TLS is reserved-empty — no TLS relay tier in this release; RELAY_UDP is the bottom rung
+  note: TLS relay ships since v1.1.x: the rung exists only when the directory advertises one (server --relay-tls); PEER_RELAY is still a reserved stub
