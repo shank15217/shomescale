@@ -182,8 +182,8 @@ class RelayCBridge:
         self._lock = threading.RLock()
         self._peers: Dict[str, socket.socket] = {}   # provisioned pubkey -> inject sock
         self._last_addr: Dict[str, Tuple] = {}       # pubkey -> last local WG addr
-        self._present = set()                        # peers connected on the relay
-        self._stats = collections.Counter()
+        self._present: "set[str]" = set()             # peers connected on the relay
+        self._stats: "collections.Counter[str]" = collections.Counter()
         self._sel = selectors.DefaultSelector()
         self._stop = threading.Event()
         self._was_connected = False
@@ -271,7 +271,7 @@ class RelayCBridge:
         ladder's RELAY_TLS candidate map. Value is the injection port,
         NOT the relay address (R6.2c rule: generate_conf applies the aim
         verbatim and only the shim speaks the framing)."""
-        out = {}
+        out: Dict[str, str] = {}
         if not self._client.connected.is_set():
             return out
         with self._lock:
@@ -375,7 +375,10 @@ class RelayCBridge:
                 return          # selector closed during teardown
             for key, _mask in events:
                 try:
-                    data, addr = key.fileobj.recvfrom(MAX_DATAGRAM)
+                    sock = key.fileobj
+                    if not isinstance(sock, socket.socket):
+                        continue
+                    data, addr = sock.recvfrom(MAX_DATAGRAM)
                 except OSError:
                     continue
                 pub = key.data
@@ -461,7 +464,10 @@ class RelayCService:
             logger.error("relay_tls config pin %r is not sha256/<b64>; "
                          "ignored", cfg.get("pin"))
         cached = load_cached_pair(cache_path) if cache_path else None
-        self._cached_ep, self._cached_pin = cached or (None, None)
+        self._cached_ep: Optional[str] = None
+        self._cached_pin: Optional[str] = None
+        if cached:
+            self._cached_ep, self._cached_pin = cached
         self._netmap_ep: Optional[str] = None
         self._netmap_pin: Optional[str] = None
         self._last_fail = 0.0
