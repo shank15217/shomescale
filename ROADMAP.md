@@ -1,12 +1,11 @@
 # shomescale roadmap and status
 
-**Updated:** 2027-01-01 · reflects `main` at the v1.1.0 release (`docs/RELEASING.md`).
+**Updated:** 2027-01-02 · reflects `main` at the v1.1.1 release (`docs/RELEASING.md`).
 
-**v1.1.0 is released.** The adaptive-connectivity train (LAN-first ladder,
-`local_endpoints[]`, Option-B relay wiring, path diagnostics) plus the RELAY_UDP
-upward-recovery fix are on `main`; `shared.VERSION` is `1.1.0`. Forward-looking
-work — including everything in the next-steps table below and the v1.2 slots — is
-tracked in [docs/V1.2-PLAN.md](docs/V1.2-PLAN.md).
+**v1.1.1 is released.** The v1.1.1 patch adds the **TLS relay** (`RELAY_TLS`, TLS over TCP 443)
+on top of the v1.1.0 adaptive-connectivity release, plus the R11-Q8..Q11 quality sweep.
+`shared.VERSION` is `1.1.1`. Forward-looking work — including everything in the next-steps
+table below and the v1.2 slots — is tracked in [docs/V1.2-PLAN.md](docs/V1.2-PLAN.md).
 
 shomescale has moved from the early "WireGuard mesh + dashboard" prototype
 to a feature-complete home/lab tailnet implementation. The core feature set
@@ -38,7 +37,7 @@ not new surface area.
 |---|---|---|
 | Subnet routers | ✅ | Advertised routes with auto-approvers, HA route election, withdraw-on-down failover |
 | NAT traversal | ✅ | STUN/netcheck classification, observed endpoints, PCP/NAT-PMP port mapping, birthday-spray direct-path ladder, variance-NAT acceptance |
-| Relay fallback | ⚠️→✅ | v1.0.0 shipped the option-B UDP relay CODE but the adaptive ladder was off/unwired by default, so a default v1.0.0 deployment had no working relay fallback. Wired as the default ladder's bottom rung in **v1.1.0** (user-facing name: **UDP relay**). UDP-blocked networks ride the **TLS relay** (`RELAY_TLS`, TLS over TCP 443), which shipped in v1.1.x |
+| Relay fallback | ⚠️→✅ | v1.0.0 shipped the option-B UDP relay CODE but the adaptive ladder was off/unwired by default, so a default v1.0.0 deployment had no working relay fallback. Wired as the default ladder's bottom rung in **v1.1.0** (user-facing name: **UDP relay**). UDP-blocked networks ride the **TLS relay** (`RELAY_TLS`, TLS over TCP 443), which shipped in v1.1.1 |
 | Exit nodes | ✅ | Policy `autogroup:internet` grant, admin approval (UUID/epoch bound), server contract, client `wg-exit0` with kill switch/DNS/IPv6 policy/armed revert, serving-side apply with table `exit`/100 and zero-orphan teardown; IPv4 service live end to end |
 | DNS | ✅ | Server DNS, versioned `dns.policy` in netmap, MagicDNS-style names, resolver adapters, Quad100 stub surface, DNS policy/exit interaction |
 | Serve | ✅ | Tailnet-only HTTPS publishing with identity headers and edge ACL checks |
@@ -63,12 +62,12 @@ tracker is the board-linked record and is what gets updated as cards land.
 | Item | Status | Why it matters |
 |---|---|---|
 | **WAN phase: cross-network testing** | 🔜 Active | Validate NAT traversal, relay fallback, exit nodes, and DNS under real WAN conditions (Hetzner VPS + pi-cluster10 dual-WAN testbed); operator has a second-network decision pending |
-| **v1.1.0 release** | ✅ Released | Adaptive-connectivity train + RELAY_UDP upward-recovery fix merged to `main`; v1.1.0 version bump, packages, tag, release branch and final lab deploy per `docs/RELEASING.md`. Forward items below start from `main` and must not fork `release/v1.1.0` |
+| **v1.1.1 release** | ✅ Released | TLS relay (`RELAY_TLS`, TLS/TCP 443) + R11-Q8..Q11 quality sweep, pre-tag review nits; version bump, packages, tag, release branch, final lab deploy |
 | **Exit-node IPv6 end-to-end** — `V12-05` | ⚠️ Partial | Client refuses half-tunnels and can route v6, but coordinator still issues IPv4-only service addresses and peer `AllowedIPs`; needs server-side v6 allocation/issuance + end-to-end v6 netns row |
 | **Exit apply on boot** — `V12-06` | ⚠️ Partial | `exit enable` persists flags/config; daemon restart does not automatically re-apply an enabled exit. Wire explicit boot-time reapply or document as operator action |
 | **`dns.policy` `use_with_exit_node`** — `V12-08` | ⚠️ Reserved | Field round-trips through validation but is not wired as a behavior; the live control is `exit.dns_through_exit` (explicit opt-in). Decide to wire it or retire it |
 | **PostgreSQL DNS policy parity** — `V12-07` | ⚠️ Partial | `dns.policy` is carried by the JSON PeersStore; `PgStore` does not implement the DNS policy mixin yet and serves policy-less (`docs/DNS-POLICY.md`) |
-| **TLS relay (`RELAY_TLS`)** — `V12-01` | ✅ Shipped (v1.1.x) | Materialized the reserved rung: TLS relay client shim (`client_relayc.py`), directory `--relay-tls` flags + netmap endpoint distribution, ladder bring-up/demote with per-rung hysteresis, netns UDP-blackhole acceptance rows. User-facing name **TLS relay**; dev shorthand 'Option C' is internal-only |
+| **TLS relay (`RELAY_TLS`)** — `V12-01` | ✅ Shipped (v1.1.1) | Materialized the reserved rung: TLS relay client shim (`client_relayc.py`), directory `--relay-tls` flags + netmap endpoint distribution, ladder bring-up/demote with per-rung hysteresis, netns UDP-blackhole acceptance rows. User-facing name **TLS relay**; dev shorthand 'Option C' is internal-only |
 | **Port-count reduction** — `V12-02` | ✅ Research closed | Verdict (`t_4082db1e`, `R10-PORT-REDUCTION.md`): STUN + observer can share one UDP socket by first-byte demux (v1.2 default); relay-B joins only as opt-in `--udp-compact` until measured; control+`/api/v1` already share one TLS/ALPN listener so `10000→443` is a number change (server dual-listen v1.2, client default v1.3); WireGuard's port is never shared. Target: TCP 443 + UDP 3478 (STUN+observer) + UDP 42042 (opt-in relay) — TCP only on default deployments |
 | **v1.1.0 listener defects** — `V12-10` | ⚠️ D1/D2 fixed; D3 partial | D1 `docs/RELAY-B-DEPLOY.md` now describes the two separate listeners accurately; D2 `--observe-port` help/default now agree on 3479 and the server rejects equal STUN/observer ports at startup. D3 was evaluated and deferred: packaged STUN+observer defaults stay enabled while clients default `nat_traversal` off — gate listeners on capability in v1.2 |
 | **Android client** — `V12-09` | 📝 Unscoped | Largest remaining parity gap; no card and no toolchain decision yet. `path_profile` mobile constants shipped in v1.1.0 as preparation only |

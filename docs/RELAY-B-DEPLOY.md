@@ -11,7 +11,7 @@ Ladder position (decision t_3c1ed27c D1):
 `LAN_DIRECT > OBSERVED_DIRECT > PUBLIC_DIRECT > PEER_RELAY > RELAY_UDP >
 RELAY_TLS > BLOCKED`. `RELAY_TLS` (the **TLS relay**, TLS over TCP 443)
 materialized in v1.1.x — see [RELAYS.md](RELAYS.md) for both relays, and
-the directory's `--relay-tls` / `--relay-cert` / `--relay-key` flags for
+the directory's `--relay-tls` / `--relay-tls-cert` / `--relay-tls-key` flags for
 TLS relay startup. Networks that block UDP entirely ride the TLS
 relay when the directory advertises TLS relay endpoints, and settle on
 `BLOCKED` with a reason when it does not. (Historical note: in v1.1.0
