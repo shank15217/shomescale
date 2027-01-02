@@ -1522,14 +1522,28 @@ def _serve_netmap_stream(conn, store, req, uid, addr):
 # ---------------------------------------------------------------------------
 _RELAY_MAP = None
 _RELAY_MAP_LOCK = threading.Lock()
+# R11-Q9 (R10-AUDIT-CODE §3.9): "no map configured" and "map file is
+# broken" are DIFFERENT facts. Callers distinguish them via
+# get_relay_map_error(); the server start path refuses to boot on a
+# broken map (validate_relay_map_config).
+_RELAY_MAP_ERROR: "str | None" = None
+
+
+class RelayMapConfigError(RuntimeError):
+    """R11-Q9: SHOMESCALE_RELAY_MAP is set but the map cannot be loaded.
+    A routing-deciding config object must not silently degrade to
+    'no map' — every client would keep using a cached map the operator
+    believes replaced it."""
 
 
 def set_relay_map(rmap):
     """Install the authoritative RelayMap (or None to unset). Bumps a
     fresh map_version so fetching clients notice the change."""
-    global _RELAY_MAP
+    global _RELAY_MAP, _RELAY_MAP_ERROR
     with _RELAY_MAP_LOCK:
         _RELAY_MAP = rmap
+        if rmap is not None:
+            _RELAY_MAP_ERROR = None
 
 
 def load_relay_map(path=None):
@@ -1544,15 +1558,59 @@ def load_relay_map(path=None):
     return rmap
 
 
-def get_relay_map_object():
-    global _RELAY_MAP
+def validate_relay_map_config():
+    """R11-Q9 startup contract: if SHOMESCALE_RELAY_MAP is set, the file
+    MUST load — a broken map is a startup failure, not a runtime surprise.
+
+    Returns the loaded RelayMap (or None when no map is configured).
+    Raises RelayMapConfigError when the configured file is unreadable or
+    fails validation. The server start path calls this BEFORE binding
+    sockets; the lazy getter below keeps its never-raise contract for
+    request paths (a getter must not turn into a 500) but records the
+    failure so callers and diagnostics can tell 'absent' from 'broken'.
+    """
+    global _RELAY_MAP_ERROR
+    path = os.environ.get("SHOMESCALE_RELAY_MAP", "")
+    if not path:
+        return None
+    try:
+        rmap = load_relay_map(path)
+    except (OSError, ValueError, relaymap.RelayMapError) as e:
+        with _RELAY_MAP_LOCK:
+            _RELAY_MAP_ERROR = str(e)
+        raise RelayMapConfigError(
+            f"SHOMESCALE_RELAY_MAP={path!r} cannot be loaded: {e}") from e
+    return rmap
+
+
+def get_relay_map_error():
+    """R11-Q9: None = healthy (loaded, or nothing configured). A string =
+    the configured map file failed to load (last reason)."""
     with _RELAY_MAP_LOCK:
-        if _RELAY_MAP is None and os.environ.get("SHOMESCALE_RELAY_MAP"):
-            try:
-                load_relay_map()
-            except (OSError, ValueError, relaymap.RelayMapError) as e:
-                logger.error("relay map load failed: %s", e)
-                return None
+        return _RELAY_MAP_ERROR
+
+
+def get_relay_map_object():
+    global _RELAY_MAP_ERROR
+    with _RELAY_MAP_LOCK:
+        if _RELAY_MAP is not None or not os.environ.get(
+                "SHOMESCALE_RELAY_MAP"):
+            return _RELAY_MAP
+    # R11-Q9: load OUTSIDE the lock. load_relay_map() installs through
+    # set_relay_map(), which takes this very (non-reentrant) lock — the
+    # previous shape deadlocked the first get_relay_map request whenever
+    # an env-configured map had not been loaded yet. A concurrent double
+    # load is benign (same file parsed twice, last install wins).
+    try:
+        load_relay_map()
+    except (OSError, ValueError, relaymap.RelayMapError) as e:
+        with _RELAY_MAP_LOCK:
+            already = _RELAY_MAP_ERROR == str(e)
+            _RELAY_MAP_ERROR = str(e)
+        if not already:
+            logger.error("relay map load failed: %s", e)
+        return None
+    with _RELAY_MAP_LOCK:
         return _RELAY_MAP
 
 
@@ -1977,6 +2035,15 @@ def _dispatch_peer(action, req, ident, addr, store, audit=None):
         # an explicit signal — clients fall back to their on-disk cache.
         rmap = get_relay_map_object()
         if rmap is None:
+            broken = get_relay_map_error()
+            if broken:
+                # R11-Q9: SAME fallback code (clients keep their cached
+                # map) but a distinguishable, diagnostic-bearing answer:
+                # absent and broken are no longer blurred.
+                return {"status": "error", "code": "no_relay_map",
+                        "relay_map_broken": True,
+                        "msg": f"configured relay map is unreadable: "
+                               f"{broken}; use the cached map"}
             return {"status": "error", "code": "no_relay_map",
                     "msg": "control plane has no relay map configured; "
                            "use the cached map"}
@@ -2732,6 +2799,14 @@ def start_server(host, port, bg, log_file, pid_file, peers_file, web_port, dns_p
     if stun_port > 0 and observe_port > 0 and stun_port == observe_port:
         print("--stun-port and --observe-port cannot use the same UDP port "
               "(recommended: --stun-port 3478 --observe-port 3479)")
+        sys.exit(2)
+    # R11-Q9: a configured relay map is a startup-time contract. Refuse
+    # to boot a routing-deciding object that cannot load (exit 2 =
+    # usage/config error, the documented CLI convention).
+    try:
+        validate_relay_map_config()
+    except RelayMapConfigError as e:
+        print(f"startup refused: {e}")
         sys.exit(2)
     if backend == "pg":
         if not dsn:

@@ -89,12 +89,49 @@ def _write_route_ha_diag(path, route_mgr, route_ha):
         logger.warning("could not persist route-HA diag: %s", e)
 
 
+# R11-Q9: every top-level key a client state file may legitimately carry —
+# the union of what client.py register/enroll WRITES and what the
+# client*/daemon modules READ. Adding a config key means adding it here in
+# the same change as the reader; load_config() warns on everything else.
+# Grouped by origin, comments carry release context.
+KNOWN_CONFIG_KEYS = frozenset({
+    # identity / registration (client.py)
+    "name", "uuid", "device_id", "key_schema", "key_generation",
+    "pubkey", "privkey",                      # privkey: legacy escrow
+    "pending_approval",
+    # addressing
+    "internal_ip", "internal_ip6", "local_ip", "listen_port",
+    # coordinator pin
+    "server_host", "server_port", "server_fingerprint", "server_pub",
+    "server_plaintext",                       # DEPRECATED hatch marker
+    # operator knobs read by the daemon / feature modules
+    "safe_mode", "accept_dns", "beacon_endpoint", "stun_responders",
+    "peer_cache_ttl_seconds", "path_profile", "relay_b",
+    "advertise_exit", "exit_node",
+    "flows_enabled", "flows_exit_fields",
+    "metrics_bind", "metrics_port",
+    # daemon-maintained state living in the same file
+    "last_good_epoch", "lock_no_state",
+})
+
+
 def load_config(config_file):
     import shomescale_state
     obj, recovered = shomescale_state.read_json_with_fallback(config_file)
     if recovered:
         logger.warning("config %s missing/corrupt; recovered from %s",
                        config_file, recovered)
+    # R11-Q9 (R10-AUDIT-CODE §3.9): a typo'd top-level key silently
+    # becomes default behaviour — the invisible half-configured node.
+    # WARN, never refuse: state files written by older releases must
+    # still boot (V1.2-PLAN risk note for this card).
+    if obj:
+        unknown = sorted(set(obj) - KNOWN_CONFIG_KEYS)
+        if unknown:
+            logger.warning(
+                "config %s carries unknown key(s): %s — they have NO "
+                "effect; check the spelling (known set: client_daemon."
+                "KNOWN_CONFIG_KEYS)", config_file, ", ".join(unknown))
     # v2 identity (R2.2): the WireGuard private key lives ONLY in state/node.key,
     # never in state.json. Attach it to the in-memory config for the WG config
     # renderer/paths that expect config["privkey"]; persistence strips it again.
