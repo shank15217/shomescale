@@ -48,3 +48,34 @@ S202 policy: extraction of operator-supplied archives must go through
 `shomescale_lifecycle._safe_extract` (traversal + non-regular-member
 refusal + `filter="data"`); a raw `tarfile.extractall` outside it is a
 release blocker.
+
+## Post-deployment end-to-end acceptance gate (mandatory)
+
+A deployment is **not complete** until a post-deploy end-to-end test of all
+deployed features has been run on the live fleet and recorded in the
+deployment record (`DEPLOYMENT.md` for the deployed version, plus
+`E2E-TEST.md` for the detailed evidence trail). Package install success,
+active units and green metrics alone are *not* completion — the deployment
+may only be declared done when every feature row below carries an explicit
+**PASS** or **N/A with reason**. "Untested" is never an acceptable state for
+a row; a FAIL or a gap blocks the deployment declaration and gets a follow-up
+task.
+
+Minimum feature matrix (rows that a given deployment does not enable are
+N/A-with-reason, not silently skipped):
+
+| # | Feature | Acceptance evidence |
+| --- | --- | --- |
+| 1 | Overlay traffic, all pairs | directed ping every ordered node pair, 0% loss |
+| 2 | Control plane / TLS / auth | TLSv1.3 + ALPN negotiated; authenticated peer visibility; unauthenticated requests refused fail-closed |
+| 3 | LAN_DIRECT | LAN pairs settle `LAN_DIRECT`; traffic + `shomescale diag` both ends |
+| 4 | PUBLIC_DIRECT | direct traffic over the public endpoint; authoritative diag both ends |
+| 5 | UDP relay (`RELAY_UDP`) | forced demotion (direct path blocked) carries pings with relay sockets bound, diag both ends; unblock recovers to the best rung without oscillation |
+| 6 | TLS relay (`RELAY_TLS`) when configured | advertised with SPKI pin via the authenticated netmap; selected and carries end-to-end pings under an all-UDP-blocked network; restored to defaults afterwards (opt-in stays off) |
+| 7 | DNS / exit nodes / Serve | exercised as deployed; N/A with reason when not deployed |
+| 8 | Monitoring + lifecycle | Prometheus `up` for every unit; units active; zero error-level journal entries since deploy |
+| 9 | Operator defaults preserved | `/etc/default/shomescale*` backed up before and restored byte-identical (`cmp`) after any test mutation; no firewall or test residue (`nft list ruleset` diff clean) |
+
+Temporary test mutations (nft rules, opt-in relay flags, test certs) must be
+reverted in the same session as the deployment, with the revert verified
+(`cmp` / `nft` diff / listener absence) and recorded in the same document.
