@@ -2447,7 +2447,8 @@ def accept_loop(server, api_or_store, limiter, admins=None,
 
     `server_ctx` (an ssl.SSLContext) turns the port into the R2.1 TLS
     listener; with it set, plaintext is refused unless `allow_plaintext`
-    (one-release migration hatch, deprecation-logged per connection).
+    (plaintext migration hatch, removed at shared.PLAINTEXT_HATCH_REMOVAL;
+    deprecation-logged per connection).
     server_ctx=None keeps the legacy plaintext behaviour used by unit
     tests that drive handle_client/connection_worker directly.
 
@@ -2813,9 +2814,9 @@ def start_server(host, port, bg, log_file, pid_file, peers_file, web_port, dns_p
     if allow_plaintext:
         logger.warning(
             "--allow-plaintext ENABLED on port %d: legacy plaintext clients "
-            "are accepted for ONE RELEASE and every such connection is "
-            "logged as DEPRECATED. Turn this flag off once all nodes are "
-            "on the TLS transport.", port)
+            "are accepted until shared.PLAINTEXT_HATCH_REMOVAL and every "
+            "such connection is logged as DEPRECATED. Turn this flag off "
+            "once all nodes are on the TLS transport.", port)
     # ------------------------------------------------------------------
     # R2.7: configuration audit chain. ALWAYS ON — there is no flag to
     # disable it. A broken chain refuses startup: appending to evidence
@@ -3132,7 +3133,8 @@ def build_server_parser() -> argparse.ArgumentParser:
                          "must never do (approval validation refuses it "
                          "server-side).")
     sp.add_argument("--allow-plaintext", action="store_true",
-                    help="DEPRECATED one-release hatch: also accept legacy "
+                    help="DEPRECATED plaintext hatch, removed at "
+                         "shared.PLAINTEXT_HATCH_REMOVAL: also accept legacy "
                          "plaintext clients on this port (logged loudly). "
                          "Off by default; TLS 1.3 is mandatory.")
 
@@ -3175,8 +3177,9 @@ def build_server_parser() -> argparse.ArgumentParser:
                              f"(or ${shared.SERVER_FINGERPRINT_ENV}); the "
                              "connection is TLS 1.3 with pinned identity")
         rp.add_argument("--insecure-plaintext", action="store_true",
-                        help="DEPRECATED: talk plaintext instead of TLS "
-                             "(one-release migration only; logged loudly)")
+                        help="DEPRECATED, removed at "
+                             "shared.PLAINTEXT_HATCH_REMOVAL: talk plaintext "
+                             "instead of TLS (logged loudly)")
 
     def _admin_cli_args(sp_):
         sp_.add_argument("--host", default="127.0.0.1")
@@ -3375,7 +3378,9 @@ def build_server_parser() -> argparse.ArgumentParser:
                      default=os.environ.get(shared.SERVER_FINGERPRINT_ENV),
                      help="sha256 pin of the server TLS certificate")
     net.add_argument("--insecure-plaintext", action="store_true",
-                     help="DEPRECATED: talk plaintext instead of TLS")
+                     help="DEPRECATED, removed at "
+                          "shared.PLAINTEXT_HATCH_REMOVAL: talk plaintext "
+                          "instead of TLS")
 
     tp = subparsers.add_parser(
         "token", help="Manage /api/v1 API keys (admin channel, api:admin scope)")

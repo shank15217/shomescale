@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased — v1.2.0
+
+### Changed
+
+- **Plaintext hatch deprecation is now CI-falsifiable (R11-Q10).** Every
+  plaintext-coordination deprecation notice (`--allow-plaintext`,
+  `--insecure-plaintext`) names the new `shared.PLAINTEXT_HATCH_REMOVAL`
+  constant (currently `1.2.0`) instead of a vague release promise.
+  `tests/test_plaintext_hatch_deprecation.py` fails the build when
+  `shared.VERSION` reaches the removal release, forcing the hatch's actual
+  removal or a consciously rewritten promise.
+
 ## v1.1.0 — 2027-01-01
 
 ### Adaptive path engine is now the default (contract change)

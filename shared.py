@@ -20,6 +20,20 @@ VERSION = "1.1.0"
 # below this can never run update afterwards, so the guard must refuse it.
 UPDATE_MIN_VERSION = "0.1.0"
 
+# R11-Q10: deprecation bookkeeping for the plaintext coordination hatch
+# (--allow-plaintext server side, --insecure-plaintext client side). The
+# vague single-release announcement of v1.0.0 survived all of v1.1.0 — a
+# promise CI could not falsify. This constant is
+# the single source of truth for when it disappears; every deprecation
+# comment names THIS CONSTANT, never a hardcoded release, so the promise
+# can move exactly once (here). tests/test_plaintext_hatch_deprecation.py
+# FAILS the build the moment shared.VERSION reaches this release: the
+# train must then either remove the hatch (client.py, server.py,
+# shomescale_transport.py, shomescale_auth.py plaintext paths) or
+# consciously rewrite this constant with an operator-approved reason.
+# Target v1.2.0 per docs/V1.2-PLAN.md V12-04.
+PLAINTEXT_HATCH_REMOVAL = "1.2.0"
+
 # ---------------------------------------------------------------------------
 # Network
 # ---------------------------------------------------------------------------

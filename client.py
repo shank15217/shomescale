@@ -93,7 +93,8 @@ def _send_request(host, port, req, timeout=10, pin=None,
     TLS 1.3 + ALPN shomescale/2 by default; `pin` (sha256 of the server
     certificate) is enforced when given, and the observed fingerprint is
     returned for trust-on-first-use storage. insecure_plaintext is the
-    explicit, loudly-logged one-release hatch.
+    explicit, loudly-logged plaintext hatch, removed at
+    shared.PLAINTEXT_HATCH_REMOVAL.
     """
     import shomescale_transport
     sock, observed_fp = shomescale_transport.connect(
@@ -2164,7 +2165,8 @@ def build_client_parser() -> argparse.ArgumentParser:
                             "Omit for trust-on-first-use: the observed "
                             "fingerprint is then pinned in config.json.")
     p_reg.add_argument("--insecure-plaintext", action="store_true",
-                       help="DEPRECATED one-release hatch: talk plaintext "
+                       help="DEPRECATED plaintext hatch, removed at "
+                            "shared.PLAINTEXT_HATCH_REMOVAL: talk plaintext "
                             "instead of TLS (logged loudly; requires the "
                             "server to run --allow-plaintext)")
     p_reg.add_argument("--auth-key", default=None,
