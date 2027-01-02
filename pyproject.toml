@@ -93,6 +93,13 @@ py-modules = [
     "shomescale_netcheck",
     "shomescale_nft",
     "shomescale_policy",
+    # R11-Q11 KEEP (deliberate, not drift): shomescale_policy_v3 is the
+    # QA-P ACL-04 acceptance-contract entry point —
+    # tests/acceptance/test_acl_symmetry_policy_v3.py::load_v3_compiler()
+    # probes ("shomescale_policy_v3", "compile_policy") as its FIRST
+    # candidate. Deleting the shim changes an acceptance contract owned
+    # by the QA lane; its surface is pinned unit-side by
+    # tests/test_shim_and_ports_r11q11.py.
     "shomescale_policy_v3",
     "shomescale_portmap",
     "shomescale_prefix",

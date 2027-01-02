@@ -12,6 +12,22 @@ import sys
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
+
+def free_port() -> int:
+    """R11-Q11 canonical ephemeral port: bind(0) and read back.
+
+    Tests must not hardcode a fixed port unless the test's PREMISE is
+    that exact port (e.g. the SSDP-1900 non-probe assertion in
+    test_portmap_s4c). New fixed literal binds fail
+    tests/test_shim_and_ports_r11q11.py::test_no_unjustified_literal_port_binds.
+    """
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    p = s.getsockname()[1]
+    s.close()
+    return p
+
+
 CHILD_BOOT = (
     "import sys, os, unittest.mock, itertools\n"
     f"sys.path.insert(0, {REPO!r})\n"

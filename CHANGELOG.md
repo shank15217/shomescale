@@ -4,6 +4,19 @@
 
 ### Changed
 
+- **Clock discipline (R11-Q8).** New `shared.Clock` contract: monotonic
+  `now()` for every deadline/cadence, `wall()` only for persisted/wire
+  timestamps. The last wall-driven deadlines in `client_daemon` (netcheck
+  + report-path cadences, DNS resync, stub-UI retry, peer-check interval,
+  path-state throttle) are now monotonic — an NTP step can no longer
+  stall or storm daemon cadences (R10-AUDIT-CODE §3.8).
+- **Config precedence + validation (R11-Q9).** `docs/CLI.md` gained the
+  full env/flag/file precedence table. The coordinator now REFUSES to
+  start when `SHOMESCALE_RELAY_MAP` points at a broken map (previously a
+  routing-deciding object silently degraded to "no map"); at runtime
+  `get_relay_map` distinguishes broken from absent, keeping the cached-
+  map fallback contract. `client_daemon.load_config` warns on unknown
+  top-level state-file keys (warn-only) instead of silently defaulting.
 - **Plaintext hatch deprecation is now CI-falsifiable (R11-Q10).** Every
   plaintext-coordination deprecation notice (`--allow-plaintext`,
   `--insecure-plaintext`) names the new `shared.PLAINTEXT_HATCH_REMOVAL`
@@ -11,6 +24,22 @@
   `tests/test_plaintext_hatch_deprecation.py` fails the build when
   `shared.VERSION` reaches the removal release, forcing the hatch's actual
   removal or a consciously rewritten promise.
+
+### Fixed
+
+- `server.get_relay_map_object()` deadlocked the first `get_relay_map`
+  request whenever `SHOMESCALE_RELAY_MAP` was set: it held the
+  non-reentrant map lock while `load_relay_map()` re-entered it via
+  `set_relay_map()`. The lazy load now runs outside the lock
+  (regression test with a watchdog thread).
+
+### Tests
+
+- `shomescaled` entry-point smoke (argv surface, unregistered refusal,
+  real start/stop pair with pid-file publish/cleanup in a tmp state dir);
+  `shomescale_policy_v3` KEEP decision recorded in `pyproject.toml` and
+  pinned unit-side; literal-port-bind gate with a self-staling allowlist
+  and a canonical `tests/helpers.free_port()`. (R11-Q11)
 
 ## v1.1.0 — 2027-01-01
 
