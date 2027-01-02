@@ -93,6 +93,27 @@ dropped TLS connection makes the candidate vanish and the next ladder
 tick demotes. Reconnects back off exponentially (0.25 s → 30 s cap) so
 a refused admission can't hammer the relay.
 
+## Shape and SNI review (v1.1.x framing decision)
+
+The TLS relay speaks **plain TLS over TCP 443 with honest SNI** — the
+client sends the advertised relay hostname as SNI, and the session
+switches to the framed relay protocol via the `DERP/1:` line and an
+HTTP/1.1 `200` inside the TLS session (no ALPN is offered, so a
+misconfigured `h2`-only peer fails closed at the switch). On-the-wire
+shape: an outbound TLS session to a named host, indistinguishable from
+any private service endpoint; payload volumes look like an opaque long
+TLS stream to anyone past the handshake.
+
+Deliberately **not** done in v1.1.x: SNI masquerade (pretending to be a
+popular domain), certificate mimicry, or full HTTP/2/WebSocket
+encapsulation. Those defend against a middlebox class that *requires*
+complete HTTPS-look-alike framing (captive portals that reset
+non-HTTP-looking TLS), not the UDP-blocking-but-TCP-open class this
+rung targets, and each one trades honest pinning for mimicry that
+rotates with the impersonated service. If that harder class becomes a
+requirement it is a v1.2 design item ( DERP-style WebSocket-over-TLS
+mode), not a change to this framing.
+
 ## Relay outages
 
 Both tiers degrade the same way: a dead relay only removes its rung.
