@@ -99,6 +99,13 @@ class TestTlsTermination:
         before = srv.stats.get("tls_handshake_failed", 0)
         with pytest.raises(OSError):
             relay.RelayClient(srv, tls=False, auto_connect=True)
+        # the server counts the failed handshake in its accept loop AFTER
+        # the client already observed the refusal — eventually-consistent,
+        # never same-instant (py3.11 CI loses that race).
+        deadline = time.time() + 2.0
+        while (time.time() < deadline
+               and srv.stats.get("tls_handshake_failed", 0) < before + 1):
+            time.sleep(0.05)
         assert srv.stats.get("tls_handshake_failed", 0) == before + 1
 
     def test_tls_client_against_plain_server_refused(self, tmp_path):
@@ -142,7 +149,8 @@ class TestControlPlane:
                                                        tls_material):
         srv, cp = tls_relay
         a, b = _pub(), _pub()
-        cp.mark_capable(_hex(a)); cp.mark_capable(_hex(b))
+        cp.mark_capable(_hex(a))
+        cp.mark_capable(_hex(b))
         assert cp.ensure_allocation(_hex(a), _hex(b)) is not None
         # wire identity is the base64 pubkey string — what the bridge
         # sends (config pubkey), what register_key stored.
@@ -175,7 +183,8 @@ class TestControlPlane:
     def test_prune_skips_on_none_and_drops_departed(self, tls_relay):
         srv, cp = tls_relay
         a, b = os.urandom(32), os.urandom(32)
-        cp.mark_capable(a.hex()); cp.mark_capable(b.hex())
+        cp.mark_capable(a.hex())
+        cp.mark_capable(b.hex())
         cp.ensure_allocation(a.hex(), b.hex())
         assert cp.prune(None) == 0            # store down: NEVER prune
         assert cp.prune({a.hex()}) >= 1       # b departed
@@ -222,7 +231,8 @@ def _exchange(tls_relay, tls_material):
     (a_pub, b_pub, brA, brB, wgA, wgB) with the first exchange done."""
     srv, cp = tls_relay
     a_pub, b_pub = _pub(), _pub()
-    cp.mark_capable(_hex(a_pub)); cp.mark_capable(_hex(b_pub))
+    cp.mark_capable(_hex(a_pub))
+    cp.mark_capable(_hex(b_pub))
     cp.ensure_allocation(_hex(a_pub), _hex(b_pub))
     ep = "%s:%d" % (srv.host, srv.port)
     brA = relayc.RelayCBridge(ep, a_pub, pin=tls_material["pin"])
@@ -258,7 +268,8 @@ class TestBridgeE2E:
             assert wgA.recvfrom(2048)[0] == b"reply"
             assert _srv.stats.get("forwarded", 0) >= 3
         finally:
-            brA.close(); brB.close()
+            brA.close()
+            brB.close()
 
     def test_unprovisioned_peer_gets_no_candidate(self, tls_relay,
                                                   tls_material):
@@ -268,7 +279,8 @@ class TestBridgeE2E:
             brA.sync_peers([{"pubkey": c_pub, "name": "c"}])  # no alloc flag
             assert c_pub not in brA.ladder_endpoints()
         finally:
-            brA.close(); brB.close()
+            brA.close()
+            brB.close()
 
     def test_revoke_empties_ladder_and_stays_down(self, tls_relay,
                                                   tls_material):
@@ -285,7 +297,8 @@ class TestBridgeE2E:
             time.sleep(0.5)
             assert brA.ladder_endpoints() == {}
         finally:
-            brA.close(); brB.close()
+            brA.close()
+            brB.close()
 
     def test_bad_pin_never_bridges(self, tls_relay, tls_material):
         srv, _cp = tls_relay
