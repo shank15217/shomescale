@@ -529,25 +529,37 @@ class TestKeepaliveCadenceStreakStarvation:
         # roams the endpoint to the shim; the sync_aims re-assert that
         # follows earns a real handshake ~2 s later; in between the kernel
         # endpoint is OUR OWN WRITE ECHO and no bytes move on most ticks.
+        # R11.1: the loop now models the DAEMON cadence (re-assert every
+        # ~2.5 s, probe tick every 10 s) and the roam-repair handshake
+        # completes 2 s AFTER the endpoint-changing re-assert that
+        # provokes it — strict full-resolution write attribution needs
+        # honest causality; the old loop stamped the repair at the exact
+        # same instant as the write, an equality only the vulnerable
+        # `hs >= int(aim_write_wall)` could admit.
         direct_next = None
         window_open = None
         promoted_at = None
-        for _i in range(150):                      # 1500 s horizon
+        next_sample = clock.t + 10.0
+        for _i in range(150 * 4):                    # 1500 s horizon
             if clock.t >= relay_next:
                 k.relay_tick(clock.t)
                 relay_next += 25.0
-                direct_next = clock.t + 2.0        # roam-repair handshake
             if direct_next is not None and clock.t >= direct_next:
                 k.direct_tick(clock.t, CO_PUB)
                 direct_next = None
-            clock.advance(10.0)
-            events.extend(pm.tick())
+            clock.advance(2.5)
+            pre_ep = k.endpoint          # what sync_aims will pre-read
             pm.sync_aims(k.apply)
-            if window_open is None and tr.aim != tr.state:
-                window_open = clock.t
-            if promoted_at is None and tr.state == cp.PUBLIC_DIRECT:
-                promoted_at = clock.t
-                break
+            if pre_ep != k.endpoint and k.endpoint == CO_PUB:
+                direct_next = clock.t + 2.0          # kernel re-initiation
+            if clock.t >= next_sample:
+                events.extend(pm.tick())
+                next_sample += 10.0
+                if window_open is None and tr.aim != tr.state:
+                    window_open = clock.t
+                if promoted_at is None and tr.state == cp.PUBLIC_DIRECT:
+                    promoted_at = clock.t
+                    break
 
         assert tr.state == cp.PUBLIC_DIRECT, kinds(events)
         promotes = [e for e in events if e["kind"] == "promote"]
