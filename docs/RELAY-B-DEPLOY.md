@@ -1,4 +1,4 @@
-# Option-B UDP relay — deployment & operations (v1.1.0)
+# UDP relay (RELAY_UDP) — deployment & operations (since v1.1.0)
 
 The `RELAY_UDP` rung: a blind, framed-UDP fallback for peers that cannot
 hole-punch. The relay forwards **WireGuard ciphertext only** inside a
@@ -9,10 +9,14 @@ bind time; revocation lands within one rebind).
 
 Ladder position (decision t_3c1ed27c D1):
 `LAN_DIRECT > OBSERVED_DIRECT > PUBLIC_DIRECT > PEER_RELAY > RELAY_UDP >
-RELAY_TLS > BLOCKED`. In v1.1.0 `RELAY_TLS` is reserved (the Option-C TLS
-relay client shim ships in v1.1.x, card t_78be214a) — so **networks that
-block UDP entirely have no relay path in v1.1.0** and settle on
-`BLOCKED` with a reason.
+RELAY_TLS > BLOCKED`. `RELAY_TLS` (the **TLS relay**, TLS over TCP 443)
+materialized in v1.1.x — see [RELAYS.md](RELAYS.md) for both relays, and
+the directory's `--relay-tls` / `--relay-cert` / `--relay-key` flags for
+TLS relay startup. Networks that block UDP entirely ride the TLS
+relay when the directory advertises TLS relay endpoints, and settle on
+`BLOCKED` with a reason when it does not. (Historical note: in v1.1.0
+`RELAY_TLS` was reserved-empty, so UDP-blocked networks had no relay
+path in that release.)
 
 ## Topology: co-located in shomescaled ONLY
 
@@ -53,7 +57,7 @@ firewall port) or `RELAY_UDP tier DISABLED ...` in the journal.
 |---|---|---|---|---|
 | control TCP (default 10000) | tcp | inbound | existing control plane | already open |
 | 51820 (per node) | udp | inbound | WireGuard data plane | unchanged |
-| **42042** | **udp** | **inbound to relay host** | Option-B framed relay (`--relay-b-port`) | only with `--relay-b` |
+| **42042** | **udp** | **inbound to relay host** | UDP framed relay (`--relay-b-port`) | only with `--relay-b` |
 | **3478** | **udp** | inbound | STUN binding responder (`--stun-port`) | recommended (`OBSERVED_DIRECT`) |
 | **3479** | **udp** | inbound | NAT observer ledger (`--observe-port`) | recommended (`OBSERVED_DIRECT`) |
 
