@@ -5,35 +5,52 @@ This page is the operator answer sheet: given one peer on one node, the
 commands below explain the pair's CURRENT rung and the HISTORY that got
 it there — including the v1.0.0 "blackholed LAN" case.
 
-## The ladder (final v1.1.0 names)
+## The ladder (user-facing names; rung tokens are stable machine labels)
 
 ```
 LAN_DIRECT (lan_same_subnet | lan_routed)
   > OBSERVED_DIRECT      (endpoint proven by observed traffic)
   > PUBLIC_DIRECT        (peer's directory public endpoint — a DIRECT rung)
-  > PEER_RELAY           (relay via another mesh node)
-  > RELAY_UDP            (option-B UDP relay)
-  > RELAY_TLS            RESERVED-EMPTY: no TLS relay tier in this
-                         release; RELAY_UDP is the bottom rung
+  > PEER_RELAY           (reserved stub: relay via another mesh node;
+                          no grant machinery yet)
+  > RELAY_UDP            UDP relay — blind framed UDP 42042 through the
+                         coordinator/relay host, used when the direct
+                         rungs fail but UDP is permitted
+  > RELAY_TLS            TLS relay — the same relay role carried inside
+                         TLS over TCP 443, for networks that block UDP
+                         entirely (only TCP/DNS get through). Both
+                         relays carry end-to-end WireGuard-encrypted
+                         payloads: the relay host sees connection
+                         metadata and ciphertext only.
   > BLOCKED (reason)     terminal, ALWAYS with a blocked_reason code
 ```
+
+Internal developer shorthand: **UDP relay = "Option B"**, **TLS relay =
+"Option C"**. Those letters are dev-only; every user-facing surface says
+UDP relay / TLS relay. Prerequisites (server side): UDP relay = inbound
+UDP 42042 (+3478 STUN / +3479 observer); TLS relay = inbound TCP 443
+with a certificate — clients pin its SHA256 (published in the netmap) or
+verify it against a public CA. Full operator guide:
+[docs/RELAYS.md](RELAYS.md).
 
 `blocked_reason` codes (closed set, pinned by tests): `no_path`
 (no candidate rung ever materialised) and `all_rungs_dead` (the ladder
 bottomed out on dead evidence).
 
 **R22 — IPv6-only gap (documented, not fixed in v1.1.0):** a peer whose
-only candidates are IPv6 gets NO rung in v1.1.0: the directory v4
-endpoint field stays empty (registration canonicalizes to IPv4), local
-IPv6 candidates fail the IPv4 aim guard, and there is no IPv6 transport
-for any rung yet. The pair lands in `BLOCKED` with
-`blocked_reason=no_path` — an honest terminal state, never a fake rung.
-Watch for IPv6 support with the Option-C follow-up work.
+only candidates are IPv6 gets NO rung: the directory v4 endpoint field
+stays empty (registration canonicalizes to IPv4), local IPv6 candidates
+fail the IPv4 aim guard, and there is no IPv6 transport for any rung
+yet. The pair lands in `BLOCKED` with `blocked_reason=no_path` — an
+honest terminal state, never a fake rung. The TLS relay dials IPv4
+endpoints today; watch for IPv6 support in follow-up work.
 
-**UDP-blocked networks:** the bottom rung is a UDP relay. If your
-network drops UDP outright there is **no relay path in v1.1.0** — the
-pair will settle at the best direct rung or `BLOCKED`. The Option-C TLS
-shim (which would fill `RELAY_TLS`) is a triaged follow-up.
+**UDP-blocked networks:** the UDP relay cannot exist there by
+definition; the **TLS relay** (v1.1.x) is the shipped relay path — the
+ladder bottoms out on it when the directory advertises one
+(`server --relay-tls`) and both peers were provisioned a pair. Without
+an advertised TLS relay the honest bottom stays
+`RELAY_UDP`-or-`BLOCKED`.
 
 ## Answer the question from the node itself
 
@@ -56,7 +73,7 @@ shomescale diag              # human-readable connection ladder + why
     history: demote LAN_DIRECT->OBSERVED_DIRECT @1798000000.0
     history: demote OBSERVED_DIRECT->PUBLIC_DIRECT @1798000120.0
     kick: last=9s ago reply=False
-  note: RELAY_TLS is reserved-empty — no TLS relay tier in this release
+  note: TLS relay ships since v1.1.x: the rung exists only when the directory advertises one (server --relay-tls); PEER_RELAY is still a reserved stub
 ```
 
 `status --json` carries the same facts as data under `paths`:
@@ -77,7 +94,7 @@ shomescale diag              # human-readable connection ladder + why
     "node-c": {"state": "BLOCKED", "blocked_reason": "no_path",
                "reason": "blocked: no_path", "ladder": []}
   },
-  "note": "RELAY_TLS reserved-empty: no TLS relay tier in this release"
+  "note": "TLS relay ships since v1.1.x: the rung exists only when the directory advertises one (server --relay-tls); PEER_RELAY is still a reserved stub"
 }
 ```
 
@@ -157,7 +174,7 @@ diagnostic entry.
 |---|---|---|
 | pair is LAN-fast | `state=LAN_DIRECT`, `sub_label=lan_same_subnet/lan_routed` | top rung, expected at home |
 | pair is public though same site | `history: demote LAN_DIRECT->…` + `kick … reply=False` | LAN blackholed; ladder demoted honestly |
-| pair is relayed | `state=RELAY_UDP`, `relayed=true` | all direct rungs dead/deny; check netcheck cache in `diag` |
+| pair is relayed | `state=RELAY_UDP`/`RELAY_TLS`, `relayed=true` | all direct rungs dead/deny; check netcheck cache in `diag` |
 | pair is BLOCKED | `blocked_reason` | `no_path` (IPv6-only gap R22, or no candidates) / `all_rungs_dead` |
-| UDP-blocked network | ladder ends at best direct or BLOCKED | by design until Option-C (`RELAY_TLS` is reserved, not fake) |
+| UDP-blocked network | ladder ends at `RELAY_TLS` when the directory runs `--relay-tls`; best direct or `BLOCKED` otherwise | the UDP relay can't cross a UDP block by definition; the TLS relay is the shipped path (no TLS relay advertised = honest `BLOCKED`) |
 | peer missing from diag entirely | directory/ACL | peer not in your netmap (ACL-blocked / unapproved) — by design |

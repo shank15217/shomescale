@@ -2,6 +2,34 @@
 
 ## Unreleased — v1.2.0
 
+### Added
+
+- **TLS relay (`RELAY_TLS` materialized, v1.1.x, t_78be214a).** The
+  bottom ladder rung now exists: the same framed relay role carried
+  inside TLS over TCP 443, for networks that block UDP entirely (every
+  UDP except DNS dropped) where the UDP relay cannot exist at all.
+  Server: `shomescaled serve --relay-tls --relay-tls-cert/--relay-tls-key
+  [--relay-tls-port 443] [--relay-tls-advertise host:port]
+  [--relay-tls-state FILE]`; the certificate's SHA256 pin ships inside
+  the authenticated netmap (pin-only verification for private CAs, CA
+  fallback when no pin is published). Client: `client_relayc` shim —
+  one live TLS connection per node, per-allocated-peer loopback
+  injection port, WG handshake completion still the only commit
+  evidence. Control plane mirrors the UDP relay's bounds: live-shim-only
+  capability, lazy pair allocations auto-created on mutual appearance,
+  instant teardown on logout/rotate/revoke (live relay connections
+  close now), hourly GC that skips on store failure rather than prune.
+  Two dead-path defects fixed while wiring the first real client:
+  the framed relay's server accepted TLS-configured sockets but NEVER
+  terminated TLS, and the client kept its connect timeout on the
+  long-lived reader (idle > timeout flapped the connection) — both now
+  covered (bounded TLS handshake, TCP keepalive, blocking reads,
+  reconnect backoff 0.25 s → 30 s). The v1.1.0 "no TLS relay tier"
+  caveat is retired: diagnostics and docs state the rung exists wherever
+  the directory advertises one. Operator guide:
+  [docs/RELAYS.md](docs/RELAYS.md). Naming: user-facing **UDP relay** /
+  **TLS relay**; "Option B/C" are internal dev shorthand only.
+
 ### Changed
 
 - **Clock discipline (R11-Q8).** New `shared.Clock` contract: monotonic
