@@ -2041,13 +2041,29 @@ def _run_daemon(config, config_file, server_host=None, server_port=None):
                                     hosts_file=PEER_HOSTS,
                                     zone_server=active_host)
                                 if not st.get("applied"):
-                                    logger.warning("dns policy not applied: %s",
-                                                   st.get("reason"))
-                                    # R7-T7: refused-to-apply is a DNS
-                                    # apply failure (local reason code).
-                                    diag.bump("dns_apply_failures")
-                                    diag.record_error("dns_not_applied",
-                                                      st.get("reason"))
+                                    # R11.1 DEFECT-EDGE-RX cosmetic:
+                                    # accept_dns=false is an OPERATOR
+                                    # CHOICE (steady state), not an apply
+                                    # failure. It must not live in
+                                    # last_error / dns_apply_failures —
+                                    # v1.1.1 clients re-classed it as an
+                                    # error every peer-check minute
+                                    # (dns_not_applied spam in diag).
+                                    if not config.get("accept_dns", True):
+                                        logger.debug(
+                                            "dns policy not applied "
+                                            "(operator choice): %s",
+                                            st.get("reason"))
+                                    else:
+                                        logger.warning(
+                                            "dns policy not applied: %s",
+                                            st.get("reason"))
+                                        # R7-T7: refused-to-apply is a
+                                        # DNS apply failure (local reason
+                                        # code).
+                                        diag.bump("dns_apply_failures")
+                                        diag.record_error("dns_not_applied",
+                                                          st.get("reason"))
                                 elif telemetry is not None:
                                     # R7-T5: the last policy epoch actually
                                     # applied locally (P2 policy plane).

@@ -295,6 +295,27 @@ WAN_RUNGS = (OBSERVED_DIRECT, PUBLIC_DIRECT)
 #: even though its dataplane is still a stub.
 RELAY_TIERS = (PEER_RELAY, RELAY_UDP, RELAY_TLS)
 
+#: Rungs that CLAIM an underlay leg (everything between the two floors).
+#: R11.1 DEFECT-EDGE-RX: honesty bookkeeping (roam_suspect / roam_demote)
+#: only ever applies to these — relay tiers and BLOCKED already say the
+#: truth about where bytes ride.
+DIRECT_TIERS = (LAN_DIRECT, OBSERVED_DIRECT, PUBLIC_DIRECT)
+# OBSERVED_DIRECT is exported as DIRECT_WAN too (back-compat alias above);
+# the tuple already contains it by value.
+
+#: Honesty demote target: the relay rung the shim observation actually
+#: points at. A settled DIRECT rung whose kernel endpoint is observed on
+#: the loopback underlay for the whole demote window has POSITIVE proof
+#: its bytes ride a local relay shim — option-B UDP (client_relayb) or
+#: the TLS client shim (client_relayc), in that preference order.
+#: PEER_RELAY is deliberately never a target (reserved stub: no working
+#: dataplane to land on).
+def _best_relay_rung(ladder):
+    for rung in (RELAY_UDP, RELAY_TLS):
+        if rung in (ladder or ()):
+            return rung
+    return None
+
 # Back-compat aliases (S4b / ladder v2 names). They carry the *new* values:
 # report_path / diag emit ladder v3 names everywhere, and old callers
 # comparing against ``DIRECT_WAN`` keep working (same string object).
@@ -707,6 +728,54 @@ class _PeerTrack:
         # the sampled endpoint has since been re-written to the aim (our
         # own sync_aims re-assert). last_roam_wall closes that race.
         self.last_roam_wall = None
+        # --- R11.1 DEFECT-EDGE-RX bookkeeping ------------------------------
+        # True when the PREVIOUS sample observed this peer's kernel
+        # endpoint on a relay underlay (loopback shim). The rx-growth
+        # attribution branch assumes "relay bytes always roam first";
+        # sync_aims' own re-assert can erase that roam stamp inside one
+        # tick, so a relay packet landing in the sample->write window
+        # fakes an on-aim rx signal. Suppress rx attribution after an
+        # underlay observation.
+        self.prev_sample_underlay = False
+        # Live roamed DIRECT flow: last sample saw the endpoint on a
+        # non-aim, non-shim, non-settled-leg tuple that DEMONSTRABLY just
+        # delivered (rx growth within a session, or a completed
+        # handshake). sync_aims must not overwrite that tuple with the
+        # static aim (live-flow destruction, live lab: edge->pi blackhole);
+        # protection STICKS while the kernel endpoint still rides the
+        # armed tuple but LAPSES after handshake_max_age of silence — the
+        # age at which the kernel itself calls a session dead — so a flow
+        # that goes dark for good cannot pin the endpoint forever
+        # (DEFECT-1 anti-pinning).
+        self.live_roam_ep = None
+        self.live_roam_at = None   # when the flow last PROVED itself
+        # transfer ledger sampled on sync_aims' own cadence: catches
+        # flows that roam in BETWEEN probe ticks (10 s probe vs 1 s
+        # re-assert cadence).
+        self.sync_rx_seen = None
+        # Previous sample's latest-handshake value (handshake-movement
+        # detection for the live-roam predicate above).
+        self.last_hs_seen = None
+        # Full-resolution wall of the last sync_aims write that OVERWROTE
+        # an endpoint observation differing from the aim (a
+        # wrote-over-roam erase). Attribution requires evidence strictly
+        # newer than it: bytes/handshakes stamped before an erase carry
+        # no information about the post-write leg.
+        self.wrote_over_roam_at = None
+        # Wall of the previous _probe sample (the rx-attribution interval
+        # bound against wrote_over_roam_at).
+        self.last_sample_wall = None
+        # Honesty marker for a SETTLED direct rung whose sampled kernel
+        # endpoint sits on the relay underlay (bytes demonstrably ride
+        # the shim under a DIRECT label — DEFECT-EDGE-RX symptom 1).
+        # Carried into last_evidence so diag/why never present the tier
+        # as confirmed while the marker is up.
+        self.roam_suspect = False
+        # Wall of the first shim-only observation of the current
+        # sustained streak (cleared by any attributed / non-underlay
+        # observation). roam_demote requires the WHOLE demote window to
+        # be shim-only with zero attributed samples.
+        self.settled_shim_since = None
         # R11 v5: wall of the last observed rx growth (hold-streak cadence
         # guard: flat SAMPLES between keepalive answers must not reset the
         # window clock, but a truly frozen transfer must).
@@ -854,6 +923,15 @@ class PathManager:
         self.direct_evidence_hold = (
             direct_evidence_hold if direct_evidence_hold is not None
             else max(3.0 * probe_interval, DIRECT_EVIDENCE_HOLD))
+        # R11.1 DEFECT-EDGE-RX 1: how long a SETTLED direct rung may keep
+        # a shim-only endpoint streak (bytes observed on the relay
+        # underlay, zero attributed samples) before the honesty rule
+        # demotes it (kind=roam_demote). Mirrors the DEMOTE_WINDOW
+        # formula (handshake backstop + demote cadence) so the rung is
+        # never condemned faster than a genuinely dead leg would be
+        # condemned by the classic fail path.
+        self.roam_demote_window = (handshake_max_age
+                                   + demote_after * probe_interval)
         # D8b: bounded birthday-spray config (spray_config() output) or None.
         # None = feature off => the ladder behaves exactly as pre-D8b. An
         # already-clamped config (has "budget") is taken as-is; anything
@@ -1321,17 +1399,20 @@ class PathManager:
         # freshness/rx alone would false-confirm the rung over
         # relay-forwarded packets. An unknown observed endpoint is
         # evidence-free (old `wg` backends, unit-test stubs): classic rule.
+        # R11.1: endpoint observation hoisted — the attribution gate,
+        # the settled-rung honesty rule AND the live-roam exemption all
+        # read the SAME sample.
+        _obs = endpoints.get(pk)
+        _obs_host = _obs.rsplit(":", 1)[0] if _obs else None
+        _aim_ep = tr.endpoint()     # aim's endpoint (== settled rung's while settled)
+        # endpoint of the SETTLED leg (where the live session rides
+        # now): observations there are expected-roam, never
+        # counter-evidence against an upward aim.
+        _state_ep = tr.ctx.get(tr.state)
         if tr.aim != tr.state:
-            _obs = endpoints.get(pk)
-            _aim_ep = tr.endpoint()
-            # endpoint of the SETTLED leg (where the live session rides
-            # now): observations there are expected-roam, never
-            # counter-evidence against an upward aim.
-            _state_ep = tr.ctx.get(tr.state)
             if _obs is None or _aim_ep is None:
                 tr.aim_ep_unknown = True   # evidence-free: classic rules
             elif _obs is not None and _aim_ep is not None:
-                _obs_host = _obs.rsplit(":", 1)[0]
                 _aim_host = _aim_ep.rsplit(":", 1)[0]
                 if _obs_host == _aim_host:
                     if _aim_host in _RELAY_UNDERLAY_HOSTS:
@@ -1357,7 +1438,9 @@ class PathManager:
                             tr.last_roam_wall is None
                             or hs > tr.last_roam_wall) and (
                             tr.aim_write_wall is None
-                            or hs >= int(tr.aim_write_wall)):
+                            or hs > tr.aim_write_wall) and (
+                            tr.wrote_over_roam_at is None
+                            or hs > tr.wrote_over_roam_at):
                         # R11 LIVE-S2 fix: stamp the OBSERVATION time,
                         # not the handshake event. The kernel does not
                         # re-handshake a session whose endpoint is
@@ -1368,10 +1451,31 @@ class PathManager:
                         # attribution predicates above (hs strictly
                         # newer than epoch/roam/write, endpoint==aim)
                         # are the proof; the stamp marks when we saw it.
+                        # R11.1 DEFECT-EDGE-RX 2: the write predicate is
+                        # STRICT on the full-resolution wall. `wg`'s
+                        # latest-handshakes is whole-second floored, so
+                        # the old `hs >= int(aim_write_wall)` admitted
+                        # any relayed packet that completed a handshake
+                        # in the SAME second as a re-assert — exactly the
+                        # re-aim erasure race (the write erased that
+                        # packet's shim stamp, so endpoint==aim again).
+                        # A direct response completing in the write's
+                        # own second is rejected too; it costs at most
+                        # one sample interval, after which the kernel has
+                        # re-initiated past the write (handshake branch)
+                        # or the clean-interval rx branch attributes.
+                        # wrote_over_roam_at additionally condemns any
+                        # handshake stamped before the LAST re-assert
+                        # that overwrote a differing endpoint observation.
                         tr.aim_direct_at = self.wall()
                         tr.aim_unattr = -1
                     elif (hs is not None and rx is not None
-                          and tr.last_rx is not None and rx > tr.last_rx):
+                          and tr.last_rx is not None and rx > tr.last_rx
+                          and not tr.prev_sample_underlay
+                          and (tr.wrote_over_roam_at is None
+                               or (tr.last_sample_wall is not None
+                                   and tr.wrote_over_roam_at
+                                   <= tr.last_sample_wall))):
                         # R11: rx-growth attribution. A LIVE session does
                         # not re-handshake when the path heals (kernel
                         # rekeys only ~120 s), so handshake freshness
@@ -1387,6 +1491,18 @@ class PathManager:
                         # weaponized, and it still refuses the
                         # review-#3 write echo: an echo alone has no rx
                         # growth (relay bytes always roam first).
+                        # R11.1 DEFECT-EDGE-RX 2: "always roam first"
+                        # holds against the KERNEL, not against our own
+                        # sync_aims rewrite — a relay packet landing in
+                        # the sample->write window roams the endpoint to
+                        # the shim and the same tick's re-assert erases
+                        # that stamp before the next sample. The two
+                        # guards above restore the precondition: no
+                        # underlay observation at the previous sample,
+                        # and no wrote-over-roam erase inside this
+                        # sample interval. A window-landing relay packet
+                        # trips at least one of them; a clean direct
+                        # interval trips neither.
                         tr.aim_direct_at = self.wall()
                         tr.aim_unattr = -1
                 elif _obs_host in _RELAY_UNDERLAY_HOSTS or (
@@ -1417,6 +1533,90 @@ class PathManager:
             # alive/healthy honest (a roam tick is NEUTRAL, never a miss,
             # so the settled relay tier can never demote under a probe).
             tr.aim_unattr = max(0, tr.aim_unattr + 1) if tr.aim_unattr >= 0 else 0
+        # R11.1 DEFECT-EDGE-RX 1: honesty for SETTLED direct rungs. The
+        # attribution machinery above only runs while aim != state, so a
+        # settled DIRECT rung with a live relay leg used to sit on its
+        # label forever: the shim keeps latest-handshake fresh and rx
+        # climbing, the classic health verdict never fails, and diag
+        # showed tier=LAN_DIRECT while the SAMPLED kernel endpoint was
+        # 127.0.0.1:<shim> — bytes demonstrably riding the relay under a
+        # DIRECT label (DEFECT-EDGE-RX symptom 1). Every settled-direct
+        # tick now classifies its endpoint observation:
+        #   * loopback (relay underlay)  -> shim-only sample, mark the
+        #     rung assumed and sustain the streak;
+        #   * any real underlay tuple    -> attributed, streak + marker
+        #     die (a genuinely-carried direct rung keeps its MTU/tier —
+        #     this rule NEVER fires on it);
+        #   * unknown endpoint (old wg)  -> evidence-free, no judgement.
+        # The demote itself (kind=roam_demote, below the promotion
+        # section) requires the WHOLE roam_demote_window shim-only with
+        # zero attributed samples and lands on the peer's best RUNG THE
+        # EVIDENCE ACTUALLY PROVES: its own relay tier.
+        if tr.aim == tr.state and tr.state in DIRECT_TIERS:
+            if (_aim_ep is not None
+                    and _aim_ep.rsplit(":", 1)[0]
+                    in _RELAY_UNDERLAY_HOSTS):
+                pass    # legitimately loopback-aimed rung (co-located
+                        # LAN candidate): observation==own underlay is
+                        # attributed BY CONSTRUCTION, same rule as an
+                        # upward relay aim. Never honesty-demote it.
+            elif _obs is None:
+                pass    # evidence-free backend: keep the last verdict
+            elif _obs_host in _RELAY_UNDERLAY_HOSTS:
+                tr.roam_suspect = True
+                if tr.settled_shim_since is None:
+                    tr.settled_shim_since = self.wall()
+            else:
+                tr.roam_suspect = False
+                tr.settled_shim_since = None
+        else:
+            tr.roam_suspect = False
+            tr.settled_shim_since = None
+        # R11.1 DEFECT-EDGE-RX 3: live-roamed-direct-flow bookkeeping
+        # (every tick, window or not) for sync_aims' anti-erase guard.
+        # An observation on a NON-own, NON-shim, NON-settled-leg tuple
+        # that demonstrably delivered this very tick (rx growth within a
+        # session, or a completed handshake movement) is a working
+        # direct flow the kernel roamed to on its own (live lab: edge
+        # correctly roamed pi01 onto the working NAT tuple
+        # 71.163.206.121:27535, two-way traffic). The static aim write
+        # destroys it (edge->pi 100% loss during upward windows and
+        # across the promote transition); the flow is the proof of its
+        # own liveness and the exemption expires with the observation.
+        # Shim roams NEVER arm the exemption (DEFECT-1 anti-pinning).
+        if (_obs is not None and _aim_ep is not None
+                and _obs != _aim_ep
+                and _obs_host not in _RELAY_UNDERLAY_HOSTS
+                and not (_state_ep is not None and _obs == _state_ep)):
+            _flow_fresh = ((rx_grew and hs is not None)
+                           or (hs is not None
+                               and tr.last_hs_seen is not None
+                               and hs > tr.last_hs_seen))
+            if _flow_fresh:
+                tr.live_roam_ep = _obs
+                tr.live_roam_at = self.wall()
+            elif (_obs == tr.live_roam_ep
+                  and tr.live_roam_at is not None
+                  and self.wall() - tr.live_roam_at
+                  < self.handshake_max_age):
+                pass    # same tuple, recently proved: STICKY (sessions
+                        # have silent intervals; a 25 s keepalive cadence
+                        # must not open a write gap)
+            else:
+                tr.live_roam_ep = None
+                tr.live_roam_at = None
+        elif _obs is not None:
+            # endpoint back on the aim, on the settled leg, or on the
+            # relay underlay (relay demonstrably carries now): nothing
+            # to protect, re-asserts proceed.
+            tr.live_roam_ep = None
+            tr.live_roam_at = None
+        tr.last_hs_seen = hs
+        # The rx-attribution guard feeds on THIS tick's observation for
+        # the NEXT tick's judgement (see the rx branch in the gate).
+        tr.prev_sample_underlay = (_obs_host is not None
+                                   and _obs_host in _RELAY_UNDERLAY_HOSTS)
+        tr.last_sample_wall = self.wall()
         evidence = {"tier": tr.state, "assumed": tr.assumed,
                     "last_handshake_age": None if age is None else round(age, 1),
                     "rx_bytes": rx, "tx_bytes": tx,
@@ -1437,6 +1637,16 @@ class PathManager:
             tr.established_since = None
             tr.fails += 1
         evidence["consecutive_failures"] = tr.fails
+        if tr.roam_suspect:
+            # R11.1: honesty marker. The alive verdict above was the
+            # RELAY's freshness, not this rung's: while the sampled
+            # endpoint sits on the relay underlay the DIRECT tier is
+            # ASSUMED, never confirmed. diag/why render the marker so a
+            # label can never be presented as trusted under a shim
+            # observation, and roam_demote decides the rung's fate.
+            evidence["roam_suspect"] = True
+            evidence["assumed"] = True
+            tr.assumed = True
         tr.last_evidence = evidence
 
         # rx streak bookkeeping (promotion evidence)
@@ -1725,10 +1935,56 @@ class PathManager:
                 tr.promote_clock = None
             return out
 
+        # R11.1 DEFECT-EDGE-RX 1: honesty demote of a SETTLED direct rung
+        # whose whole demote window was shim-only (endpoint observed on
+        # the relay underlay, zero attributed samples). Positive proof
+        # the bytes ride the relay -> land on the peer's best relay rung
+        # (kind=roam_demote), never a silent one-rung guess. Only ever
+        # reached while healthy (an unhealthy rung takes the classic
+        # fail/demote path above); the demoted rung is condemned via
+        # _emit, so re-climbing it needs a NEW attributed handshake —
+        # no oscillation once attribution is honest.
+        if (tr.roam_suspect and tr.aim == tr.state
+                and tr.state in DIRECT_TIERS
+                and tr.settled_shim_since is not None
+                and self.wall() - tr.settled_shim_since
+                >= self.roam_demote_window):
+            worse = _best_relay_rung(tr.ladder)
+            if worse and worse != tr.state:
+                frm = tr.state
+                tr.state = tr.aim = worse
+                tr.skip_until.clear()
+                tr.aim_epoch = None
+                tr.aim_direct_at = None
+                tr.last_roam_wall = None
+                tr.aim_ep_unknown = False
+                tr.aim_write_wall = None
+                tr.roam_suspect = False
+                tr.settled_shim_since = None
+                tr.wrote_over_roam_at = None
+                if frm == LAN_DIRECT:
+                    tr.lan_demotes.append(now)
+                    tr.lan_idx = 0
+                    tr.next_attempt = now + self._lan_attempt_gap(tr, now)
+                else:
+                    tr.next_attempt = now + tr.cooldown
+                tr.punch_endpoint = None
+                tr.spray_state = None
+                out.append(self._emit(tr, frm, worse, "roam_demote",
+                                      evidence))
+                logger.info("path %s: %s -> %s (roam_demote: whole demote "
+                            "window observed on relay underlay, %s)",
+                            tr.ctx.get("name"), frm, worse, evidence)
+                return out
+
         # settled and healthy: try the next rung up, at most one rung per
         # 3-probe window and never before the cooldown has elapsed
         if healthy:
-            above = self._next_upward(tr, now)
+            # R11.1: while a shim-observation streak is up (roam_suspect)
+            # do NOT open an upward window: the window's sync_aims
+            # re-assert would erase the very shim stamps the honesty
+            # rule reads, and the demote decision is already armed.
+            above = None if tr.roam_suspect else self._next_upward(tr, now)
             mobile_idle = (self.idle_backoff > 1.0
                            and tr.promote_clock is None
                            and tr.established_since is not None)
@@ -1747,6 +2003,15 @@ class PathManager:
                 tr.aim_direct_at = None
                 tr.aim_ep_unknown = False
                 tr.aim_write_wall = None
+                tr.wrote_over_roam_at = None
+                # R11.1: fresh window, fresh write watermark — a roam
+                # erase from a PREVIOUS window must not veto the new
+                # one. live_roam_ep / prev_sample_underlay / last_hs_seen
+                # are deliberately NOT cleared: they are re-derived from
+                # THIS tick's sample every probe, and a live roamed flow
+                # observed on the very tick the window opens is the
+                # freshest possible anti-erase evidence (the live lab
+                # showed the window-open write destroying exactly that).
                 tr.next_attempt = now + 3 * self.probe_interval * (
                     self.idle_backoff if mobile_idle else 1.0)
                 # D8b: the DIRECT_WAN attempt is exactly where a single
@@ -1970,7 +2235,24 @@ class PathManager:
         endpoint; the next full conf sync is authoritative and will drop
         or re-aim the peer). Failures are the caller's problem — the
         daemon logs and carries on; the ladder never blocks on an apply.
+
+        R11.1 DEFECT-EDGE-RX: while ANY upward window is open this does
+        one extra ``wg show endpoints`` read per call to (a) watermark
+        writes that erase a roam stamp (wrote-over-roam, feeding the
+        attribution honesty predicates in _probe) and (b) skip writes
+        that would destroy a live roamed direct flow. The read is
+        evidence-free-tolerant: an unavailable endpoint listing simply
+        disables the watermark, exactly like an old `wg` backend.
         """
+        # R11.1: single endpoint + transfer snapshot for the whole call
+        # (only when at least one window is open; the settled path is
+        # untouched). The transfer ledger lets the anti-erase guard run
+        # at the 1 s re-assert cadence instead of the 10 s probe cadence.
+        observed = None
+        transfer = None
+        if any(tr.aim != tr.state for tr in self._tracks.values()):
+            observed = parse_endpoints(self._wg("endpoints"))
+            transfer = parse_transfer(self._wg("transfer"))
         for tr in list(self._tracks.values()):
             ep = tr.endpoint()
             sig = (tr.aim, ep)
@@ -1983,10 +2265,80 @@ class PathManager:
             # endpoint actually changed.
             if tr._aim_sig == sig and tr.aim == tr.state:
                 continue
+            cur = observed.get(tr.ctx["pubkey"]) \
+                if observed is not None else None
+            # R11.1: rx ledger on the re-assert cadence. A flow that
+            # roams in BETWEEN probe ticks (10 s probe vs 1 s re-assert)
+            # must still be protected before the very next write: rx
+            # growth on the re-assert's own transfer read, with the
+            # endpoint NOW sitting on a foreign real tuple, re-arms the
+            # exemption. Shim tuples never arm it (DEFECT-1).
+            if transfer is not None and cur is not None:
+                rx = transfer.get(tr.ctx["pubkey"])
+                if (rx is not None and tr.sync_rx_seen is not None
+                        and rx > tr.sync_rx_seen and cur != ep
+                        and cur.rsplit(":", 1)[0]
+                        not in _RELAY_UNDERLAY_HOSTS
+                        and cur != tr.ctx.get(tr.state)):
+                    tr.live_roam_ep = cur
+                    tr.live_roam_at = self.wall()
+                tr.sync_rx_seen = rx
+            elif transfer is None:
+                # No window this call: drop the baseline. A growth
+                # comparison ACROSS a window gap measures the gap, not
+                # freshness — arming on it would be a false positive.
+                tr.sync_rx_seen = None
+            # R11.1 DEFECT-EDGE-RX 3: never overwrite a LIVE roamed direct
+            # flow (edge lab: the re-assert replaced the correctly-roamed
+            # NAT tuple 71.163.206.121:27535 — two-way traffic — with the
+            # unreachable static aim :51820 and black-holed egress for
+            # the whole window). Protected == target is a DIRECT-class
+            # aim (a RELAY-class re-assert degrades gracefully to the
+            # relay — never blackhole-class), THIS fresh pre-read still
+            # sits on the armed tuple, AND that tuple proved itself
+            # within handshake_max_age (the kernel's own session-death
+            # age, so a flow that goes dark for good cannot pin the
+            # endpoint). NOTE: _aim_sig is deliberately NOT updated on
+            # this path, so the write resumes the moment protection
+            # lapses or the endpoint leaves the tuple (shim roams are
+            # never armed — re-asserts keep firing, DEFECT-1
+            # anti-pinning). This also covers the promote transition:
+            # the tick that commits a rung on host-level evidence for a
+            # roamed tuple must not instantly overwrite the tuple that
+            # evidence arrived on.
+            if (ep and tr.state != BLOCKED and tr.aim in DIRECT_TIERS
+                    and cur and cur != ep and cur == tr.live_roam_ep
+                    and tr.live_roam_at is not None
+                    and self.wall() - tr.live_roam_at
+                    < self.handshake_max_age):
+                continue
             tr._aim_sig = sig
             if ep and tr.state != BLOCKED and tr.ctx.get("pubkey"):
                 if tr.aim != tr.state:
-                    tr.aim_write_wall = self.wall()   # R11 attribution
+                    # R11.1 DEFECT-EDGE-RX 2: wrote-over-roam watermark,
+                    # gated on writes that ACTUALLY CHANGE the kernel
+                    # endpoint. A write that overwrites a differing
+                    # tuple erases a roam stamp: whatever packet put it
+                    # there could have ridden the relay, so every
+                    # rx/handshake signal stamped before this instant is
+                    # unattributable to the aimed leg — record the full-
+                    # resolution instant; the attribution branches
+                    # require evidence strictly newer than it. NO-OP
+                    # re-asserts (kernel already on the aim) change
+                    # nothing: they must NOT advance the watermarks, or
+                    # the kernel's whole-second-floored latest-handshake
+                    # of the re-initiation the re-assert provoked can
+                    # never be strictly newer than a watermark that
+                    # advances every second (starving the R11-v5
+                    # cadence recovery this fix must preserve).
+                    # Evidence-free listing (observed is None) leaves
+                    # both watermarks alone — the window then runs the
+                    # classic no-attribution rules anyway.
+                    cur = observed.get(tr.ctx["pubkey"]) \
+                        if observed is not None else None
+                    if observed is not None and cur != ep:
+                        tr.wrote_over_roam_at = self.wall()
+                        tr.aim_write_wall = self.wall()
                 apply_fn(tr.ctx["pubkey"], ep)
 
     def link_change(self):
@@ -2041,7 +2393,11 @@ class PathManager:
         # A1: the rung a failed probe just demoted OFF is condemned at
         # this instant; _probe's promotion gate only trusts a handshake
         # newer than the stamp (mirror of blocked_since above).
-        if kind in ("demote", "exhausted") and frm != to:
+        # R11.1: roam_demote condemns too — a rung condemned by honest
+        # shim observation may only be re-entered on a NEW attributed
+        # handshake, else the frozen relay freshness would re-promote
+        # the very label we just corrected (oscillation).
+        if kind in ("demote", "exhausted", "roam_demote") and frm != to:
             tr.condemned_at[frm] = t["ts"]
         tr.last_transition = {"kind": kind, "from": frm, "to": to,
                               "ts": t["ts"]}
@@ -2057,6 +2413,16 @@ def _peer_why(tr):
     """
     if tr.state == BLOCKED:
         return "blocked: %s" % (tr.blocked_reason or "no_path")
+    # R11.1 DEFECT-EDGE-RX: while the sampled kernel endpoint sits on
+    # the relay underlay, a DIRECT tier is NEVER presented as trusted —
+    # the why line states the assumption and what arms next. This
+    # outranks the transition ring on purpose: "RELAY_UDP->LAN_DIRECT
+    # via promote" is exactly the sentence that lied in the live lab.
+    _ev = tr.last_evidence or {}
+    if _ev.get("roam_suspect"):
+        return ("%s ASSUMED: sampled endpoint %s is on the relay "
+                "underlay (bytes relay-carried; label unconfirmed; "
+                "roam_demote armed)" % (tr.state, _ev.get("endpoint")))
     if tr.recent:
         lt = tr.recent[-1]
         return "%s->%s via %s" % (lt["from"], lt["to"], lt["kind"])
@@ -2111,7 +2477,13 @@ def render_ladder(snapshot, thresholds=None):
                         p.get("aim"),
                         p.get("aim_endpoint"), p.get("fails", 0),
                         float(p.get("cooldown", COOLDOWN)),
-                        " [relayed]" if relayed else ""))
+                        " [relayed]" if relayed else (
+                            # R11.1 DEFECT-EDGE-RX: a DIRECT tier with the
+                            # sampled endpoint on the relay underlay is
+                            # never rendered bare.
+                            " [label ASSUMED: sampled endpoint on relay "
+                            "underlay]" if ev.get("roam_suspect")
+                            else "")))
         if tier == BLOCKED and p.get("blocked_reason"):
             lines.append("    blocked_reason=%s" % p["blocked_reason"])
         lines.append("    ladder=%s" % ">".join(p.get("ladder") or [BLOCKED]))
